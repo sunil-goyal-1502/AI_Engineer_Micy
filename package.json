@@ -1,0 +1,151 @@
+{
+  "name": "ai-engineer-micy",
+  "displayName": "AI Engineer Micy",
+  "description": "AI-powered engineering assistant with chat capabilities for bug fixing, code review, and task planning",
+  "version": "0.1.0",
+  "publisher": "your-team",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/your-org/ai-engineer-micy"
+  },
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "Chat",
+    "Programming Languages",
+    "Other"
+  ],
+  "icon": "resources/icon.png",
+  "activationEvents": [],
+  "main": "./out/extension.js",
+  "contributes": {
+    "chatParticipants": [
+      {
+        "id": "micy.aiEngineer",
+        "fullName": "AI Engineer Micy",
+        "name": "micy",
+        "description": "AI-powered full-stack engineering assistant for bug fixing, code review, and task planning",
+        "isSticky": true,
+        "commands": [
+          {
+            "name": "bug",
+            "description": "Fix a bug from Azure DevOps. Usage: /bug <ADO-BUG-ID>"
+          },
+          {
+            "name": "review",
+            "description": "Review code from an Azure DevOps PR. Usage: /review <ADO-PR-URL>"
+          },
+          {
+            "name": "task",
+            "description": "Plan and execute a task. Usage: /task <description>"
+          },
+          {
+            "name": "setup",
+            "description": "Configure Azure DevOps connection settings"
+          }
+        ]
+      }
+    ],
+    "commands": [
+      {
+        "command": "micy.showAgentPanel",
+        "title": "Micy: Show Agent Panel"
+      },
+      {
+        "command": "micy.configure",
+        "title": "Micy: Configure Settings"
+      },
+      {
+        "command": "micy.setup",
+        "title": "Micy: Setup Azure DevOps Connection"
+      },
+      {
+        "command": "micy.testConnection",
+        "title": "Micy: Test Azure DevOps Connection"
+      },
+      {
+        "command": "micy.reinstallDependencies",
+        "title": "Micy: Reinstall Python Dependencies"
+      },
+      {
+        "command": "micy.openFlowDiagram",
+        "title": "Micy: Open Flow Diagram"
+      },
+      {
+        "command": "micy.openPRReviewView",
+        "title": "Micy: Open PR Review (Diff View)"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "micy-agents",
+          "title": "AI Engineer Micy",
+          "icon": "resources/micy-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "micy-agents": [
+        {
+          "id": "micy.agentStatus",
+          "name": "Agent Status"
+        },
+        {
+          "id": "micy.todoList",
+          "name": "TODO List"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "AI Engineer Micy",
+      "properties": {
+        "micy.adoOrganization": {
+          "type": "string",
+          "default": "",
+          "description": "Azure DevOps organization URL"
+        },
+        "micy.adoProject": {
+          "type": "string",
+          "default": "",
+          "description": "Azure DevOps project name"
+        },
+        "micy.adoPat": {
+          "type": "string",
+          "default": "",
+          "description": "Azure DevOps Personal Access Token"
+        },
+        "micy.pythonPath": {
+          "type": "string",
+          "default": "python",
+          "description": "Path to Python executable"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "pretest": "npm run compile && npm run lint",
+    "lint": "eslint src",
+    "test": "vscode-test",
+    "setup-python": "pip install -r python/requirements.txt"
+  },
+  "devDependencies": {
+    "@types/mocha": "^10.0.9",
+    "@types/node": "20.x",
+    "@types/vscode": "^1.95.0",
+    "@typescript-eslint/eslint-plugin": "^8.10.0",
+    "@typescript-eslint/parser": "^8.10.0",
+    "@vscode/test-cli": "^0.0.10",
+    "@vscode/test-electron": "^2.4.1",
+    "eslint": "^9.13.0",
+    "typescript": "^5.6.3"
+  },
+  "dependencies": {
+    "axios": "^1.6.0"
+  }
+}

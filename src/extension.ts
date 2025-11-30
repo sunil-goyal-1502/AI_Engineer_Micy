@@ -1,0 +1,164 @@
+import * as vscode from 'vscode';
+import * as path from 'path';
+import * as cp from 'child_process';
+import { MicyChatParticipant } from './chat/chatParticipant';
+import { AgentPanelProvider } from './views/agentPanelProvider';
+import { TodoTreeProvider } from './views/todoTreeProvider';
+import { PythonBridge } from './bridge/pythonBridge';
+import { SetupWizard } from './setup/setupWizard';
+
+async function ensurePythonDependencies(context: vscode.ExtensionContext): Promise<boolean> {
+    const requirementsPath = path.join(context.extensionPath, 'python', 'requirements.txt');
+    const pythonPath = vscode.workspace.getConfiguration('micy').get<string>('pythonPath', 'python');
+    
+    // Check if dependencies are already installed by looking for a marker file
+    const markerPath = path.join(context.globalStorageUri.fsPath, '.deps_installed');
+    
+    try {
+        // Ensure global storage directory exists
+        await vscode.workspace.fs.createDirectory(context.globalStorageUri);
+        
+        // Check if we've already installed dependencies
+        try {
+            await vscode.workspace.fs.stat(vscode.Uri.file(markerPath));
+            console.log('Python dependencies already installed');
+            return true;
+        } catch {
+            // Marker doesn't exist, need to install
+        }
+
+        // Show progress notification
+        return await vscode.window.withProgress({
+            location: vscode.ProgressLocation.Notification,
+            title: 'Micy: Installing Python dependencies...',
+            cancellable: false
+        }, async (progress) => {
+            progress.report({ message: 'This may take a minute on first run...' });
+
+            return new Promise<boolean>((resolve) => {
+                const installCmd = `"${pythonPath}" -m pip install -r "${requirementsPath}" --quiet --disable-pip-version-check`;
+                
+                cp.exec(installCmd, { timeout: 120000 }, async (error, stdout, stderr) => {
+                    if (error) {
+                        console.error('Failed to install Python dependencies:', error);
+                        console.error('stderr:', stderr);
+                        
+                        vscode.window.showErrorMessage(
+                            `Failed to install Python dependencies. Please run manually: pip install -r "${requirementsPath}"`,
+                            'Open Terminal'
+                        ).then(selection => {
+                            if (selection === 'Open Terminal') {
+                                const terminal = vscode.window.createTerminal('Micy Setup');
+                                terminal.show();
+                                terminal.sendText(`pip install -r "${requirementsPath}"`);
+                            }
+                        });
+                        resolve(false);
+                        return;
+                    }
+
+                    // Create marker file to indicate successful installation
+                    try {
+                        await vscode.workspace.fs.writeFile(
+                            vscode.Uri.file(markerPath),
+                            Buffer.from(new Date().toISOString())
+                        );
+                    } catch {
+                        // Marker creation failed, but dependencies are installed
+                    }
+
+                    console.log('Python dependencies installed successfully');
+                    resolve(true);
+                });
+            });
+        });
+    } catch (error) {
+        console.error('Error ensuring Python dependencies:', error);
+        return false;
+    }
+}
+
+export async function activate(context: vscode.ExtensionContext) {
+    console.log('AI Engineer Micy is now active!');
+
+    // Ensure Python dependencies are installed
+    const depsInstalled = await ensurePythonDependencies(context);
+    if (!depsInstalled) {
+        vscode.window.showWarningMessage(
+            'Micy: Python dependencies may not be fully installed. Some features might not work.'
+        );
+    }
+
+    // Initialize Python bridge
+    const pythonBridge = new PythonBridge(context);
+    
+    // Initialize view providers
+    const agentPanelProvider = new AgentPanelProvider(context.extensionUri, pythonBridge);
+    const todoTreeProvider = new TodoTreeProvider(pythonBridge);
+
+    // Register tree views
+    vscode.window.registerTreeDataProvider('micy.agentStatus', agentPanelProvider);
+    vscode.window.registerTreeDataProvider('micy.todoList', todoTreeProvider);
+
+    // Initialize chat participant
+    const chatParticipant = new MicyChatParticipant(context, pythonBridge, todoTreeProvider);
+
+    // Register commands
+    context.subscriptions.push(
+        vscode.commands.registerCommand('micy.showAgentPanel', () => {
+            vscode.commands.executeCommand('workbench.view.extension.micy-agents');
+        }),
+        vscode.commands.registerCommand('micy.configure', () => {
+            vscode.commands.executeCommand('workbench.action.openSettings', 'micy');
+        }),
+        vscode.commands.registerCommand('micy.setup', async () => {
+            await SetupWizard.runSetup();
+        }),
+        vscode.commands.registerCommand('micy.testConnection', async () => {
+            await SetupWizard.testConnection();
+        }),
+        vscode.commands.registerCommand('micy.refreshAgents', () => {
+            agentPanelProvider.refresh();
+        }),
+        vscode.commands.registerCommand('micy.refreshTodo', () => {
+            todoTreeProvider.refresh();
+        }),
+        vscode.commands.registerCommand('micy.reinstallDependencies', async () => {
+            // Clear the marker file to force reinstall
+            const markerPath = path.join(context.globalStorageUri.fsPath, '.deps_installed');
+            try {
+                await vscode.workspace.fs.delete(vscode.Uri.file(markerPath));
+            } catch {
+                // Marker doesn't exist
+            }
+            await ensurePythonDependencies(context);
+        })
+    );
+
+    // Add to subscriptions
+    context.subscriptions.push(chatParticipant);
+
+    // Prompt for setup if not configured (only on first activation)
+    if (!SetupWizard.isConfigured()) {
+        const showSetupPrompt = context.globalState.get('micy.showSetupPrompt', true);
+        if (showSetupPrompt) {
+            setTimeout(async () => {
+                const result = await vscode.window.showInformationMessage(
+                    '👋 Welcome to AI Engineer Micy! Configure Azure DevOps to get started.',
+                    'Run Setup',
+                    'Later',
+                    "Don't Show Again"
+                );
+                if (result === 'Run Setup') {
+                    await SetupWizard.runSetup();
+                } else if (result === "Don't Show Again") {
+                    context.globalState.update('micy.showSetupPrompt', false);
+                }
+            }, 2000);
+        }
+    }
+}
+
+export function deactivate() {
+    console.log('AI Engineer Micy is now deactivated');
+}
