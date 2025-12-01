@@ -2,6 +2,17 @@ import * as vscode from 'vscode';
 import { PythonBridge } from '../bridge/pythonBridge';
 import { TodoTreeProvider } from '../views/todoTreeProvider';
 import { SetupWizard } from '../setup/setupWizard';
+import { 
+    createAgentSystem, 
+    AgentSystem, 
+    createTask, 
+    AgentExecutionContext,
+    ChatOutputStream,
+    MemoryBank,
+    // SK-based agents
+    getSKOrchestrator,
+    SKOrchestrator
+} from '../agents';
 
 const PARTICIPANT_ID = 'micy.aiEngineer';
 
@@ -56,8 +67,11 @@ interface PRReviewData {
 // Global storage for the last review (to enable posting comments)
 let lastReviewData: PRReviewData | null = null;
 
-// Global storage for the last Mermaid diagram
+// Global storage for the last Mermaid diagram (PR flow)
 let lastMermaidDiagram: string | null = null;
+
+// Global storage for the last architecture diagram
+let lastArchitectureDiagram: string | null = null;
 
 
 
@@ -66,6 +80,8 @@ export class MicyChatParticipant implements vscode.Disposable {
     private pythonBridge: PythonBridge;
     private todoTreeProvider: TodoTreeProvider;
     private context: vscode.ExtensionContext;
+    private agentSystem: AgentSystem | null = null;
+    private skOrchestrator: SKOrchestrator | null = null;
 
     constructor(
         context: vscode.ExtensionContext,
@@ -90,12 +106,244 @@ export class MicyChatParticipant implements vscode.Disposable {
             vscode.commands.registerCommand('micy.openFlowDiagram', () => this.openMermaidDiagram())
         );
 
+        // Register command to open Architecture Diagram
+        context.subscriptions.push(
+            vscode.commands.registerCommand('micy.openArchitectureDiagram', () => this.openArchitectureDiagram())
+        );
+
         // Register command to open PR Review View (ADO-style)
         context.subscriptions.push(
             vscode.commands.registerCommand('micy.openPRReviewView', () => this.openPRReviewView())
         );
         
         context.subscriptions.push(this.participant);
+    }
+
+    /**
+     * Get or create the agent system for multi-agent workflows
+     */
+    private getAgentSystem(): AgentSystem {
+        if (!this.agentSystem) {
+            const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+            this.agentSystem = createAgentSystem(workspaceFolder);
+        }
+        return this.agentSystem;
+    }
+
+    /**
+     * Get or create the Semantic Kernel orchestrator for SK-based multi-agent workflows
+     */
+    private getSKOrchestrator(): SKOrchestrator {
+        if (!this.skOrchestrator) {
+            this.skOrchestrator = getSKOrchestrator();
+        }
+        return this.skOrchestrator;
+    }
+
+    /**
+     * Create a ChatOutputStream adapter for the agent system
+     */
+    private createChatOutputStream(stream: vscode.ChatResponseStream): ChatOutputStream {
+        return {
+            progress: (message: string) => stream.progress(message),
+            markdown: async (content: string) => { stream.markdown(content); },
+            anchor: async (uri: vscode.Uri, label?: string) => { stream.anchor(uri, label); },
+            button: async (command: vscode.Command) => { stream.button(command); }
+        };
+    }
+
+    private openArchitectureDiagram(): void {
+        if (!lastArchitectureDiagram) {
+            vscode.window.showWarningMessage('No architecture diagram available. Run a repository analysis first with /analyze.');
+            return;
+        }
+
+        // Create a webview panel for the architecture diagram
+        const panel = vscode.window.createWebviewPanel(
+            'micyArchitectureDiagram',
+            '🏗️ Repository Architecture Diagram',
+            vscode.ViewColumn.Beside,
+            {
+                enableScripts: true,
+                retainContextWhenHidden: true
+            }
+        );
+
+        // Handle messages from the webview
+        panel.webview.onDidReceiveMessage(
+            message => {
+                if (message.command === 'openExternal') {
+                    vscode.env.openExternal(vscode.Uri.parse(message.url));
+                }
+            },
+            undefined,
+            this.context.subscriptions
+        );
+
+        // HTML with Mermaid.js
+        panel.webview.html = this.getArchitectureDiagramHtml(lastArchitectureDiagram);
+    }
+
+    private getArchitectureDiagramHtml(mermaidCode: string): string {
+        return `<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Repository Architecture Diagram</title>
+    <script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+    <style>
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, sans-serif;
+            padding: 20px;
+            background-color: var(--vscode-editor-background, #1e1e1e);
+            color: var(--vscode-editor-foreground, #d4d4d4);
+        }
+        h1 {
+            font-size: 1.5em;
+            margin-bottom: 20px;
+            color: var(--vscode-editor-foreground, #d4d4d4);
+        }
+        .mermaid {
+            background: var(--vscode-editor-background, #1e1e1e);
+            padding: 20px;
+            border-radius: 8px;
+            overflow: auto;
+        }
+        .controls {
+            margin-bottom: 20px;
+            display: flex;
+            gap: 10px;
+            flex-wrap: wrap;
+        }
+        button {
+            background: var(--vscode-button-background, #0e639c);
+            color: var(--vscode-button-foreground, white);
+            border: none;
+            padding: 8px 16px;
+            cursor: pointer;
+            border-radius: 4px;
+            font-size: 13px;
+        }
+        button:hover {
+            background: var(--vscode-button-hoverBackground, #1177bb);
+        }
+        .code-block {
+            background: var(--vscode-textCodeBlock-background, #2d2d2d);
+            padding: 15px;
+            border-radius: 4px;
+            margin-top: 20px;
+            display: none;
+            max-height: 400px;
+            overflow: auto;
+        }
+        .code-block.visible {
+            display: block;
+        }
+        pre {
+            margin: 0;
+            white-space: pre-wrap;
+            font-family: 'Consolas', 'Courier New', monospace;
+            font-size: 12px;
+        }
+        .legend {
+            margin-top: 20px;
+            padding: 15px;
+            background: var(--vscode-textCodeBlock-background, #2d2d2d);
+            border-radius: 4px;
+        }
+        .legend h3 {
+            margin-top: 0;
+            font-size: 1em;
+        }
+        .legend-item {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            margin: 5px 0;
+        }
+        .legend-color {
+            width: 20px;
+            height: 20px;
+            border-radius: 4px;
+        }
+    </style>
+</head>
+<body>
+    <h1>🏗️ Repository Architecture Diagram</h1>
+    <div class="controls">
+        <button onclick="copyToClipboard()">📋 Copy Mermaid Code</button>
+        <button onclick="toggleCode()">👁️ Toggle Code View</button>
+        <button onclick="openInMermaidLive()">🔗 Open in Mermaid Live</button>
+        <button onclick="downloadSvg()">💾 Download as SVG</button>
+    </div>
+    <div class="mermaid" id="diagram">
+${mermaidCode}
+    </div>
+    <div class="code-block" id="codeBlock">
+        <pre>${mermaidCode.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</pre>
+    </div>
+    <div class="legend">
+        <h3>📖 Legend</h3>
+        <div class="legend-item"><div class="legend-color" style="background: #42a5f5;"></div> Services / APIs</div>
+        <div class="legend-item"><div class="legend-color" style="background: #66bb6a;"></div> Data / Storage</div>
+        <div class="legend-item"><div class="legend-color" style="background: #ffa726;"></div> External Dependencies</div>
+        <div class="legend-item"><div class="legend-color" style="background: #ab47bc;"></div> Core Components</div>
+    </div>
+    <script>
+        const vscode = acquireVsCodeApi();
+        const mermaidCode = ${JSON.stringify(mermaidCode)};
+        
+        mermaid.initialize({ 
+            startOnLoad: true, 
+            theme: 'dark',
+            flowchart: {
+                useMaxWidth: true,
+                htmlLabels: true,
+                curve: 'basis'
+            },
+            securityLevel: 'loose'
+        });
+
+        function copyToClipboard() {
+            navigator.clipboard.writeText(mermaidCode);
+            alert('Mermaid code copied to clipboard!');
+        }
+
+        function toggleCode() {
+            const codeBlock = document.getElementById('codeBlock');
+            codeBlock.classList.toggle('visible');
+        }
+
+        function openInMermaidLive() {
+            try {
+                const encoded = btoa(unescape(encodeURIComponent(mermaidCode)));
+                const url = 'https://mermaid.live/edit#base64:' + encoded;
+                vscode.postMessage({ command: 'openExternal', url: url });
+            } catch (e) {
+                console.error('Failed to encode:', e);
+                alert('Failed to open Mermaid Live. Try copying the code instead.');
+            }
+        }
+
+        function downloadSvg() {
+            const svg = document.querySelector('#diagram svg');
+            if (svg) {
+                const svgData = new XMLSerializer().serializeToString(svg);
+                const blob = new Blob([svgData], { type: 'image/svg+xml' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = 'architecture-diagram.svg';
+                a.click();
+                URL.revokeObjectURL(url);
+            } else {
+                alert('SVG not ready yet. Please wait for the diagram to render.');
+            }
+        }
+    </script>
+</body>
+</html>`;
     }
 
     private openMermaidDiagram(): void {
@@ -829,6 +1077,8 @@ ${mermaidCode}
                     return await this.handleReviewCommand(request, stream, token);
                 case 'task':
                     return await this.handleTaskCommand(request, stream, token);
+                case 'analyze':
+                    return await this.handleAnalyzeCommand(request, stream, token);
                 case 'setup':
                     return await this.handleSetupCommand(stream);
                 default:
@@ -852,33 +1102,171 @@ ${mermaidCode}
             return {};
         }
 
-        stream.markdown(`🔍 **Fetching bug details for ID: ${bugId}**\n\n`);
-        stream.progress('Connecting to Azure DevOps...');
-
-        // Call Python backend for bug analysis
-        const result = await this.pythonBridge.analyzeBug(bugId, (update: string) => {
-            stream.markdown(update);
-        });
-
-        if (result.todoList) {
-            this.todoTreeProvider.updateTodos(result.todoList);
+        // Check if ADO is configured
+        if (!SetupWizard.isConfigured()) {
+            stream.markdown('⚠️ **Azure DevOps not configured**\n\n');
+            stream.markdown('Please run `/setup` first to configure your ADO connection.\n');
+            return {};
         }
 
-        stream.markdown('\n\n---\n');
-        stream.markdown('📋 **TODO List updated** - Check the Micy panel for task progress\n');
+        stream.markdown(`# 🐛 SK Multi-Agent Bug Fix for ID: ${bugId}\n\n`);
+        stream.markdown('*Using Semantic Kernel orchestrated agents to analyze, plan, fix, and review*\n\n');
+        stream.markdown('---\n\n');
 
-        if (result.suggestedFix) {
-            stream.markdown('\n### Suggested Fix:\n');
-            stream.markdown('```' + result.language + '\n' + result.suggestedFix + '\n```\n');
-        }
+        try {
+            // Get language model
+            const [model] = await vscode.lm.selectChatModels({
+                vendor: 'copilot',
+                family: 'gpt-4o'
+            });
 
-        return {
-            metadata: {
-                command: 'bug',
-                bugId: bugId,
-                status: result.status
+            if (!model) {
+                stream.markdown('❌ No language model available. Please ensure GitHub Copilot is active.\n');
+                return {};
             }
-        };
+
+            // Fetch bug details from ADO first
+            stream.progress('Fetching bug details from Azure DevOps...');
+            const bugDetails = await this.fetchBugDetails(bugId);
+
+            if (!bugDetails.success) {
+                stream.markdown(`❌ **Error**: ${bugDetails.error}\n`);
+                return { errorDetails: { message: bugDetails.error || 'Failed to fetch bug' } };
+            }
+
+            stream.markdown(`## Bug Details\n\n`);
+            stream.markdown(`**Title:** ${bugDetails.title}\n\n`);
+            stream.markdown(`**Description:** ${bugDetails.description || 'No description'}\n\n`);
+            if (bugDetails.reproSteps) {
+                stream.markdown(`**Repro Steps:**\n${bugDetails.reproSteps}\n\n`);
+            }
+            stream.markdown('---\n\n');
+
+            // Use SK Orchestrator for multi-agent workflow
+            const skOrchestrator = this.getSKOrchestrator();
+            const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+
+            // Configure the SK orchestrator with the model and token
+            skOrchestrator.configure(model, token);
+
+            // Execute SK-based bug fix workflow
+            stream.markdown('## 🤖 Agent Orchestration\n\n');
+            stream.progress('Starting Semantic Kernel multi-agent workflow...');
+
+            const result = await skOrchestrator.executeBugFix(
+                {
+                    id: bugId,
+                    title: bugDetails.title || '',
+                    description: bugDetails.description || '',
+                    reproSteps: bugDetails.reproSteps,
+                    stackTrace: bugDetails.stackTrace
+                },
+                stream
+            );
+
+            // Display results
+            stream.markdown('\n---\n');
+            stream.markdown('## 📊 Orchestration Results\n\n');
+            
+            if (result.success) {
+                stream.markdown('✅ **Bug fix workflow completed successfully**\n\n');
+                stream.markdown(`### Summary:\n\n${result.summary}\n\n`);
+            } else {
+                stream.markdown(`❌ **Bug fix workflow failed**\n\n${result.summary}\n\n`);
+            }
+
+            // Memory bank logs
+            const memoryBankPath = workspaceFolder ? `${workspaceFolder}/.micy/memory_bank.md` : null;
+
+            stream.markdown('\n---\n');
+            stream.markdown('## 📁 Memory Bank\n\n');
+            stream.markdown('Agent decisions and insights have been logged to `.micy/memory_bank.md`\n\n');
+            if (memoryBankPath) {
+                stream.button({
+                    title: '📋 View Memory Bank',
+                    command: 'vscode.open',
+                    arguments: [vscode.Uri.file(memoryBankPath)]
+                });
+            }
+
+            return {
+                metadata: {
+                    command: 'bug',
+                    bugId: bugId,
+                    status: result.success ? 'completed' : 'failed',
+                    multiAgent: true,
+                    orchestrator: 'semantic-kernel'
+                }
+            };
+
+        } catch (error) {
+            const errorMsg = error instanceof Error ? error.message : String(error);
+            stream.markdown(`\n❌ **Error**: ${errorMsg}\n`);
+            return { errorDetails: { message: errorMsg } };
+        }
+    }
+
+    /**
+     * Fetch bug details from Azure DevOps
+     */
+    private async fetchBugDetails(bugId: string): Promise<{
+        success: boolean;
+        error?: string;
+        title?: string;
+        description?: string;
+        reproSteps?: string;
+        stackTrace?: string;
+        severity?: string;
+        area?: string;
+    }> {
+        try {
+            const config = SetupWizard.getConfig();
+            if (!config) {
+                return { success: false, error: 'ADO not configured' };
+            }
+
+            const url = `https://dev.azure.com/${config.organization}/${config.project}/_apis/wit/workitems/${bugId}?api-version=7.0`;
+            
+            const response = await fetch(url, {
+                headers: {
+                    'Authorization': `Basic ${Buffer.from(':' + config.pat).toString('base64')}`,
+                    'Content-Type': 'application/json'
+                }
+            });
+
+            if (!response.ok) {
+                return { success: false, error: `Failed to fetch bug: ${response.statusText}` };
+            }
+
+            const data = await response.json() as { fields?: Record<string, any> };
+            const fields = data.fields || {};
+
+            return {
+                success: true,
+                title: fields['System.Title'],
+                description: fields['System.Description'] || fields['Microsoft.VSTS.TCM.ReproSteps'],
+                reproSteps: fields['Microsoft.VSTS.TCM.ReproSteps'],
+                stackTrace: fields['Microsoft.VSTS.TCM.SystemInfo'],
+                severity: fields['Microsoft.VSTS.Common.Severity'],
+                area: fields['System.AreaPath']
+            };
+
+        } catch (error) {
+            return { success: false, error: error instanceof Error ? error.message : 'Unknown error' };
+        }
+    }
+
+    /**
+     * Map ADO severity to task priority
+     */
+    private mapSeverityToPriority(severity?: string): 'low' | 'medium' | 'high' | 'critical' {
+        if (!severity) return 'medium';
+        
+        const sev = severity.toLowerCase();
+        if (sev.includes('1') || sev.includes('critical')) return 'critical';
+        if (sev.includes('2') || sev.includes('high')) return 'high';
+        if (sev.includes('3') || sev.includes('medium')) return 'medium';
+        return 'low';
     }
 
     private async handleReviewCommand(
@@ -979,12 +1367,16 @@ ${mermaidCode}
             stream.markdown('- [⚠️] Call flow diagram skipped\n');
         }
 
-        // Now use AI to review the code and collect structured comments
+        // Use the proven AI review method for comprehensive code review
         stream.markdown('- [🔄] Running AI code analysis...\n\n');
         stream.markdown('---\n\n');
         stream.markdown('## 🤖 Step 4/5: AI Code Review\n\n');
-        stream.markdown('> ⏳ **Please wait...** The AI is analyzing your code for bugs, security issues, performance problems, and more.\n');
-        stream.markdown('> This typically takes 30-60 seconds depending on the number of files.\n\n');
+        stream.markdown('> ⏳ **Please wait...** The AI is analyzing your code for:\n');
+        stream.markdown('> - 🔒 Security vulnerabilities (with SFI mapping)\n');
+        stream.markdown('> - 🐛 Bugs and logic errors\n');
+        stream.markdown('> - ⚡ Performance issues\n');
+        stream.markdown('> - 🧪 Missing unit tests (with actual test code)\n');
+        stream.markdown('> - 🔄 Code duplicates (with refactored solutions)\n\n');
         stream.progress('Step 4/5: AI is reviewing code (this may take a moment)...');
 
         // Initialize review data storage with files for diff view
@@ -1003,6 +1395,7 @@ ${mermaidCode}
         let reviewComments: ReviewComment[] = [];
         
         try {
+            // Use the comprehensive AI review method that produces structured REVIEW_DATA
             reviewComments = await this.performAIReviewWithComments(request, stream, token, prData, existingComments);
         } catch (error) {
             stream.markdown(`\n⚠️ AI review encountered an issue: ${error instanceof Error ? error.message : 'Unknown error'}\n`);
@@ -1650,39 +2043,30 @@ Now analyze the PR files and generate both diagrams with proper highlighting of 
                 lastMermaidDiagram = mermaidMatch[1].trim();
             }
 
-            // Display ASCII diagram in chat
+            // Display diagram section header
+            stream.markdown('## 📊 Call Flow Diagram\n\n');
+            stream.markdown('*This diagram shows how files in this PR interact with each other.*\n\n');
+
+            // Show ASCII diagram (renders visually in chat)
             if (asciiDiagram && asciiDiagram.length > 20) {
-                stream.markdown('## 📊 Call Flow Diagram\n\n');
-                stream.markdown('*This diagram shows how files in this PR interact with each other.*\n\n');
-                
-                // Add legend for ASCII diagram
                 stream.markdown('**Legend:**\n');
                 stream.markdown('- `╔══╗` Double lines + ★ = 🆕 **NEW FILE** (added in this PR)\n');
                 stream.markdown('- `┌──┐` with `**name**` or `[MOD]` = ✏️ **MODIFIED FILE**\n');
                 stream.markdown('- `┌──┐` Regular box = 📄 Existing file (unchanged)\n\n');
-                
                 stream.markdown('```\n' + asciiDiagram + '\n```\n\n');
-                
-                // Show button to open interactive Mermaid diagram
-                if (lastMermaidDiagram) {
-                    stream.markdown('💡 *For a color-coded version, click below:*\n\n');
-                    stream.button({
-                        command: 'micy.openFlowDiagram',
-                        title: '🔍 Open Interactive Diagram (with colors)'
-                    });
-                }
-                
-                stream.markdown('\n---\n\n');
-            } else if (lastMermaidDiagram) {
-                // If we only got Mermaid, show a button to view it
-                stream.markdown('## 📊 Call Flow Diagram\n\n');
-                stream.markdown('*An interactive diagram was generated for this PR:*\n\n');
+            }
+            
+            // Button for interactive Mermaid viewer with colors, zoom, export
+            if (lastMermaidDiagram) {
+                stream.markdown('💡 *For a color-coded interactive diagram with zoom & export:*\n\n');
                 stream.button({
                     command: 'micy.openFlowDiagram',
-                    title: '🔍 Open Interactive Diagram'
+                    title: '📊 Open Interactive Diagram'
                 });
-                stream.markdown('\n---\n\n');
+                stream.markdown('\n');
             }
+            
+            stream.markdown('\n---\n\n');
         } catch (error) {
             console.error('Error generating call flow diagram:', error);
             // Silently skip if we can't generate the diagram
@@ -2182,6 +2566,823 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
         return { isDuplicate: false };
     }
 
+    // ==================== REPOSITORY ANALYSIS ====================
+
+    private async handleAnalyzeCommand(
+        request: vscode.ChatRequest,
+        stream: vscode.ChatResponseStream,
+        token: vscode.CancellationToken
+    ): Promise<vscode.ChatResult> {
+        const repoInput = request.prompt.trim();
+        
+        if (!repoInput) {
+            stream.markdown('⚠️ Please provide an ADO repository URL or name. Usage: `/analyze <ADO-REPO-URL>`\n\n');
+            stream.markdown('**Examples:**\n');
+            stream.markdown('- `/analyze https://dev.azure.com/org/project/_git/my-repo`\n');
+            stream.markdown('- `/analyze my-repo` (uses configured project)\n');
+            return {};
+        }
+
+        stream.markdown(`🔬 **Analyzing Repository: ${repoInput}**\n\n`);
+        stream.progress('Connecting to Azure DevOps...');
+
+        // Check if ADO is configured
+        if (!SetupWizard.isConfigured()) {
+            stream.markdown('⚠️ **Azure DevOps not configured**\n\n');
+            stream.markdown('Please run `/setup` first to configure your ADO connection.\n');
+            return {};
+        }
+
+        // Show current configuration for debugging
+        const config = SetupWizard.getConfig();
+        stream.markdown(`<details>\n<summary>🔧 Debug: Connection Info</summary>\n\n`);
+        stream.markdown(`- **Configured Org**: \`${config.organization}\`\n`);
+        stream.markdown(`- **Configured Project**: \`${config.project}\`\n`);
+        stream.markdown(`- **PAT**: \`${config.pat ? '****' + config.pat.slice(-4) : 'NOT SET'}\`\n`);
+        stream.markdown(`- **Input URL**: \`${repoInput}\`\n`);
+        stream.markdown(`\n</details>\n\n`);
+
+        // Fetch repository data
+        stream.progress('Step 1/5: Fetching repository structure...');
+        const repoData = await this.fetchRepoData(repoInput, stream);
+        
+        if (!repoData.success) {
+            stream.markdown(`❌ **Error**: ${repoData.error}\n`);
+            return { errorDetails: { message: repoData.error || 'Unknown error' } };
+        }
+
+        stream.markdown(`### 📁 Repository: ${repoData.name}\n\n`);
+        stream.markdown(`**Default Branch**: ${repoData.defaultBranch}\n`);
+        stream.markdown(`**Size**: ${repoData.size ? `${Math.round(repoData.size / 1024)} KB` : 'N/A'}\n`);
+        stream.markdown(`**URL**: [Open in Browser](${repoData.webUrl})\n\n`);
+
+        // Fetch folder structure
+        stream.progress('Step 2/5: Analyzing folder structure...');
+        stream.markdown('---\n\n');
+        stream.markdown('## 📂 Repository Structure\n\n');
+        
+        const structure = await this.fetchRepoStructure(repoData.id || '', repoData.defaultBranch || 'main', repoData.project);
+        if (structure.length > 0) {
+            stream.markdown('```\n');
+            for (const item of structure.slice(0, 50)) {
+                const icon = item.isFolder ? '📁' : '📄';
+                stream.markdown(`${icon} ${item.path}\n`);
+            }
+            if (structure.length > 50) {
+                stream.markdown(`... and ${structure.length - 50} more items\n`);
+            }
+            stream.markdown('```\n\n');
+        }
+
+        // Fetch and analyze key files
+        stream.progress('Step 3/6: Reading key configuration files...');
+        const keyFiles = await this.fetchKeyRepoFiles(repoData.id || '', repoData.defaultBranch || 'main', structure, repoData.project);
+        
+        // Use AI to generate comprehensive analysis
+        stream.progress('Step 4/6: AI is analyzing the repository...');
+        stream.markdown('---\n\n');
+        stream.markdown('## 🤖 AI Analysis\n\n');
+        stream.markdown('> ⏳ **Please wait...** Generating comprehensive repository analysis...\n\n');
+
+        try {
+            await this.generateRepoAnalysis(request, stream, token, repoData, structure, keyFiles);
+        } catch (error) {
+            stream.markdown(`⚠️ AI analysis encountered an issue: ${error instanceof Error ? error.message : 'Unknown error'}\n`);
+        }
+
+        // Generate architecture diagram
+        stream.progress('Step 5/6: Generating architecture diagram...');
+        stream.markdown('---\n\n');
+        stream.markdown('## 🏗️ Architecture Diagram\n\n');
+        
+        try {
+            await this.generateRepoArchitectureDiagram(request, stream, token, repoData, structure, keyFiles);
+        } catch (error) {
+            stream.markdown(`⚠️ Architecture diagram generation failed: ${error instanceof Error ? error.message : 'Unknown error'}\n`);
+        }
+
+        // Generate onboarding guide
+        stream.progress('Step 6/6: Generating onboarding guide...');
+        stream.markdown('---\n\n');
+        stream.markdown('## 🚀 Onboarding & Integration Guide\n\n');
+        
+        try {
+            await this.generateOnboardingGuide(request, stream, token, repoData, structure, keyFiles);
+        } catch (error) {
+            stream.markdown(`⚠️ Onboarding guide generation failed: ${error instanceof Error ? error.message : 'Unknown error'}\n`);
+        }
+
+        // Add button to open architecture diagram in viewer
+        stream.markdown('---\n\n');
+        stream.button({
+            command: 'micy.openArchitectureDiagram',
+            title: '📊 Open Architecture Diagram (Interactive)'
+        });
+        stream.markdown('\n*Click to view the architecture diagram in an interactive viewer.*\n\n');
+
+        stream.markdown('✅ **Repository Analysis Complete**\n\n');
+
+        return {
+            metadata: {
+                command: 'analyze',
+                repoName: repoData.name,
+                status: 'completed'
+            }
+        };
+    }
+
+    private async fetchRepoData(repoInput: string, stream?: vscode.ChatResponseStream): Promise<{
+        success: boolean;
+        error?: string;
+        id?: string;
+        name?: string;
+        defaultBranch?: string;
+        size?: number;
+        webUrl?: string;
+        project?: string;
+    }> {
+        const config = SetupWizard.getConfig();
+        
+        // Extract repo name and project from URL if it's a URL
+        let repoName = repoInput;
+        let projectName = config.project;
+        let orgUrl = config.organization;
+        
+        // Parse full ADO URL: https://dev.azure.com/org/project/_git/repo
+        // or VSTS format: https://org.visualstudio.com/project/_git/repo
+        if (repoInput.includes('dev.azure.com') || repoInput.includes('visualstudio.com')) {
+            try {
+                const url = new URL(repoInput);
+                const pathParts = url.pathname.split('/').filter(p => p);
+                
+                // Format: /project/_git/repo (visualstudio.com) or /org/project/_git/repo (dev.azure.com)
+                if (pathParts.includes('_git')) {
+                    const gitIndex = pathParts.indexOf('_git');
+                    repoName = pathParts[gitIndex + 1]?.split('?')[0] || repoInput;
+                    
+                    // Extract project (before _git)
+                    if (gitIndex > 0) {
+                        projectName = pathParts[gitIndex - 1];
+                    }
+                    
+                    // Extract org from URL
+                    if (repoInput.includes('dev.azure.com')) {
+                        // dev.azure.com format: https://dev.azure.com/ORG/project/_git/repo
+                        // pathParts[0] is the org
+                        orgUrl = `https://dev.azure.com/${pathParts[0]}`;
+                        // Adjust project - it's pathParts[1] for dev.azure.com
+                        if (gitIndex > 1) {
+                            projectName = pathParts[gitIndex - 1];
+                        }
+                    } else if (repoInput.includes('visualstudio.com')) {
+                        // visualstudio.com format: https://ORG.visualstudio.com/project/_git/repo
+                        // Org is in the subdomain, NOT in the path
+                        const hostParts = url.hostname.split('.');
+                        const orgName = hostParts[0]; // e.g., "OC" from "OC.visualstudio.com"
+                        orgUrl = `https://${orgName}.visualstudio.com`;
+                        // Project is pathParts[0] for visualstudio.com (first path segment)
+                        if (pathParts.length > 0 && gitIndex > 0) {
+                            projectName = pathParts[0]; // First path segment is the project
+                        }
+                    }
+                }
+            } catch {
+                // URL parsing failed, continue with original input
+            }
+        } else if (repoInput.includes('/_git/')) {
+            const gitParts = repoInput.split('/_git/');
+            if (gitParts[1]) {
+                repoName = gitParts[1].split('/')[0].split('?')[0];
+            }
+        }
+
+        try {
+            const authString = `:${config.pat}`;
+            const encoded = Buffer.from(authString).toString('base64');
+            const headers = {
+                'Authorization': `Basic ${encoded}`,
+                'Content-Type': 'application/json'
+            };
+
+            // Use parsed org/project from URL, or fall back to configured values
+            const apiOrg = orgUrl || config.organization;
+            const apiProject = projectName || config.project;
+
+            // Debug: Show parsed values and API URL
+            const apiUrl = `${apiOrg}/${apiProject}/_apis/git/repositories/${repoName}?api-version=7.0`;
+            if (stream) {
+                stream.markdown(`<details>\n<summary>🔍 Debug: Parsed URL Components</summary>\n\n`);
+                stream.markdown(`- **Parsed Org**: \`${apiOrg}\`\n`);
+                stream.markdown(`- **Parsed Project**: \`${apiProject}\`\n`);
+                stream.markdown(`- **Parsed Repo Name**: \`${repoName}\`\n`);
+                stream.markdown(`- **API URL**: \`${apiUrl}\`\n`);
+                stream.markdown(`\n</details>\n\n`);
+            }
+
+            // Fetch repository details
+            const repoResponse = await fetch(apiUrl, { headers });
+
+            if (!repoResponse.ok) {
+                // Log the error for debugging
+                const errorText = await repoResponse.text();
+                console.error(`Repo fetch failed (${repoResponse.status}): ${errorText}`);
+                
+                // Show error details in debug
+                if (stream) {
+                    stream.markdown(`<details>\n<summary>❌ Debug: API Error Response</summary>\n\n`);
+                    stream.markdown(`- **Status**: ${repoResponse.status} ${repoResponse.statusText}\n`);
+                    stream.markdown(`- **Response**: \`\`\`${errorText.substring(0, 500)}\`\`\`\n`);
+                    stream.markdown(`\n</details>\n\n`);
+                }
+                
+                // Try listing all repos and searching
+                const listUrl = `${apiOrg}/${apiProject}/_apis/git/repositories?api-version=7.0`;
+                const listResponse = await fetch(listUrl, { headers });
+                
+                if (listResponse.ok) {
+                    const repos = await listResponse.json() as { value: Array<{ name: string; id: string; defaultBranch: string; size: number; webUrl: string; project: { name: string } }> };
+                    
+                    // Show available repos in debug
+                    if (stream && repos.value) {
+                        stream.markdown(`<details>\n<summary>📋 Debug: Available Repos in Project (${repos.value.length} found)</summary>\n\n`);
+                        for (const r of repos.value.slice(0, 20)) {
+                            stream.markdown(`- \`${r.name}\`\n`);
+                        }
+                        if (repos.value.length > 20) {
+                            stream.markdown(`- ... and ${repos.value.length - 20} more\n`);
+                        }
+                        stream.markdown(`\n</details>\n\n`);
+                    }
+                    
+                    const matchedRepo = repos.value.find(r => 
+                        r.name.toLowerCase() === repoName.toLowerCase() ||
+                        r.name.toLowerCase().includes(repoName.toLowerCase())
+                    );
+                    
+                    if (matchedRepo) {
+                        return {
+                            success: true,
+                            id: matchedRepo.id,
+                            name: matchedRepo.name,
+                            defaultBranch: matchedRepo.defaultBranch?.replace('refs/heads/', '') || 'main',
+                            size: matchedRepo.size,
+                            webUrl: matchedRepo.webUrl,
+                            project: matchedRepo.project?.name
+                        };
+                    }
+                }
+                
+                // More helpful error message
+                let errorMsg = `Repository '${repoName}' not found in project '${apiProject}'.`;
+                if (repoResponse.status === 401 || repoResponse.status === 403) {
+                    errorMsg = `Access denied to repository '${repoName}'. Please check:\n` +
+                        `1. Your PAT token has **Code (Read)** permission\n` +
+                        `2. You have access to project '${apiProject}'\n` +
+                        `3. The PAT is not expired`;
+                } else if (repoResponse.status === 404) {
+                    errorMsg = `Repository '${repoName}' not found. Please verify:\n` +
+                        `1. The repository name is correct\n` +
+                        `2. The project '${apiProject}' contains this repo\n` +
+                        `3. You have read access to this repository`;
+                }
+                
+                return { success: false, error: errorMsg };
+            }
+
+            const repoDetails = await repoResponse.json() as {
+                id: string;
+                name: string;
+                defaultBranch: string;
+                size: number;
+                webUrl: string;
+                project: { name: string };
+            };
+
+            return {
+                success: true,
+                id: repoDetails.id,
+                name: repoDetails.name,
+                defaultBranch: repoDetails.defaultBranch?.replace('refs/heads/', '') || 'main',
+                size: repoDetails.size,
+                webUrl: repoDetails.webUrl,
+                project: repoDetails.project?.name
+            };
+
+        } catch (error) {
+            return { 
+                success: false, 
+                error: error instanceof Error ? error.message : 'Failed to fetch repository data' 
+            };
+        }
+    }
+
+    private async fetchRepoStructure(repoId: string, branch: string, project?: string): Promise<Array<{ path: string; isFolder: boolean; objectId?: string }>> {
+        const config = SetupWizard.getConfig();
+        const items: Array<{ path: string; isFolder: boolean; objectId?: string }> = [];
+        const apiProject = project || config.project;
+
+        try {
+            const authString = `:${config.pat}`;
+            const encoded = Buffer.from(authString).toString('base64');
+            const headers = {
+                'Authorization': `Basic ${encoded}`,
+                'Content-Type': 'application/json',
+                'Accept': 'application/json'
+            };
+
+            // Use recursionLevel=Full to get entire tree structure in one call
+            // API: GET {org}/{project}/_apis/git/repositories/{repoId}/items?recursionLevel=Full&versionDescriptor.version={branch}
+            const apiUrl = `${config.organization}/${apiProject}/_apis/git/repositories/${repoId}/items?recursionLevel=Full&versionDescriptor.version=${encodeURIComponent(branch)}&api-version=7.0`;
+            
+            console.log(`Fetching repo structure from: ${apiUrl}`);
+            
+            const response = await fetch(apiUrl, { headers });
+
+            if (!response.ok) {
+                const errorText = await response.text();
+                console.error(`Failed to fetch repo structure (${response.status}): ${errorText}`);
+                return items;
+            }
+
+            const data = await response.json() as {
+                count: number;
+                value: Array<{
+                    path: string;
+                    isFolder: boolean;
+                    objectId: string;
+                    gitObjectType: string;
+                }>;
+            };
+
+            // Process items (limit to prevent memory issues)
+            for (const item of (data.value || []).slice(0, 300)) {
+                // Skip root
+                if (item.path === '/' || item.path === '') continue;
+                
+                items.push({
+                    path: item.path,
+                    isFolder: item.isFolder || item.gitObjectType === 'tree',
+                    objectId: item.objectId
+                });
+            }
+            
+            // Sort: folders first, then files
+            items.sort((a, b) => {
+                if (a.isFolder && !b.isFolder) return -1;
+                if (!a.isFolder && b.isFolder) return 1;
+                return a.path.localeCompare(b.path);
+            });
+
+            console.log(`Found ${items.length} items in repo structure`);
+            return items;
+
+        } catch (error) {
+            console.error('Error fetching repo structure:', error);
+            return items;
+        }
+    }
+
+    private async fetchKeyRepoFiles(repoId: string, branch: string, structure: Array<{ path: string; isFolder: boolean; objectId?: string }>, project?: string): Promise<Map<string, string>> {
+        const config = SetupWizard.getConfig();
+        const keyFiles = new Map<string, string>();
+        const apiProject = project || config.project;
+
+        // List of key files to look for
+        const importantFiles = [
+            '/README.md', '/readme.md', '/README.MD',
+            '/package.json',
+            '/requirements.txt', '/setup.py', '/pyproject.toml',
+            '/Cargo.toml',
+            '/go.mod',
+            '/pom.xml', '/build.gradle', '/build.gradle.kts',
+            '/.csproj', '/.sln',
+            '/Dockerfile', '/docker-compose.yml', '/docker-compose.yaml',
+            '/Makefile',
+            '/tsconfig.json',
+            '/.env.example', '/.env.sample',
+            '/CONTRIBUTING.md', '/CHANGELOG.md',
+            '/docs/README.md', '/docs/index.md',
+            '/src/index.ts', '/src/index.js', '/src/main.ts', '/src/main.js',
+            '/src/lib.rs', '/src/main.rs',
+            '/cmd/main.go', '/main.go',
+            '/appsettings.json', '/app.config',
+            '/.github/workflows/ci.yml', '/.github/workflows/build.yml',
+            '/azure-pipelines.yml', '/pipeline.yml'
+        ];
+
+        try {
+            const authString = `:${config.pat}`;
+            const encoded = Buffer.from(authString).toString('base64');
+            const headers = {
+                'Authorization': `Basic ${encoded}`,
+                'Content-Type': 'application/json'
+            };
+
+            // Find matching files from structure
+            const filesToFetch = structure
+                .filter(item => !item.isFolder)
+                .filter(item => importantFiles.some(f => 
+                    item.path.toLowerCase().endsWith(f.toLowerCase()) ||
+                    item.path.toLowerCase() === f.toLowerCase()
+                ))
+                .slice(0, 15); // Limit to 15 key files
+
+            // Also check for any README or config at root
+            const rootFiles = structure
+                .filter(item => !item.isFolder && item.path.split('/').length === 2)
+                .filter(item => 
+                    item.path.toLowerCase().includes('readme') ||
+                    item.path.toLowerCase().includes('package.json') ||
+                    item.path.toLowerCase().includes('requirements') ||
+                    item.path.toLowerCase().endsWith('.csproj') ||
+                    item.path.toLowerCase().endsWith('.sln')
+                );
+
+            const allFilesToFetch = [...new Set([...filesToFetch, ...rootFiles])].slice(0, 15);
+
+            console.log(`Fetching content for ${allFilesToFetch.length} key files`);
+
+            // Fetch content for each key file using $format=text to get actual content
+            for (const file of allFilesToFetch) {
+                try {
+                    // Use $format=text to get raw file content instead of JSON metadata
+                    // Also need to use download=false to get content as stream
+                    const contentUrl = `${config.organization}/${apiProject}/_apis/git/repositories/${repoId}/items?path=${encodeURIComponent(file.path)}&versionDescriptor.version=${encodeURIComponent(branch)}&$format=text&api-version=7.0`;
+                    
+                    console.log(`Fetching file: ${file.path}`);
+                    
+                    const contentResponse = await fetch(contentUrl, { 
+                        headers: {
+                            'Authorization': headers['Authorization'],
+                            'Accept': 'text/plain'
+                        }
+                    });
+
+                    if (contentResponse.ok) {
+                        const content = await contentResponse.text();
+                        
+                        // Check if we got JSON metadata instead of actual content
+                        if (content.startsWith('{') && content.includes('"objectId"')) {
+                            console.log(`Got JSON metadata for ${file.path}, trying includeContent approach`);
+                            // Try alternative approach with includeContent=true
+                            const altUrl = `${config.organization}/${apiProject}/_apis/git/repositories/${repoId}/items?path=${encodeURIComponent(file.path)}&versionDescriptor.version=${encodeURIComponent(branch)}&includeContent=true&api-version=7.0`;
+                            const altResponse = await fetch(altUrl, { headers });
+                            if (altResponse.ok) {
+                                const jsonData = await altResponse.json() as { content?: string };
+                                if (jsonData.content) {
+                                    // Content is base64 encoded when using includeContent
+                                    const decodedContent = Buffer.from(jsonData.content, 'base64').toString('utf-8');
+                                    const truncatedContent = decodedContent.length > 8000 
+                                        ? decodedContent.substring(0, 8000) + '\n... (truncated)' 
+                                        : decodedContent;
+                                    keyFiles.set(file.path, truncatedContent);
+                                    continue;
+                                }
+                            }
+                        }
+                        
+                        // Limit content size for analysis
+                        const truncatedContent = content.length > 8000 
+                            ? content.substring(0, 8000) + '\n... (truncated)' 
+                            : content;
+                        keyFiles.set(file.path, truncatedContent);
+                    } else {
+                        console.error(`Failed to fetch ${file.path}: ${contentResponse.status}`);
+                    }
+                } catch (err) {
+                    console.error(`Error fetching ${file.path}:`, err);
+                    // Skip files that fail to fetch
+                }
+            }
+
+            console.log(`Successfully fetched ${keyFiles.size} key files`);
+            return keyFiles;
+
+        } catch (error) {
+            console.error('Error fetching key files:', error);
+            return keyFiles;
+        }
+    }
+
+    private async generateRepoAnalysis(
+        request: vscode.ChatRequest,
+        stream: vscode.ChatResponseStream,
+        token: vscode.CancellationToken,
+        repoData: { name?: string; defaultBranch?: string; webUrl?: string },
+        structure: Array<{ path: string; isFolder: boolean }>,
+        keyFiles: Map<string, string>
+    ): Promise<void> {
+        // Build context from key files
+        let fileContext = '';
+        for (const [path, content] of keyFiles) {
+            fileContext += `\n### File: ${path}\n\`\`\`\n${content}\n\`\`\`\n`;
+        }
+
+        // Build folder structure summary
+        const folderSummary = structure
+            .filter(s => s.isFolder)
+            .map(s => s.path)
+            .slice(0, 30)
+            .join('\n');
+
+        const fileSummary = structure
+            .filter(s => !s.isFolder)
+            .map(s => s.path)
+            .slice(0, 50)
+            .join('\n');
+
+        const prompt = `You are an expert software architect analyzing a code repository. Provide a comprehensive analysis of this repository.
+
+## Repository Information
+- **Name**: ${repoData.name}
+- **Default Branch**: ${repoData.defaultBranch}
+
+## Folder Structure
+\`\`\`
+${folderSummary}
+\`\`\`
+
+## Key Files
+\`\`\`
+${fileSummary}
+\`\`\`
+
+## File Contents
+${fileContext}
+
+---
+
+Please provide a detailed analysis with the following sections:
+
+### 1. 📋 Executive Summary
+A brief 2-3 sentence description of what this repository does and its main purpose.
+
+### 2. 🏗️ Architecture Overview
+- Project type (library, service, CLI tool, web app, etc.)
+- Main technologies/frameworks used
+- Programming language(s) detected
+- High-level architecture pattern (monolith, microservices, modular, etc.)
+
+### 3. 📦 Key Components
+List the main modules/components and what each one does.
+
+### 4. 🔗 Dependencies
+- External dependencies and their purposes
+- Internal dependencies between modules
+- Any notable third-party integrations
+
+### 5. 🔐 Security Considerations
+- Any security-sensitive components identified
+- Authentication/Authorization mechanisms if visible
+- Areas that may need security review
+
+### 6. 📊 Code Quality Indicators
+- Test coverage presence
+- CI/CD pipeline configuration
+- Documentation quality
+- Code organization assessment
+
+Be specific and reference actual file paths and code where relevant.`;
+
+        const messages = [
+            vscode.LanguageModelChatMessage.User(prompt)
+        ];
+
+        try {
+            const chatResponse = await request.model.sendRequest(messages, {}, token);
+            for await (const fragment of chatResponse.text) {
+                stream.markdown(fragment);
+            }
+            stream.markdown('\n');
+        } catch (error) {
+            throw error;
+        }
+    }
+
+    private async generateRepoArchitectureDiagram(
+        request: vscode.ChatRequest,
+        stream: vscode.ChatResponseStream,
+        token: vscode.CancellationToken,
+        repoData: { name?: string; defaultBranch?: string; webUrl?: string },
+        structure: Array<{ path: string; isFolder: boolean }>,
+        keyFiles: Map<string, string>
+    ): Promise<void> {
+        // Build context from structure and key files
+        const folderSummary = structure
+            .filter(s => s.isFolder)
+            .map(s => s.path)
+            .slice(0, 40)
+            .join('\n');
+
+        const fileSummary = structure
+            .filter(s => !s.isFolder)
+            .map(s => s.path)
+            .slice(0, 60)
+            .join('\n');
+
+        let fileContext = '';
+        for (const [path, content] of keyFiles) {
+            // Only include relevant config files for architecture understanding
+            if (path.toLowerCase().includes('package.json') ||
+                path.toLowerCase().includes('requirements') ||
+                path.toLowerCase().includes('dockerfile') ||
+                path.toLowerCase().includes('docker-compose') ||
+                path.toLowerCase().includes('.csproj') ||
+                path.toLowerCase().includes('cargo.toml') ||
+                path.toLowerCase().includes('go.mod')) {
+                fileContext += `\n### File: ${path}\n\`\`\`\n${content.substring(0, 2000)}\n\`\`\`\n`;
+            }
+        }
+
+        const prompt = `You are a software architect. Based on the repository structure below, generate a Mermaid diagram that visualizes the architecture of this codebase.
+
+## Repository: ${repoData.name}
+
+## Folder Structure
+\`\`\`
+${folderSummary}
+\`\`\`
+
+## Key Files
+\`\`\`
+${fileSummary}
+\`\`\`
+
+## Configuration Files
+${fileContext}
+
+---
+
+Generate a Mermaid diagram showing:
+1. Main components/modules and their relationships
+2. Data flow between components
+3. External dependencies and integrations
+4. Layer separation (if applicable: API, Service, Data, etc.)
+
+Use one of these Mermaid diagram types based on what fits best:
+- \`flowchart TD\` for general architecture
+- \`graph LR\` for left-to-right flow
+- \`C4Context\` for C4 style diagrams
+
+IMPORTANT RULES:
+1. Output ONLY the Mermaid code, no explanation before or after
+2. Start directly with the diagram type (e.g., \`flowchart TD\`)
+3. Use meaningful node names based on actual folder/file names
+4. Group related components using subgraphs
+5. Use appropriate styling:
+   - Services/APIs: style with fill:#42a5f5
+   - Data/Storage: style with fill:#66bb6a
+   - External: style with fill:#ffa726
+   - Core: style with fill:#ab47bc
+6. Keep the diagram readable (max 20-25 nodes)
+7. Use clear, short labels
+
+Example format:
+\`\`\`
+flowchart TD
+    subgraph API["🌐 API Layer"]
+        A[Controllers]
+        B[Middleware]
+    end
+    subgraph Service["⚙️ Service Layer"]
+        C[BusinessLogic]
+        D[Handlers]
+    end
+    A --> C
+    B --> A
+    C --> D
+\`\`\`
+
+Now generate the architecture diagram for this repository:`;
+
+        const messages = [
+            vscode.LanguageModelChatMessage.User(prompt)
+        ];
+
+        try {
+            let mermaidCode = '';
+            const chatResponse = await request.model.sendRequest(messages, {}, token);
+            
+            for await (const fragment of chatResponse.text) {
+                mermaidCode += fragment;
+            }
+
+            // Clean up the mermaid code - remove markdown code blocks if present
+            mermaidCode = mermaidCode.trim();
+            if (mermaidCode.startsWith('```mermaid')) {
+                mermaidCode = mermaidCode.replace(/^```mermaid\n?/, '').replace(/\n?```$/, '');
+            } else if (mermaidCode.startsWith('```')) {
+                mermaidCode = mermaidCode.replace(/^```\n?/, '').replace(/\n?```$/, '');
+            }
+
+            // Store for the viewer
+            lastArchitectureDiagram = mermaidCode;
+
+            // Show button for interactive Mermaid viewer
+            stream.markdown('An architecture diagram has been generated for this repository.\n\n');
+            stream.button({
+                command: 'micy.openArchitectureDiagram',
+                title: '🏗️ Open Architecture Diagram'
+            });
+            stream.markdown('\n\n*Click the button above to view the interactive diagram with zoom, export & edit options.*\n');
+
+        } catch (error) {
+            throw error;
+        }
+    }
+
+    private async generateOnboardingGuide(
+        request: vscode.ChatRequest,
+        stream: vscode.ChatResponseStream,
+        token: vscode.CancellationToken,
+        repoData: { name?: string; defaultBranch?: string; webUrl?: string },
+        structure: Array<{ path: string; isFolder: boolean }>,
+        keyFiles: Map<string, string>
+    ): Promise<void> {
+        // Build context from key files
+        let fileContext = '';
+        for (const [path, content] of keyFiles) {
+            if (path.toLowerCase().includes('readme') || 
+                path.toLowerCase().includes('package.json') ||
+                path.toLowerCase().includes('requirements') ||
+                path.toLowerCase().includes('contributing') ||
+                path.toLowerCase().includes('docker') ||
+                path.toLowerCase().includes('pipeline')) {
+                fileContext += `\n### File: ${path}\n\`\`\`\n${content}\n\`\`\`\n`;
+            }
+        }
+
+        const prompt = `You are a senior developer creating an onboarding guide for a new team member. Based on this repository, create a practical guide for getting started.
+
+## Repository: ${repoData.name}
+
+## Relevant Configuration Files
+${fileContext}
+
+---
+
+Please create a comprehensive onboarding guide with the following sections:
+
+### 1. 🚀 Quick Start
+Step-by-step instructions to:
+- Clone the repository
+- Install prerequisites
+- Set up the development environment
+- Run the application locally
+
+### 2. 📋 Prerequisites
+- Required software (with specific versions if detectable)
+- Required accounts or access permissions
+- Environment setup needs
+
+### 3. 🔧 Configuration
+- Environment variables needed (list them)
+- Configuration files to modify
+- Secrets or credentials required (DO NOT include actual values)
+
+### 4. 🏃 Running the Project
+- Development mode commands
+- Build commands
+- Test commands
+- Common tasks
+
+### 5. 📝 Whitelisting & Access Requirements
+Based on the repository type, list any potential:
+- Service principal permissions needed
+- Network/firewall whitelisting
+- Azure/AWS/GCP resource access
+- API key registrations
+- Internal Microsoft (or org) access requests
+
+### 6. 🔌 Integration Guide
+If someone wants to use this as a library/dependency:
+- How to install/reference it
+- Basic usage example
+- Configuration needed
+- Common integration patterns
+
+### 7. ⚠️ Common Gotchas
+- Known issues new developers face
+- Platform-specific considerations
+- Tips for smoother onboarding
+
+Be specific with actual commands and file paths from the repository. If information isn't available, clearly state what the user should look for or who to ask.`;
+
+        const messages = [
+            vscode.LanguageModelChatMessage.User(prompt)
+        ];
+
+        try {
+            const chatResponse = await request.model.sendRequest(messages, {}, token);
+            for await (const fragment of chatResponse.text) {
+                stream.markdown(fragment);
+            }
+            stream.markdown('\n');
+        } catch (error) {
+            throw error;
+        }
+    }
+
     private async handleTaskCommand(
         request: vscode.ChatRequest,
         stream: vscode.ChatResponseStream,
@@ -2194,28 +3395,79 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
             return {};
         }
 
-        stream.markdown(`📋 **Planning task: ${taskDescription}**\n\n`);
-        stream.progress('Analyzing workspace and planning...');
+        stream.markdown(`# 📋 SK Multi-Agent Task Execution\n\n`);
+        stream.markdown(`**Task:** ${taskDescription}\n\n`);
+        stream.markdown('*Using Semantic Kernel orchestrated agents to plan, analyze, and execute*\n\n');
+        stream.markdown('---\n\n');
 
-        // Call Python backend for task planning
-        const result = await this.pythonBridge.planTask(taskDescription, (update: string) => {
-            stream.markdown(update);
-        });
+        try {
+            // Get language model
+            const [model] = await vscode.lm.selectChatModels({
+                vendor: 'copilot',
+                family: 'gpt-4o'
+            });
 
-        if (result.todoList) {
-            this.todoTreeProvider.updateTodos(result.todoList);
-        }
-
-        stream.markdown('\n\n---\n');
-        stream.markdown('📋 **Task plan created** - Check the Micy panel for detailed steps\n');
-
-        return {
-            metadata: {
-                command: 'task',
-                taskDescription: taskDescription,
-                status: result.status
+            if (!model) {
+                stream.markdown('❌ No language model available. Please ensure GitHub Copilot is active.\n');
+                return {};
             }
-        };
+
+            // Use SK Orchestrator for multi-agent workflow
+            const skOrchestrator = this.getSKOrchestrator();
+            const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+
+            // Configure the SK orchestrator with the model and token
+            skOrchestrator.configure(model, token);
+
+            // Execute SK-based task workflow
+            stream.markdown('## 🤖 Agent Orchestration\n\n');
+            stream.progress('Starting Semantic Kernel multi-agent workflow...');
+
+            const result = await skOrchestrator.executeTask(
+                taskDescription,
+                stream
+            );
+
+            // Display results
+            stream.markdown('\n---\n');
+            stream.markdown('## 📊 Orchestration Results\n\n');
+            
+            if (result.success) {
+                stream.markdown('✅ **Task workflow completed successfully**\n\n');
+                stream.markdown(`### Summary:\n\n${result.summary}\n\n`);
+            } else {
+                stream.markdown(`❌ **Task workflow failed**\n\n${result.summary}\n\n`);
+            }
+
+            // Show memory bank location
+            const memoryBankPath = workspaceFolder ? `${workspaceFolder}/.micy/memory_bank.md` : null;
+
+            stream.markdown('\n---\n');
+            stream.markdown('## 📁 Memory Bank\n\n');
+            stream.markdown('Agent decisions and insights have been logged to `.micy/memory_bank.md`\n\n');
+            if (memoryBankPath) {
+                stream.button({
+                    title: '📋 View Memory Bank',
+                    command: 'vscode.open',
+                    arguments: [vscode.Uri.file(memoryBankPath)]
+                });
+            }
+
+            return {
+                metadata: {
+                    command: 'task',
+                    taskDescription: taskDescription,
+                    status: result.success ? 'completed' : 'failed',
+                    multiAgent: true,
+                    orchestrator: 'semantic-kernel'
+                }
+            };
+
+        } catch (error) {
+            const errorMsg = error instanceof Error ? error.message : String(error);
+            stream.markdown(`\n❌ **Error**: ${errorMsg}\n`);
+            return { errorDetails: { message: errorMsg } };
+        }
     }
 
     private async handleGeneralQuery(
@@ -2228,6 +3480,7 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
         stream.markdown('- **`/setup`** - Configure Azure DevOps connection\n');
         stream.markdown('- **`/bug <ADO-BUG-ID>`** - Fetch bug details, analyze, and prepare a fix\n');
         stream.markdown('- **`/review <ADO-PR-URL>`** - Review code in a Pull Request\n');
+        stream.markdown('- **`/analyze <ADO-REPO-URL>`** - Analyze an ADO repository in detail\n');
         stream.markdown('- **`/task <description>`** - Plan and execute complex tasks\n\n');
 
         // Show configuration status

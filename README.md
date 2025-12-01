@@ -16,6 +16,13 @@ An AI-powered full-stack engineering assistant that integrates directly with VS 
 - Identify issues and suggest improvements
 - Support for multiple languages (TypeScript, Python, C#, Java)
 
+### 🔬 Repository Analysis (`/analyze`)
+- Analyze any Azure DevOps repository in detail
+- Understand what the codebase does at a high level
+- Identify architecture patterns and key components
+- Get integration and onboarding guidance
+- Learn about prerequisites and whitelisting requirements
+
 ### 📋 Task Planning (`/task`)
 - Break down complex tasks into actionable steps
 - Create TODO lists with agent assignments
@@ -115,6 +122,32 @@ This will:
 2. Analyze code changes
 3. Provide detailed review comments
 4. Highlight issues by severity (errors, warnings, suggestions)
+
+#### Analyze a Repository
+```
+@micy /analyze https://dev.azure.com/org/project/_git/my-repo
+```
+or simply:
+```
+@micy /analyze my-repo
+```
+This will:
+1. Fetch repository structure from Azure DevOps
+2. Analyze folder organization and key files
+3. Generate an AI-powered analysis including:
+   - **Executive Summary**: What the repository does
+   - **Architecture Overview**: Technologies, patterns, and components
+   - **Key Components**: Main modules and their purposes
+   - **Dependencies**: External and internal dependencies
+   - **Security Considerations**: Security-sensitive areas identified
+   - **Code Quality Indicators**: Tests, CI/CD, documentation
+4. Generate an Onboarding Guide:
+   - Quick start instructions
+   - Prerequisites and setup
+   - Configuration requirements
+   - Whitelisting and access requirements
+   - Integration guide for using the repo as a dependency
+   - Common gotchas and tips
 
 #### Plan a Task
 ```

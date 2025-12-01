@@ -38,6 +38,10 @@
             "description": "Review code from an Azure DevOps PR. Usage: /review <ADO-PR-URL>"
           },
           {
+            "name": "analyze",
+            "description": "Analyze an ADO repository in detail. Usage: /analyze <ADO-REPO-URL>"
+          },
+          {
             "name": "task",
             "description": "Plan and execute a task. Usage: /task <description>"
           },
@@ -74,6 +78,10 @@
         "title": "Micy: Open Flow Diagram"
       },
       {
+        "command": "micy.openArchitectureDiagram",
+        "title": "Micy: Open Architecture Diagram"
+      },
+      {
         "command": "micy.openPRReviewView",
         "title": "Micy: Open PR Review (Diff View)"
       }
@@ -91,11 +99,13 @@
       "micy-agents": [
         {
           "id": "micy.agentStatus",
-          "name": "Agent Status"
+          "name": "Agent Status",
+          "icon": "resources/micy-icon.svg"
         },
         {
           "id": "micy.todoList",
-          "name": "TODO List"
+          "name": "TODO List",
+          "icon": "resources/micy-icon.svg"
         }
       ]
     },
@@ -146,6 +156,7 @@
     "typescript": "^5.6.3"
   },
   "dependencies": {
-    "axios": "^1.6.0"
+    "axios": "^1.6.0",
+    "semantic-kernel": "^0.3.0"
   }
 }
