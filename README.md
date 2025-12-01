@@ -1,20 +1,38 @@
 # AI Engineer Micy - VS Code Extension
 
-An AI-powered full-stack engineering assistant that integrates directly with VS Code chat interface. Micy can fix bugs, review code, and plan complex tasks using Azure DevOps integration.
+An AI-powered full-stack engineering assistant that integrates directly with VS Code chat interface. Micy can fix bugs, review code (both PRs and local changes), and plan complex tasks using Azure DevOps integration and Semantic Kernel multi-agent orchestration.
 
 ## Features
 
 ### 🐛 Bug Fixing (`/bug`)
 - Fetch bug details from Azure DevOps
-- Analyze root cause
-- Generate fix suggestions
+- Analyze root cause using SK multi-agent system
+- Generate fix suggestions with code
 - Create pull requests automatically
 
 ### 👀 Code Review (`/review`)
 - Review PRs from Azure DevOps
-- Provide experienced engineer feedback
-- Identify issues and suggest improvements
-- Support for multiple languages (TypeScript, Python, C#, Java)
+- **SK Multi-Agent Review System:**
+  - 🐛 **Bugs & Quality Agent**: Logic errors, code quality, performance issues
+  - 🔒 **Security Agent**: Vulnerabilities with Microsoft SFI (Secure Future Initiative) mapping
+  - 🔄 **DRY Agent**: Code duplication detection with refactored solutions
+  - 🧪 **Testing Agent**: Complete runnable unit test suggestions
+- **PR Score Card**: Quality metrics at a glance
+- **PR Summary**: AI-generated explanation of what the PR achieves
+- **Call Flow Diagrams**: ASCII visualization of code interactions
+- **Duplicate Detection**: Avoids posting comments already made by other reviewers
+- **Inline Ignore Buttons**: Exclude specific comments from being posted
+- Support for multiple languages (TypeScript, Python, C#, Java, Go, Rust, etc.)
+
+### 🔍 Local Code Review (`/review_local`) - NEW!
+- Review local uncommitted changes before raising a PR
+- Same powerful SK multi-agent review as PR review
+- **Scope options:**
+  - `staged` - Review only staged changes
+  - `unstaged` - Review only unstaged changes  
+  - `all` - Review all changes (default)
+- **Apply Fix Buttons**: Apply suggested fixes directly to your files
+- **Bulk Actions**: Apply all fixes at once or review one-by-one
 
 ### 🔬 Repository Analysis (`/analyze`)
 - Analyze any Azure DevOps repository in detail
@@ -29,38 +47,42 @@ An AI-powered full-stack engineering assistant that integrates directly with VS 
 - Orchestrate work across sub-agents
 - Track progress visually
 
+### 🔐 Authentication
+- **Microsoft SSO (NEW!)**: Sign in with your organizational Microsoft account
+- **Personal Access Token (PAT)**: Traditional authentication method
+- Run `/setup` to configure authentication
+
 ## Architecture
 
 ```
-┌─────────────────────────────────────────────────────────┐
-│                    VS Code Extension                     │
-│  ┌─────────────────────────────────────────────────┐   │
-│  │              @micy Chat Participant              │   │
-│  │   /bug    │    /review    │    /task            │   │
-│  └─────────────────────────────────────────────────┘   │
-│                          │                              │
-│  ┌─────────────────────────────────────────────────┐   │
-│  │              Python Bridge (IPC)                 │   │
-│  └─────────────────────────────────────────────────┘   │
-└─────────────────────────────────────────────────────────┘
-                           │
-┌─────────────────────────────────────────────────────────┐
-│                   Python Backend                         │
-│  ┌──────────────────────────────────────────────────┐  │
-│  │              Orchestrator Agent                   │  │
-│  │     (Plans TODO, delegates, tracks progress)      │  │
-│  └──────────────────────────────────────────────────┘  │
-│           │              │              │               │
-│  ┌────────────┐  ┌────────────┐  ┌────────────┐       │
-│  │ Bug Fixer  │  │  Code      │  │   Task     │       │
-│  │   Agent    │  │  Reviewer  │  │  Planner   │       │
-│  └────────────┘  └────────────┘  └────────────┘       │
-│                          │                              │
-│  ┌──────────────────────────────────────────────────┐  │
-│  │           Azure DevOps Client                     │  │
-│  │     (Bugs, PRs, Work Items, Git)                  │  │
-│  └──────────────────────────────────────────────────┘  │
-└─────────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────┐
+│                      VS Code Extension                           │
+│  ┌───────────────────────────────────────────────────────────┐  │
+│  │                @micy Chat Participant                      │  │
+│  │  /bug  │  /review  │  /review_local  │  /analyze  │ /task │  │
+│  └───────────────────────────────────────────────────────────┘  │
+│                              │                                   │
+│  ┌───────────────────────────────────────────────────────────┐  │
+│  │            Semantic Kernel Orchestrator                    │  │
+│  │     (Multi-agent coordination, plugin management)          │  │
+│  └───────────────────────────────────────────────────────────┘  │
+│           │              │              │              │         │
+│  ┌────────────┐  ┌────────────┐  ┌────────────┐  ┌──────────┐  │
+│  │   Bugs &   │  │  Security  │  │    DRY     │  │  Testing │  │
+│  │  Quality   │  │   Agent    │  │   Agent    │  │  Agent   │  │
+│  │   Agent    │  │  (SFI)     │  │            │  │          │  │
+│  └────────────┘  └────────────┘  └────────────┘  └──────────┘  │
+│                              │                                   │
+│  ┌───────────────────────────────────────────────────────────┐  │
+│  │                 Authentication Layer                       │  │
+│  │         Microsoft SSO  │  Personal Access Token           │  │
+│  └───────────────────────────────────────────────────────────┘  │
+│                              │                                   │
+│  ┌───────────────────────────────────────────────────────────┐  │
+│  │                Azure DevOps Client                         │  │
+│  │        (Bugs, PRs, Work Items, Git, Comments)             │  │
+│  └───────────────────────────────────────────────────────────┘  │
+└─────────────────────────────────────────────────────────────────┘
 ```
 
 ## Installation
@@ -82,11 +104,18 @@ An AI-powered full-stack engineering assistant that integrates directly with VS 
    pip install -r python/requirements.txt
    ```
 
-3. **Configure Azure DevOps (optional):**
-   Open VS Code Settings and configure:
+3. **Configure Azure DevOps:**
+   
+   Run the setup wizard in VS Code Chat:
+   ```
+   @micy /setup
+   ```
+   
+   Or manually configure in VS Code Settings:
    - `micy.adoOrganization`: Your ADO organization URL (e.g., `https://dev.azure.com/myorg`)
    - `micy.adoProject`: Your project name
-   - `micy.adoPat`: Your Personal Access Token
+   - `micy.adoAuthMethod`: `microsoft` (SSO) or `pat` (Personal Access Token)
+   - `micy.adoPat`: Your Personal Access Token (only if using PAT auth)
 
 ## Usage
 
@@ -97,6 +126,17 @@ An AI-powered full-stack engineering assistant that integrates directly with VS 
 3. Type `@micy` followed by a command
 
 ### Commands
+
+#### Setup Authentication
+```
+@micy /setup
+```
+This will guide you through:
+1. Choose authentication method (Microsoft SSO or PAT)
+2. Enter your Azure DevOps organization URL
+3. Enter your project name
+4. Sign in or enter PAT
+5. Test the connection
 
 #### Fix a Bug
 ```
@@ -119,9 +159,34 @@ or simply:
 ```
 This will:
 1. Fetch PR details from Azure DevOps
-2. Analyze code changes
-3. Provide detailed review comments
-4. Highlight issues by severity (errors, warnings, suggestions)
+2. Generate PR Score Card with quality metrics
+3. Generate PR Summary explaining what the PR achieves
+4. Create call flow diagrams
+5. Run SK multi-agent code review:
+   - Bugs & Quality analysis
+   - Security review with SFI mapping
+   - DRY/duplication check
+   - Unit test suggestions
+6. Detect duplicate comments already on the PR
+7. Display review comments with inline ignore buttons
+8. Option to post comments to ADO PR
+
+#### Review Local Changes (Pre-PR Review)
+```
+@micy /review_local
+```
+or with scope:
+```
+@micy /review_local staged
+@micy /review_local unstaged
+@micy /review_local all
+```
+This will:
+1. Get your local git changes (staged, unstaged, or all)
+2. Run the same SK multi-agent review as PR review
+3. Display findings with severity levels
+4. Provide "Apply Fix" buttons to apply suggestions directly
+5. Option to apply all fixes at once
 
 #### Analyze a Repository
 ```
@@ -172,7 +237,8 @@ Click on the **AI Engineer Micy** icon in the Activity Bar to see:
 |---------|-------------|---------|
 | `micy.adoOrganization` | Azure DevOps organization URL | `""` |
 | `micy.adoProject` | Azure DevOps project name | `""` |
-| `micy.adoPat` | Personal Access Token for ADO | `""` |
+| `micy.adoAuthMethod` | Authentication method (`microsoft` or `pat`) | `"pat"` |
+| `micy.adoPat` | Personal Access Token for ADO (only needed if not using Microsoft SSO) | `""` |
 | `micy.pythonPath` | Path to Python executable | `"python"` |
 
 ## Development
@@ -185,12 +251,19 @@ AI_Engineer_Micy/
 │   ├── extension.ts              # Extension entry point
 │   ├── chat/
 │   │   └── chatParticipant.ts    # Chat participant handler
+│   ├── agents/
+│   │   └── sk/                   # Semantic Kernel agents
+│   │       ├── skOrchestrator.ts # SK multi-agent orchestrator
+│   │       ├── skPlugins.ts      # SK plugins for review tasks
+│   │       └── skKernel.ts       # SK kernel configuration
 │   ├── bridge/
-│   │   └── pythonBridge.ts       # Python IPC bridge
+│   │   └── pythonBridge.ts       # Python IPC bridge (legacy)
+│   ├── setup/
+│   │   └── setupWizard.ts        # ADO setup & authentication
 │   └── views/
 │       ├── agentPanelProvider.ts # Agent status tree view
 │       └── todoTreeProvider.ts   # TODO list tree view
-├── python/                       # Python source (AI backend)
+├── python/                       # Python source (legacy backend)
 │   ├── main.py                   # Python entry point
 │   ├── agents/
 │   │   ├── base_agent.py         # Base agent class
@@ -220,6 +293,23 @@ npm run watch
 ### Testing
 
 Press `F5` in VS Code to launch the Extension Development Host.
+
+## Microsoft Secure Future Initiative (SFI) Integration
+
+The Security Agent maps findings to Microsoft SFI pillars and principles:
+
+### SFI Pillars
+- **Protect Identities and Secrets**: Credential handling, secret management
+- **Protect Tenants and Isolate Production Systems**: Multi-tenancy, isolation
+- **Protect Networks**: Network security, data in transit
+- **Protect Engineering Systems**: Build pipeline security, supply chain
+- **Monitor and Detect Threats**: Logging, monitoring, alerting
+- **Accelerate Response and Remediation**: Incident response capabilities
+
+### SFI Principles
+- **Secure by Default**: Security enabled out of the box
+- **Secure by Design**: Security built into architecture
+- **Secure Operations**: Operational security practices
 
 ## Contributing
 
