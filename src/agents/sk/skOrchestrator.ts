@@ -416,6 +416,9 @@ export class SKOrchestrator {
             sfiPrinciple?: string;
         }> = [];
 
+        // Collect all raw outputs for aggregated parsing
+        let allRawOutputs = '';
+
         try {
             // Build existing comments context
             let existingCommentsContext = '';
@@ -425,140 +428,124 @@ export class SKOrchestrator {
                 ).join('\n');
             }
 
-            // Step 1: Analyzer Agent - Understand the PR
-            stream.progress('🔍 Step 1/5: Analyzing PR structure...');
-            stream.markdown(`### Step 1: PR Analysis (Analyzer Agent)\n\n`);
+            // Prepare files for agents (limit to reasonable size)
+            const filesToReview = prDetails.files.slice(0, 8);
+
+            // Step 1: Bugs & Code Quality Agent
+            stream.progress('🐛 Step 1/4: Analyzing bugs and code quality...');
+            stream.markdown(`---\n\n`);
+            stream.markdown(`## 🐛 Step 1/4: Bugs & Code Quality Review\n\n`);
+            stream.markdown(`> **Agent:** Bugs & Quality Reviewer\n\n`);
             
-            const analysisResult = await this.sk.invokeFunction<string>(
-                'analyzeCode',
-                'AnalyzerPlugin',
-                {
-                    code: prDetails.files.map(f => `// ${f.path}\n${f.content}`).join('\n\n'),
-                    context: `PR Title: ${prDetails.title}\nDescription: ${prDetails.description || 'None'}`
-                }
-            );
-            
-            stream.markdown(`${analysisResult}\n\n`);
-            this.sk.logHandoff('analyzer', 'security-reviewer', 'PR structure analyzed, starting security review');
-
-            // Step 2: Security Agent - Security-focused review
-            stream.progress('🔒 Step 2/5: Security review...');
-            stream.markdown(`### Step 2: Security Review (Security Agent)\n\n`);
-
-            for (const file of prDetails.files.slice(0, 5)) { // Limit to 5 files for performance
-                if (file.content) {
-                    const securityResult = await this.sk.invokeFunction<string>(
-                        'reviewSecurity',
-                        'ReviewerPlugin',
-                        {
-                            code: file.content,
-                            filePath: file.path
-                        }
-                    );
-                    
-                    // Parse security findings
-                    const securityIssues = this.parseReviewComments(securityResult || '', file.path);
-                    allReviews.push(...securityIssues);
-                    
-                    if (securityIssues.length > 0) {
-                        stream.markdown(`**${file.path}**: Found ${securityIssues.length} security finding(s)\n`);
-                    }
-                }
-            }
-            
-            stream.markdown(`\n`);
-            this.sk.logHandoff('security-reviewer', 'code-reviewer', 'Security review complete, starting code quality review');
-
-            // Step 3: Reviewer Agent - Code quality review
-            stream.progress('📝 Step 3/5: Code quality review...');
-            stream.markdown(`### Step 3: Code Quality Review (Reviewer Agent)\n\n`);
-
-            const prReviewResult = await this.sk.invokeFunction<string>(
-                'reviewPRFiles',
+            const bugsResult = await this.sk.invokeFunction<string>(
+                'reviewBugsAndQuality',
                 'ReviewerPlugin',
                 {
-                    files: prDetails.files.slice(0, 5).map(f => ({
+                    files: filesToReview.map(f => ({
                         path: f.path,
                         content: f.content,
                         changeType: f.changeType
                     })),
                     prTitle: prDetails.title,
-                    prDescription: prDetails.description,
                     existingComments: existingCommentsContext
                 }
             );
-
-            stream.markdown(`${prReviewResult || 'No review output'}\n\n`);
             
-            // Parse code quality findings
-            const codeReviewIssues = this.parseReviewComments(prReviewResult || '', 'multiple');
-            allReviews.push(...codeReviewIssues);
-            
-            this.sk.logHandoff('code-reviewer', 'duplicate-detector', 'Code review complete, checking for duplicates');
+            // Display cleaned output (without REVIEW_DATA), keep raw for parsing
+            const bugsDisplay = this.stripReviewDataForDisplay(bugsResult || '');
+            stream.markdown(`${bugsDisplay || 'No issues found'}\n\n`);
+            allRawOutputs += (bugsResult || '') + '\n\n';
+            this.sk.logHandoff('bugs-quality-reviewer', 'security-reviewer', 'Bugs/quality review complete');
 
-            // Step 4: Duplicate Detection Agent
-            stream.progress('🔄 Step 4/5: Detecting code duplicates...');
-            stream.markdown(`### Step 4: Duplicate Detection (DRY Agent)\n\n`);
+            // Step 2: Security Agent with SFI mapping
+            stream.progress('🔒 Step 2/4: Security review with SFI mapping...');
+            stream.markdown(`---\n\n`);
+            stream.markdown(`## 🔒 Step 2/4: Security Review (SFI Mapped)\n\n`);
+            stream.markdown(`> **Agent:** Security Reviewer\n\n`);
+
+            const securityResult = await this.sk.invokeFunction<string>(
+                'reviewSecurity',
+                'ReviewerPlugin',
+                {
+                    files: filesToReview.map(f => ({
+                        path: f.path,
+                        content: f.content,
+                        changeType: f.changeType
+                    })),
+                    prTitle: prDetails.title,
+                    existingComments: existingCommentsContext
+                }
+            );
+            
+            // Display cleaned output (without REVIEW_DATA), keep raw for parsing
+            const securityDisplay = this.stripReviewDataForDisplay(securityResult || '');
+            stream.markdown(`${securityDisplay || 'No security issues found'}\n\n`);
+            allRawOutputs += (securityResult || '') + '\n\n';
+            this.sk.logHandoff('security-reviewer', 'duplicate-detector', 'Security review complete');
+
+            // Step 3: Duplicate Detection Agent
+            stream.progress('🔄 Step 3/4: Detecting code duplicates...');
+            stream.markdown(`---\n\n`);
+            stream.markdown(`## 🔄 Step 3/4: Duplicate Code Detection\n\n`);
+            stream.markdown(`> **Agent:** DRY Analyzer\n\n`);
 
             const duplicateResult = await this.sk.invokeFunction<string>(
                 'detectDuplicates',
                 'ReviewerPlugin',
                 {
-                    files: prDetails.files.slice(0, 5).map(f => ({
+                    files: filesToReview.map(f => ({
                         path: f.path,
-                        content: f.content
-                    }))
+                        content: f.content,
+                        changeType: f.changeType
+                    })),
+                    prTitle: prDetails.title
                 }
             );
-
-            stream.markdown(`${duplicateResult || 'No duplicates found'}\n\n`);
             
-            // Parse duplicate findings
-            const duplicateIssues = this.parseReviewComments(duplicateResult || '', 'duplicates');
-            allReviews.push(...duplicateIssues);
-            
-            this.sk.logHandoff('duplicate-detector', 'test-generator', 'Duplicate check complete, suggesting tests');
+            // Display cleaned output (without REVIEW_DATA), keep raw for parsing
+            const duplicateDisplay = this.stripReviewDataForDisplay(duplicateResult || '');
+            stream.markdown(`${duplicateDisplay || 'No duplicates found'}\n\n`);
+            allRawOutputs += (duplicateResult || '') + '\n\n';
+            this.sk.logHandoff('duplicate-detector', 'test-suggester', 'Duplicate detection complete');
 
-            // Step 5: Test Suggestion Agent
-            stream.progress('🧪 Step 5/5: Suggesting unit tests...');
-            stream.markdown(`### Step 5: Test Suggestions (Testing Agent)\n\n`);
+            // Step 4: Unit Test Suggestion Agent
+            stream.progress('🧪 Step 4/4: Generating unit test suggestions...');
+            stream.markdown(`---\n\n`);
+            stream.markdown(`## 🧪 Step 4/4: Unit Test Suggestions\n\n`);
+            stream.markdown(`> **Agent:** Test Generator\n\n`);
 
-            // Get language from file extensions
-            const getLanguage = (path: string): string => {
-                if (path.endsWith('.ts') || path.endsWith('.tsx')) return 'TypeScript';
-                if (path.endsWith('.js') || path.endsWith('.jsx')) return 'JavaScript';
-                if (path.endsWith('.py')) return 'Python';
-                if (path.endsWith('.cs')) return 'C#';
-                if (path.endsWith('.java')) return 'Java';
-                return 'TypeScript';
-            };
+            // Filter to non-test files only
+            const nonTestFiles = filesToReview.filter(f => 
+                !f.path.includes('.test.') && 
+                !f.path.includes('.spec.') && 
+                !f.path.includes('__tests__')
+            ).slice(0, 3);
 
-            for (const file of prDetails.files.slice(0, 3)) { // Limit test suggestions
-                if (file.content && !file.path.includes('.test.') && !file.path.includes('.spec.')) {
-                    const testResult = await this.sk.invokeFunction<string>(
-                        'suggestTests',
-                        'ReviewerPlugin',
-                        {
-                            code: file.content,
-                            filePath: file.path,
-                            language: getLanguage(file.path)
-                        }
-                    );
-                    
-                    // Add test suggestion as a review comment
-                    allReviews.push({
-                        filePath: file.path,
-                        line: 1,
-                        severity: 'suggestion',
-                        comment: `Missing unit tests. Consider adding the following tests:\n\n${(testResult || '').substring(0, 500)}...`,
-                        suggestedCode: testResult || undefined
-                    });
-                    
-                    stream.markdown(`**${file.path}**: Test suggestions generated\n`);
-                }
+            if (nonTestFiles.length > 0) {
+                const testResult = await this.sk.invokeFunction<string>(
+                    'suggestUnitTests',
+                    'ReviewerPlugin',
+                    {
+                        files: nonTestFiles.map(f => ({
+                            path: f.path,
+                            content: f.content,
+                            changeType: f.changeType
+                        })),
+                        prTitle: prDetails.title
+                    }
+                );
+                
+                // Display cleaned output (without REVIEW_DATA), keep raw for parsing
+                const testDisplay = this.stripReviewDataForDisplay(testResult || '');
+                stream.markdown(`${testDisplay || 'No test suggestions'}\n\n`);
+                allRawOutputs += (testResult || '') + '\n\n';
+            } else {
+                stream.markdown(`*All files are test files - no additional tests needed*\n\n`);
             }
 
-            stream.markdown(`\n`);
+            // Parse all REVIEW_DATA from aggregated outputs using the comprehensive parser
+            const parsedComments = this.parseReviewDataBlocks(allRawOutputs);
+            allReviews.push(...parsedComments);
 
             // Summary
             stream.markdown(`---\n\n`);
@@ -599,7 +586,173 @@ export class SKOrchestrator {
     }
 
     /**
-     * Parse review comments from AI output
+     * Format the output for display - convert raw [ISSUE] blocks to readable markdown
+     * and remove technical artifacts
+     */
+    private stripReviewDataForDisplay(output: string): string {
+        let cleaned = output;
+        
+        // Remove HTML comment markers (but keep content)
+        cleaned = cleaned.replace(/<!--\s*REVIEW_DATA\s*/gi, '');
+        cleaned = cleaned.replace(/\s*REVIEW_DATA\s*-->/gi, '');
+        
+        // Remove various headers the LLM might add
+        cleaned = cleaned.replace(/#+\s*Structured\s*Data\s*Section\s*/gi, '');
+        cleaned = cleaned.replace(/\*\*Structured\s*Data\s*Section\*\*\s*/gi, '');
+        cleaned = cleaned.replace(/Structured\s*Data\s*Section:?\s*/gi, '');
+        cleaned = cleaned.replace(/#+\s*Machine[- ]?Readable\s*(Review\s*)?Data\s*/gi, '');
+        cleaned = cleaned.replace(/\*\*Machine[- ]?Readable\s*(Review\s*)?Data\*\*\s*/gi, '');
+        cleaned = cleaned.replace(/Machine[- ]?Readable\s*(Review\s*)?Data:?\s*/gi, '');
+        cleaned = cleaned.replace(/^#+\s*REVIEW[_\s]?DATA\s*$/gim, '');
+        cleaned = cleaned.replace(/^\*\*REVIEW[_\s]?DATA\*\*\s*$/gim, '');
+        
+        // Convert [ISSUE] blocks to readable markdown format
+        cleaned = this.formatIssueBlocksForDisplay(cleaned);
+        
+        // Clean up artifacts
+        cleaned = cleaned.replace(/```\s*```/g, '');
+        cleaned = cleaned.replace(/```\n\s*```/g, '');
+        cleaned = cleaned.replace(/\n{3,}/g, '\n\n');
+        
+        return cleaned.trim();
+    }
+
+    /**
+     * Convert raw [ISSUE]...[/ISSUE] blocks into nicely formatted markdown
+     */
+    private formatIssueBlocksForDisplay(output: string): string {
+        let result = output;
+        
+        // Find and replace each [ISSUE]...[/ISSUE] block with formatted markdown
+        const issueBlockRegex = /\[ISSUE\]\s*([\s\S]*?)\s*\[\/ISSUE\]/gi;
+        
+        result = result.replace(issueBlockRegex, (match, content) => {
+            // Parse the fields from the block
+            const fileMatch = content.match(/FILE:\s*(.+)/i);
+            const lineMatch = content.match(/LINE:\s*(\d+)/i);
+            const severityMatch = content.match(/SEVERITY:\s*(critical|warning|suggestion)/i);
+            const sfiPillarMatch = content.match(/SFI_PILLAR:\s*(.+)/i);
+            const sfiPrincipleMatch = content.match(/SFI_PRINCIPLE:\s*(.+)/i);
+            const commentMatch = content.match(/COMMENT:\s*([\s\S]*?)(?=SUGGESTED_CODE:|$)/i);
+            const codeMatch = content.match(/SUGGESTED_CODE:\s*([\s\S]*?)$/i);
+            
+            const file = fileMatch ? fileMatch[1].trim() : 'Unknown file';
+            const line = lineMatch ? lineMatch[1].trim() : '?';
+            const severity = severityMatch ? severityMatch[1].toLowerCase() : 'suggestion';
+            const sfiPillar = sfiPillarMatch ? sfiPillarMatch[1].trim() : 'NONE';
+            const sfiPrinciple = sfiPrincipleMatch ? sfiPrincipleMatch[1].trim() : 'NONE';
+            const comment = commentMatch ? commentMatch[1].trim() : '';
+            let suggestedCode = codeMatch ? codeMatch[1].trim() : 'NONE';
+            
+            // Detect language from file extension for syntax highlighting
+            const getLanguage = (filePath: string): string => {
+                const ext = filePath.split('.').pop()?.toLowerCase() || '';
+                const langMap: Record<string, string> = {
+                    'ts': 'typescript', 'tsx': 'typescript',
+                    'js': 'javascript', 'jsx': 'javascript',
+                    'cs': 'csharp', 'py': 'python',
+                    'java': 'java', 'go': 'go',
+                    'rb': 'ruby', 'php': 'php',
+                    'swift': 'swift', 'kt': 'kotlin',
+                    'rs': 'rust', 'cpp': 'cpp', 'c': 'c',
+                    'json': 'json', 'yaml': 'yaml', 'yml': 'yaml',
+                    'xml': 'xml', 'html': 'html', 'css': 'css',
+                    'sql': 'sql', 'sh': 'bash', 'ps1': 'powershell'
+                };
+                return langMap[ext] || '';
+            };
+            
+            const language = getLanguage(file);
+            
+            // Format severity with emoji
+            const severityEmoji = severity === 'critical' ? '🔴' : severity === 'warning' ? '🟡' : '🔵';
+            const severityLabel = severity.charAt(0).toUpperCase() + severity.slice(1);
+            
+            // Get just the filename for cleaner display
+            const fileName = file.split('/').pop() || file;
+            
+            // Build formatted output
+            let formatted = `\n#### ${severityEmoji} ${severityLabel}: \`${fileName}\` (Line ${line})\n\n`;
+            formatted += `📁 **File:** \`${file}\`\n\n`;
+            formatted += `${comment}\n\n`;
+            
+            // Add SFI info if present (in a nice box)
+            if ((sfiPillar && sfiPillar !== 'NONE') || (sfiPrinciple && sfiPrinciple !== 'NONE')) {
+                formatted += `> 🔒 **Security (SFI)**\n`;
+                if (sfiPillar && sfiPillar !== 'NONE') {
+                    formatted += `> - **Pillar:** ${sfiPillar}\n`;
+                }
+                if (sfiPrinciple && sfiPrinciple !== 'NONE') {
+                    formatted += `> - **Principle:** ${sfiPrinciple}\n`;
+                }
+                formatted += '\n';
+            }
+            
+            // Add suggested code if present with proper syntax highlighting
+            if (suggestedCode && suggestedCode.toUpperCase() !== 'NONE') {
+                // Clean up the code - remove any leading/trailing markers
+                suggestedCode = suggestedCode.replace(/^```[\w]*\n?/i, '').replace(/\n?```$/i, '');
+                
+                formatted += `✅ **Suggested Fix:**\n\n`;
+                formatted += `\`\`\`${language}\n${suggestedCode}\n\`\`\`\n`;
+            }
+            
+            formatted += '\n---\n';
+            
+            return formatted;
+        });
+        
+        return result;
+    }
+
+    /**
+     * Parse REVIEW_DATA blocks from AI output - matches the format used in original performAIReviewWithComments
+     * This is the comprehensive parser that extracts structured [ISSUE]...[/ISSUE] blocks
+     */
+    private parseReviewDataBlocks(output: string): Array<{
+        filePath: string;
+        line: number;
+        severity: 'critical' | 'warning' | 'suggestion';
+        comment: string;
+        suggestedCode?: string;
+        sfiPillar?: string;
+        sfiPrinciple?: string;
+    }> {
+        const comments: Array<{
+            filePath: string;
+            line: number;
+            severity: 'critical' | 'warning' | 'suggestion';
+            comment: string;
+            suggestedCode?: string;
+            sfiPillar?: string;
+            sfiPrinciple?: string;
+        }> = [];
+
+        // Use the same regex pattern as the original performAIReviewWithComments
+        const issueRegex = /\[ISSUE\]\s*\n?FILE:\s*(.+?)\s*\n?LINE:\s*(\d+)\s*\n?SEVERITY:\s*(critical|warning|suggestion)\s*\n?SFI_PILLAR:\s*(.+?)\s*\n?SFI_PRINCIPLE:\s*(.+?)\s*\n?COMMENT:\s*([\s\S]*?)\n?SUGGESTED_CODE:\s*([\s\S]*?)\[\/ISSUE\]/gi;
+        
+        let match;
+        while ((match = issueRegex.exec(output)) !== null) {
+            const sfiPillar = match[4].trim();
+            const sfiPrinciple = match[5].trim();
+            const suggestedCode = match[7].trim();
+            
+            comments.push({
+                filePath: match[1].trim(),
+                line: parseInt(match[2], 10),
+                severity: match[3].toLowerCase() as 'critical' | 'warning' | 'suggestion',
+                comment: match[6].trim(),
+                suggestedCode: suggestedCode.toLowerCase() === 'none' ? undefined : suggestedCode,
+                sfiPillar: sfiPillar.toLowerCase() === 'none' ? undefined : sfiPillar,
+                sfiPrinciple: sfiPrinciple.toLowerCase() === 'none' ? undefined : sfiPrinciple
+            });
+        }
+
+        return comments;
+    }
+
+    /**
+     * Legacy parser for unstructured output (fallback)
      */
     private parseReviewComments(
         output: string, 

@@ -27,6 +27,7 @@ interface ReviewComment {
     sfiPrinciple?: string;   // SFI Engineering Principle (e.g., "Secure by Default")
     isDuplicate?: boolean;   // Whether this comment duplicates an existing PR comment
     existingAuthor?: string; // Who already made a similar comment
+    isIgnored?: boolean;     // Whether user has chosen to ignore this comment
 }
 
 // Existing comments from PR threads
@@ -99,6 +100,26 @@ export class MicyChatParticipant implements vscode.Disposable {
         // Register command to post review comments
         context.subscriptions.push(
             vscode.commands.registerCommand('micy.postReviewComments', () => this.postReviewComments())
+        );
+
+        // Register command to manage ignored comments
+        context.subscriptions.push(
+            vscode.commands.registerCommand('micy.manageIgnoredComments', () => this.manageIgnoredComments())
+        );
+
+        // Register command to toggle ignore for a specific comment by index
+        context.subscriptions.push(
+            vscode.commands.registerCommand('micy.toggleIgnoreComment', (index: number) => this.toggleIgnoreComment(index))
+        );
+
+        // Register command to apply a single local fix
+        context.subscriptions.push(
+            vscode.commands.registerCommand('micy.applyLocalFix', (index: number) => this.applyLocalFix(index))
+        );
+
+        // Register command to apply all local fixes
+        context.subscriptions.push(
+            vscode.commands.registerCommand('micy.applyAllLocalFixes', () => this.applyAllLocalFixes())
         );
 
         // Register command to open Mermaid diagram
@@ -1075,6 +1096,8 @@ ${mermaidCode}
                     return await this.handleBugCommand(request, stream, token);
                 case 'review':
                     return await this.handleReviewCommand(request, stream, token);
+                case 'review_local':
+                    return await this.handleReviewLocalCommand(request, stream, token);
                 case 'task':
                     return await this.handleTaskCommand(request, stream, token);
                 case 'analyze':
@@ -1269,6 +1292,404 @@ ${mermaidCode}
         return 'low';
     }
 
+    /**
+     * Handle /review_local command - review local uncommitted changes before raising PR
+     */
+    private async handleReviewLocalCommand(
+        request: vscode.ChatRequest,
+        stream: vscode.ChatResponseStream,
+        token: vscode.CancellationToken
+    ): Promise<vscode.ChatResult> {
+        const scope = request.prompt.trim().toLowerCase() || 'all';
+        
+        // Validate scope parameter
+        if (scope && !['staged', 'unstaged', 'all'].includes(scope)) {
+            stream.markdown('⚠️ Invalid scope. Usage: `/review_local [staged|unstaged|all]`\n\n');
+            stream.markdown('- `staged` - Review only staged changes\n');
+            stream.markdown('- `unstaged` - Review only unstaged changes\n');
+            stream.markdown('- `all` - Review all changes (default)\n');
+            return {};
+        }
+
+        const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+        if (!workspaceFolder) {
+            stream.markdown('❌ No workspace folder open. Please open a folder with a git repository.\n');
+            return {};
+        }
+
+        stream.markdown(`# 🔍 Local Code Review\n\n`);
+        stream.markdown(`*Reviewing ${scope === 'all' ? 'all' : scope} local changes before PR*\n\n`);
+        stream.progress('Fetching local git changes...');
+
+        try {
+            // Get changed files using git
+            const changedFiles = await this.getLocalChangedFiles(workspaceFolder, scope);
+            
+            if (changedFiles.length === 0) {
+                stream.markdown('ℹ️ **No changes found** to review.\n\n');
+                if (scope === 'staged') {
+                    stream.markdown('Try staging some files with `git add` or use `/review_local unstaged`.\n');
+                } else if (scope === 'unstaged') {
+                    stream.markdown('Try making some changes or use `/review_local staged`.\n');
+                } else {
+                    stream.markdown('Make some changes to your code and try again.\n');
+                }
+                return {};
+            }
+
+            // Display changed files
+            stream.markdown(`### 📁 Files to Review (${changedFiles.length})\n\n`);
+            stream.markdown('| File | Status | Lines |\n');
+            stream.markdown('|------|--------|-------|\n');
+            
+            for (const file of changedFiles.slice(0, 15)) {
+                const statusIcon = file.status === 'added' ? '➕' : file.status === 'deleted' ? '➖' : '✏️';
+                const lineCount = file.content ? file.content.split('\n').length : 0;
+                stream.markdown(`| ${statusIcon} \`${file.path}\` | ${file.status} | ${lineCount} |\n`);
+            }
+            
+            if (changedFiles.length > 15) {
+                stream.markdown(`| ... | +${changedFiles.length - 15} more | - |\n`);
+            }
+            stream.markdown('\n---\n\n');
+
+            // Store local review data (different from PR review - no PR ID)
+            lastReviewData = {
+                prId: 'local',
+                repoId: 'local',
+                comments: [],
+                files: changedFiles.map(f => ({
+                    path: f.path,
+                    changeType: f.status,
+                    content: f.content || ''
+                })),
+                title: `Local Review - ${scope} changes`
+            };
+
+            // Use SK multi-agent system for comprehensive code review
+            stream.markdown('## 🤖 SK Multi-Agent Code Review\n\n');
+            stream.markdown('> ⏳ **Please wait...** Orchestrating specialized agents:\n');
+            stream.markdown('> - 🐛 **Bugs & Quality Agent**: Logic errors, code quality, performance\n');
+            stream.markdown('> - 🔒 **Security Agent**: Vulnerabilities with Microsoft SFI mapping\n');
+            stream.markdown('> - 🔄 **DRY Agent**: Code duplication with refactored solutions\n');
+            stream.markdown('> - 🧪 **Testing Agent**: Complete runnable unit tests\n\n');
+            stream.progress('SK agents are reviewing your local changes...');
+
+            let reviewComments: ReviewComment[] = [];
+
+            // Get language model for SK
+            const [model] = await vscode.lm.selectChatModels({
+                vendor: 'copilot',
+                family: 'gpt-4o'
+            });
+
+            if (!model) {
+                stream.markdown('❌ No language model available. Please ensure GitHub Copilot is active.\n');
+                return {};
+            }
+
+            // Use SK Orchestrator for multi-agent review
+            const skOrchestrator = this.getSKOrchestrator();
+            skOrchestrator.configure(model, token);
+
+            const skResult = await skOrchestrator.executeCodeReview(
+                {
+                    prId: 'local',
+                    title: `Local Review - ${scope} changes`,
+                    description: `Reviewing ${scope} local changes before raising PR`,
+                    files: changedFiles.map(f => ({
+                        path: f.path,
+                        content: f.content || '',
+                        changeType: f.status
+                    })),
+                    existingComments: [] // No existing comments for local review
+                },
+                stream
+            );
+
+            // Convert SK review results to ReviewComment format
+            reviewComments = skResult.reviews.map(r => ({
+                filePath: r.filePath,
+                line: r.line,
+                comment: r.comment,
+                severity: (r.severity as 'critical' | 'warning' | 'suggestion') || 'suggestion',
+                suggestedCode: r.suggestedCode,
+                sfiPillar: r.sfiPillar,
+                sfiPrinciple: r.sfiPrinciple,
+                isDuplicate: false,
+                isIgnored: false
+            }));
+
+            // Store comments
+            lastReviewData.comments = reviewComments;
+
+            // Show duplicate summary (none for local review)
+            stream.markdown(`### 📊 Review Results\n\n`);
+            stream.markdown(`| Severity | Count |\n`);
+            stream.markdown(`|----------|-------|\n`);
+            const criticalCount = reviewComments.filter(c => c.severity === 'critical').length;
+            const warningCount = reviewComments.filter(c => c.severity === 'warning').length;
+            const suggestionCount = reviewComments.filter(c => c.severity === 'suggestion').length;
+            stream.markdown(`| 🔴 Critical | **${criticalCount}** |\n`);
+            stream.markdown(`| 🟡 Warning | **${warningCount}** |\n`);
+            stream.markdown(`| 🔵 Suggestion | **${suggestionCount}** |\n`);
+            stream.markdown(`| 📝 Total | **${reviewComments.length}** |\n\n`);
+
+            // Display each comment with inline ignore and apply buttons
+            if (reviewComments.length > 0) {
+                stream.markdown(`### 📋 Review Comments (${reviewComments.length})\n\n`);
+                stream.markdown(`*Click "Ignore" to exclude or "Apply Fix" to apply the suggested fix*\n\n`);
+                
+                for (const comment of reviewComments) {
+                    const index = lastReviewData!.comments.indexOf(comment);
+                    const severityIcon = comment.severity === 'critical' ? '🔴' : comment.severity === 'warning' ? '🟡' : '🔵';
+                    const fileName = comment.filePath.split('/').pop() || comment.filePath;
+                    
+                    stream.markdown(`---\n`);
+                    stream.markdown(`${severityIcon} **${fileName}** (Line ${comment.line})`);
+                    
+                    // Add inline ignore button
+                    stream.button({
+                        command: 'micy.toggleIgnoreComment',
+                        arguments: [index],
+                        title: comment.isIgnored ? '✅ Un-ignore' : '🚫 Ignore'
+                    });
+                    
+                    // Add apply fix button if there's a suggested fix
+                    if (comment.suggestedCode) {
+                        stream.button({
+                            command: 'micy.applyLocalFix',
+                            arguments: [index],
+                            title: '✨ Apply Fix'
+                        });
+                    }
+                    
+                    stream.markdown(`\n\n`);
+                    stream.markdown(`> ${comment.comment.split('\n').join('\n> ')}\n\n`);
+                    
+                    if (comment.suggestedCode) {
+                        stream.markdown(`**Suggested Fix:**\n\`\`\`\n${comment.suggestedCode}\n\`\`\`\n\n`);
+                    }
+                }
+            }
+
+            stream.markdown('\n---\n');
+            stream.markdown('✅ **Local Review Complete**\n\n');
+
+            if (reviewComments.length === 0) {
+                stream.markdown('🎉 **No issues found!** Your code looks good to go.\n');
+            } else {
+                const activeCount = reviewComments.filter(c => !c.isIgnored).length;
+                stream.markdown(`📝 **${activeCount} review comments** found.\n\n`);
+                
+                if (criticalCount > 0) {
+                    stream.markdown(`⚠️ **${criticalCount} critical issues** should be addressed before raising PR.\n\n`);
+                }
+                
+                // Add bulk action buttons
+                stream.button({
+                    command: 'micy.manageIgnoredComments',
+                    title: `🚫 Manage Comments`
+                });
+                
+                stream.markdown('  ');
+                
+                stream.button({
+                    command: 'micy.applyAllLocalFixes',
+                    title: `✨ Apply All Fixes (${reviewComments.filter(c => c.suggestedCode && !c.isIgnored).length})`
+                });
+                
+                stream.markdown('\n\n*Review the suggestions above and apply fixes as needed before raising your PR.*\n');
+            }
+
+            return {};
+
+        } catch (error) {
+            stream.markdown(`❌ **Error**: ${error instanceof Error ? error.message : 'Unknown error occurred'}\n`);
+            return { errorDetails: { message: String(error) } };
+        }
+    }
+
+    /**
+     * Get local changed files from git
+     */
+    private async getLocalChangedFiles(
+        workspaceFolder: string,
+        scope: string
+    ): Promise<Array<{ path: string; status: string; content: string }>> {
+        const { exec } = require('child_process');
+        const fs = require('fs');
+        const path = require('path');
+        
+        const execPromise = (cmd: string, cwd: string): Promise<string> => {
+            return new Promise((resolve, reject) => {
+                exec(cmd, { cwd, maxBuffer: 10 * 1024 * 1024 }, (error: Error | null, stdout: string, stderr: string) => {
+                    if (error && !stdout) {
+                        reject(error);
+                    } else {
+                        resolve(stdout || '');
+                    }
+                });
+            });
+        };
+
+        const changedFiles: Array<{ path: string; status: string; content: string }> = [];
+
+        try {
+            // Get staged files
+            let stagedFiles: string[] = [];
+            if (scope === 'staged' || scope === 'all') {
+                const stagedOutput = await execPromise('git diff --cached --name-status', workspaceFolder);
+                stagedFiles = stagedOutput.trim().split('\n').filter((line: string) => line.length > 0);
+            }
+
+            // Get unstaged files
+            let unstagedFiles: string[] = [];
+            if (scope === 'unstaged' || scope === 'all') {
+                const unstagedOutput = await execPromise('git diff --name-status', workspaceFolder);
+                unstagedFiles = unstagedOutput.trim().split('\n').filter((line: string) => line.length > 0);
+            }
+
+            // Get untracked files for 'all' or 'unstaged' scope
+            let untrackedFiles: string[] = [];
+            if (scope === 'unstaged' || scope === 'all') {
+                const untrackedOutput = await execPromise('git ls-files --others --exclude-standard', workspaceFolder);
+                untrackedFiles = untrackedOutput.trim().split('\n').filter((line: string) => line.length > 0);
+            }
+
+            // Parse staged files
+            const processedPaths = new Set<string>();
+            
+            for (const line of stagedFiles) {
+                const [status, ...pathParts] = line.split('\t');
+                const filePath = pathParts.join('\t');
+                if (!filePath || processedPaths.has(filePath)) continue;
+                processedPaths.add(filePath);
+
+                const statusMap: { [key: string]: string } = {
+                    'A': 'added',
+                    'M': 'modified',
+                    'D': 'deleted',
+                    'R': 'renamed',
+                    'C': 'copied'
+                };
+
+                const fileStatus = statusMap[status.charAt(0)] || 'modified';
+                let content = '';
+
+                if (fileStatus !== 'deleted') {
+                    try {
+                        const fullPath = path.join(workspaceFolder, filePath);
+                        // Read the staged content
+                        content = await execPromise(`git show :${filePath}`, workspaceFolder);
+                    } catch {
+                        // If can't read from git, try reading from disk
+                        try {
+                            const fullPath = path.join(workspaceFolder, filePath);
+                            content = fs.readFileSync(fullPath, 'utf8');
+                        } catch {
+                            content = '';
+                        }
+                    }
+                }
+
+                // Only include code files (skip binaries, images, etc.)
+                if (this.isCodeFile(filePath)) {
+                    changedFiles.push({ path: filePath, status: fileStatus, content });
+                }
+            }
+
+            // Parse unstaged files
+            for (const line of unstagedFiles) {
+                const [status, ...pathParts] = line.split('\t');
+                const filePath = pathParts.join('\t');
+                if (!filePath || processedPaths.has(filePath)) continue;
+                processedPaths.add(filePath);
+
+                const statusMap: { [key: string]: string } = {
+                    'A': 'added',
+                    'M': 'modified',
+                    'D': 'deleted',
+                    'R': 'renamed',
+                    'C': 'copied'
+                };
+
+                const fileStatus = statusMap[status.charAt(0)] || 'modified';
+                let content = '';
+
+                if (fileStatus !== 'deleted') {
+                    try {
+                        const fullPath = path.join(workspaceFolder, filePath);
+                        content = fs.readFileSync(fullPath, 'utf8');
+                    } catch {
+                        content = '';
+                    }
+                }
+
+                if (this.isCodeFile(filePath)) {
+                    changedFiles.push({ path: filePath, status: fileStatus, content });
+                }
+            }
+
+            // Add untracked files
+            for (const filePath of untrackedFiles) {
+                if (!filePath || processedPaths.has(filePath)) continue;
+                processedPaths.add(filePath);
+
+                let content = '';
+                try {
+                    const fullPath = path.join(workspaceFolder, filePath);
+                    content = fs.readFileSync(fullPath, 'utf8');
+                } catch {
+                    content = '';
+                }
+
+                if (this.isCodeFile(filePath)) {
+                    changedFiles.push({ path: filePath, status: 'added', content });
+                }
+            }
+
+            // Limit to reasonable number of files
+            return changedFiles.slice(0, 10);
+
+        } catch (error) {
+            console.error('Error getting local changes:', error);
+            throw new Error(`Failed to get git changes: ${error instanceof Error ? error.message : 'Unknown error'}`);
+        }
+    }
+
+    /**
+     * Check if a file is a code file (not binary/image/etc.)
+     */
+    private isCodeFile(filePath: string): boolean {
+        const codeExtensions = [
+            '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs',
+            '.py', '.pyw',
+            '.java', '.kt', '.kts',
+            '.cs', '.fs', '.vb',
+            '.cpp', '.c', '.h', '.hpp', '.cc',
+            '.go', '.rs', '.rb', '.php',
+            '.swift', '.m', '.mm',
+            '.sql', '.graphql', '.gql',
+            '.json', '.yaml', '.yml', '.xml', '.toml',
+            '.html', '.htm', '.css', '.scss', '.sass', '.less',
+            '.vue', '.svelte', '.astro',
+            '.md', '.mdx', '.txt', '.rst',
+            '.sh', '.bash', '.zsh', '.ps1', '.psm1',
+            '.dockerfile', '.containerfile',
+            '.tf', '.hcl', '.bicep',
+            '.proto', '.thrift'
+        ];
+
+        const ext = filePath.toLowerCase().substring(filePath.lastIndexOf('.'));
+        
+        // Also check for extensionless files like Dockerfile, Makefile
+        const specialFiles = ['dockerfile', 'makefile', 'jenkinsfile', 'vagrantfile', 'gemfile', 'rakefile'];
+        const fileName = filePath.toLowerCase().split('/').pop() || '';
+        
+        return codeExtensions.includes(ext) || specialFiles.includes(fileName);
+    }
+
     private async handleReviewCommand(
         request: vscode.ChatRequest,
         stream: vscode.ChatResponseStream,
@@ -1367,17 +1788,16 @@ ${mermaidCode}
             stream.markdown('- [⚠️] Call flow diagram skipped\n');
         }
 
-        // Use the proven AI review method for comprehensive code review
-        stream.markdown('- [🔄] Running AI code analysis...\n\n');
+        // Use SK multi-agent system for comprehensive code review
+        stream.markdown('- [🔄] Running SK multi-agent code analysis...\n\n');
         stream.markdown('---\n\n');
-        stream.markdown('## 🤖 Step 4/5: AI Code Review\n\n');
-        stream.markdown('> ⏳ **Please wait...** The AI is analyzing your code for:\n');
-        stream.markdown('> - 🔒 Security vulnerabilities (with SFI mapping)\n');
-        stream.markdown('> - 🐛 Bugs and logic errors\n');
-        stream.markdown('> - ⚡ Performance issues\n');
-        stream.markdown('> - 🧪 Missing unit tests (with actual test code)\n');
-        stream.markdown('> - 🔄 Code duplicates (with refactored solutions)\n\n');
-        stream.progress('Step 4/5: AI is reviewing code (this may take a moment)...');
+        stream.markdown('## 🤖 Step 4/5: SK Multi-Agent Code Review\n\n');
+        stream.markdown('> ⏳ **Please wait...** Orchestrating specialized agents:\n');
+        stream.markdown('> - 🐛 **Bugs & Quality Agent**: Logic errors, code quality, performance\n');
+        stream.markdown('> - 🔒 **Security Agent**: Vulnerabilities with Microsoft SFI mapping\n');
+        stream.markdown('> - 🔄 **DRY Agent**: Code duplication with refactored solutions\n');
+        stream.markdown('> - 🧪 **Testing Agent**: Complete runnable unit tests\n\n');
+        stream.progress('Step 4/5: SK agents are reviewing code (this may take a moment)...');
 
         // Initialize review data storage with files for diff view
         lastReviewData = {
@@ -1395,10 +1815,63 @@ ${mermaidCode}
         let reviewComments: ReviewComment[] = [];
         
         try {
-            // Use the comprehensive AI review method that produces structured REVIEW_DATA
-            reviewComments = await this.performAIReviewWithComments(request, stream, token, prData, existingComments);
+            // Get language model for SK
+            const [model] = await vscode.lm.selectChatModels({
+                vendor: 'copilot',
+                family: 'gpt-4o'
+            });
+
+            if (model) {
+                // Use SK Orchestrator for multi-agent review
+                const skOrchestrator = this.getSKOrchestrator();
+                skOrchestrator.configure(model, token);
+
+                const skResult = await skOrchestrator.executeCodeReview(
+                    {
+                        prId: prData.prId || '',
+                        title: prData.title || '',
+                        description: prData.description,
+                        files: (prData.files || []).map(f => ({
+                            path: f.path,
+                            content: f.content || '',
+                            changeType: f.changeType
+                        })),
+                        existingComments: existingComments.map(c => ({
+                            author: c.author,
+                            content: c.content,
+                            filePath: c.filePath,
+                            line: c.line
+                        }))
+                    },
+                    stream
+                );
+
+                // Convert SK review results to ReviewComment format
+                reviewComments = skResult.reviews.map(r => ({
+                    filePath: r.filePath,
+                    line: r.line,
+                    comment: r.comment,
+                    severity: r.severity,
+                    suggestedCode: r.suggestedCode,
+                    sfiPillar: r.sfiPillar,
+                    sfiPrinciple: r.sfiPrinciple
+                }));
+                
+                stream.markdown(`\n✅ **SK Multi-Agent Review Complete**: Found ${reviewComments.length} issues\n\n`);
+            } else {
+                // Fallback to original method if no model available
+                stream.markdown(`\n⚠️ No language model available, using fallback review...\n\n`);
+                reviewComments = await this.performAIReviewWithComments(request, stream, token, prData, existingComments);
+            }
         } catch (error) {
-            stream.markdown(`\n⚠️ AI review encountered an issue: ${error instanceof Error ? error.message : 'Unknown error'}\n`);
+            stream.markdown(`\n⚠️ SK review encountered an issue: ${error instanceof Error ? error.message : 'Unknown error'}\n`);
+            stream.markdown(`Falling back to standard AI review...\n\n`);
+            // Fallback to original method
+            try {
+                reviewComments = await this.performAIReviewWithComments(request, stream, token, prData, existingComments);
+            } catch (fallbackError) {
+                stream.markdown(`\n⚠️ Fallback review also failed: ${fallbackError instanceof Error ? fallbackError.message : 'Unknown error'}\n`);
+            }
         }
 
         // Force UI update by changing progress indicator FIRST
@@ -1463,21 +1936,64 @@ ${mermaidCode}
             stream.markdown(`\n</details>\n\n`);
         }
 
+        // Display each unique comment with inline ignore button
+        const uniqueComments = reviewComments.filter(c => !c.isDuplicate);
+        if (uniqueComments.length > 0) {
+            stream.markdown(`### 📋 Review Comments (${uniqueComments.length})\n\n`);
+            stream.markdown(`*Click "Ignore" to exclude a comment from being posted to PR*\n\n`);
+            
+            for (const comment of uniqueComments) {
+                const index = lastReviewData!.comments.indexOf(comment);
+                const severityIcon = comment.severity === 'critical' ? '🔴' : comment.severity === 'warning' ? '🟡' : '🔵';
+                const fileName = comment.filePath.split('/').pop() || comment.filePath;
+                
+                stream.markdown(`---\n`);
+                stream.markdown(`${severityIcon} **${fileName}** (Line ${comment.line})`);
+                
+                // Add inline ignore button with arguments
+                stream.button({
+                    command: 'micy.toggleIgnoreComment',
+                    arguments: [index],
+                    title: comment.isIgnored ? '✅ Un-ignore' : '🚫 Ignore'
+                });
+                
+                stream.markdown(`\n\n`);
+                stream.markdown(`> ${comment.comment.split('\n').join('\n> ')}\n\n`);
+                
+                if (comment.suggestedCode) {
+                    stream.markdown(`**Suggested Fix:**\n\`\`\`\n${comment.suggestedCode}\n\`\`\`\n\n`);
+                }
+            }
+        }
+
         stream.markdown('\n---\n');
         stream.markdown('✅ **Review Complete**\n\n');
 
         // Show option to post comments if any non-duplicate were found
-        const newComments = lastReviewData.comments.filter(c => !c.isDuplicate);
+        const newComments = lastReviewData.comments.filter(c => !c.isDuplicate && !c.isIgnored);
+        const ignoredCount = lastReviewData.comments.filter(c => c.isIgnored).length;
+        
         if (newComments.length > 0) {
-            stream.markdown(`📝 **${newComments.length} new review comments** ready to post to PR.\n\n`);
+            stream.markdown(`📝 **${newComments.length} new review comments** ready to post to PR.`);
+            if (ignoredCount > 0) {
+                stream.markdown(` *(${ignoredCount} ignored)*`);
+            }
+            stream.markdown('\n\n');
             
-            // Create a button to post comments
+            // Create buttons for posting and managing comments
             stream.button({
                 command: 'micy.postReviewComments',
                 title: `📤 Post ${newComments.length} New Comments to PR`
             });
             
-            stream.markdown('\n\n*Click the button above to add these comments directly to the PR in Azure DevOps.*\n');
+            stream.markdown('  ');
+            
+            stream.button({
+                command: 'micy.manageIgnoredComments',
+                title: `🚫 Manage Comments (${ignoredCount} ignored)`
+            });
+            
+            stream.markdown('\n\n*Click to post comments or manage which ones to ignore.*\n');
         } else if (lastReviewData.comments.length > 0) {
             stream.markdown(`ℹ️ All ${lastReviewData.comments.length} suggestions have already been made by other reviewers.\n\n`);
         }
@@ -1511,22 +2027,33 @@ ${mermaidCode}
         const config = SetupWizard.getConfig();
         const { prId, repoId, comments } = lastReviewData;
 
-        // Filter out duplicate comments (already made by other reviewers)
-        const newComments = comments.filter(c => !c.isDuplicate);
+        // Filter out duplicate and ignored comments
+        const newComments = comments.filter(c => !c.isDuplicate && !c.isIgnored);
+        const ignoredCount = comments.filter(c => c.isIgnored).length;
         
         if (newComments.length === 0) {
-            vscode.window.showInformationMessage('All suggestions have already been made by other reviewers. No new comments to post.');
+            if (ignoredCount > 0) {
+                vscode.window.showInformationMessage(`All comments are either duplicates or ignored (${ignoredCount} ignored). No comments to post.`);
+            } else {
+                vscode.window.showInformationMessage('All suggestions have already been made by other reviewers. No new comments to post.');
+            }
             return;
         }
 
         // Ask user to confirm
-        const duplicateNote = comments.length !== newComments.length 
-            ? ` (${comments.length - newComments.length} duplicates excluded)` 
-            : '';
+        const duplicateCount = comments.filter(c => c.isDuplicate).length;
+        let excludeNote = '';
+        if (duplicateCount > 0 || ignoredCount > 0) {
+            const parts = [];
+            if (duplicateCount > 0) parts.push(`${duplicateCount} duplicates`);
+            if (ignoredCount > 0) parts.push(`${ignoredCount} ignored`);
+            excludeNote = ` (${parts.join(', ')} excluded)`;
+        }
+        
         const confirm = await vscode.window.showInformationMessage(
-            `Post ${newComments.length} new review comments to PR #${prId}?${duplicateNote}`,
+            `Post ${newComments.length} review comments to PR #${prId}?${excludeNote}`,
             { modal: false },
-            'Post All New Comments',
+            'Post All Comments',
             'Select Comments',
             'Cancel'
         );
@@ -1629,6 +2156,259 @@ ${mermaidCode}
                 );
             }
         });
+    }
+
+    /**
+     * Manage ignored comments - allow user to ignore/unignore comments
+     */
+    private async manageIgnoredComments(): Promise<void> {
+        if (!lastReviewData || lastReviewData.comments.length === 0) {
+            vscode.window.showWarningMessage('No review comments available. Run a review first.');
+            return;
+        }
+
+        const comments = lastReviewData.comments.filter(c => !c.isDuplicate);
+        
+        if (comments.length === 0) {
+            vscode.window.showInformationMessage('No comments to manage.');
+            return;
+        }
+
+        // Show quick pick with all comments, marking which are ignored
+        const items = comments.map((c, i) => {
+            const severityIcon = c.severity === 'critical' ? '🔴' : c.severity === 'warning' ? '🟡' : '🔵';
+            const ignoredIcon = c.isIgnored ? '🚫 ' : '';
+            const fileName = c.filePath.split('/').pop() || c.filePath;
+            
+            return {
+                label: `${ignoredIcon}${severityIcon} ${fileName}:${c.line}`,
+                description: c.comment.substring(0, 60) + (c.comment.length > 60 ? '...' : ''),
+                detail: c.isIgnored ? '(Currently IGNORED - will NOT be posted)' : '(Will be posted to PR)',
+                picked: !c.isIgnored,  // Pre-select non-ignored comments
+                index: lastReviewData!.comments.indexOf(c)
+            };
+        });
+
+        const selected = await vscode.window.showQuickPick(items, {
+            canPickMany: true,
+            title: 'Manage Review Comments',
+            placeHolder: 'Check comments to POST, uncheck to IGNORE (they will not be posted to PR)'
+        });
+
+        if (selected === undefined) {
+            // User cancelled
+            return;
+        }
+
+        // Update ignored status based on selection
+        const selectedIndices = new Set(selected.map(s => s.index));
+        let ignoredCount = 0;
+        let activeCount = 0;
+
+        for (let i = 0; i < lastReviewData.comments.length; i++) {
+            const comment = lastReviewData.comments[i];
+            if (comment.isDuplicate) continue;
+            
+            const wasIgnored = comment.isIgnored;
+            comment.isIgnored = !selectedIndices.has(i);
+            
+            if (comment.isIgnored) {
+                ignoredCount++;
+            } else {
+                activeCount++;
+            }
+        }
+
+        vscode.window.showInformationMessage(
+            `✅ Updated: ${activeCount} comments will be posted, ${ignoredCount} ignored`
+        );
+    }
+
+    /**
+     * Toggle ignore status for a specific comment by index
+     */
+    private async toggleIgnoreComment(index: number): Promise<void> {
+        if (!lastReviewData || index < 0 || index >= lastReviewData.comments.length) {
+            vscode.window.showWarningMessage('Invalid comment index or no review data available.');
+            return;
+        }
+
+        const comment = lastReviewData.comments[index];
+        comment.isIgnored = !comment.isIgnored;
+
+        const fileName = comment.filePath.split('/').pop() || comment.filePath;
+        const status = comment.isIgnored ? 'IGNORED (will not be posted)' : 'ACTIVE (will be posted)';
+        
+        // Show status and updated counts
+        const activeCount = lastReviewData.comments.filter(c => !c.isDuplicate && !c.isIgnored).length;
+        const ignoredCount = lastReviewData.comments.filter(c => !c.isDuplicate && c.isIgnored).length;
+        
+        vscode.window.showInformationMessage(
+            `${comment.isIgnored ? '🚫' : '✅'} ${fileName}:${comment.line} - ${status} | Total: ${activeCount} active, ${ignoredCount} ignored`
+        );
+    }
+
+    /**
+     * Apply a single fix from local review to the file
+     */
+    private async applyLocalFix(index: number): Promise<void> {
+        if (!lastReviewData || index < 0 || index >= lastReviewData.comments.length) {
+            vscode.window.showWarningMessage('Invalid comment index or no review data available.');
+            return;
+        }
+
+        const comment = lastReviewData.comments[index];
+        
+        if (!comment.suggestedCode) {
+            vscode.window.showWarningMessage('No suggested fix available for this comment.');
+            return;
+        }
+
+        const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+        if (!workspaceFolder) {
+            vscode.window.showWarningMessage('No workspace folder open.');
+            return;
+        }
+
+        const path = require('path');
+        const filePath = path.isAbsolute(comment.filePath) 
+            ? comment.filePath 
+            : path.join(workspaceFolder, comment.filePath);
+        
+        try {
+            // Open the file
+            const document = await vscode.workspace.openTextDocument(filePath);
+            const editor = await vscode.window.showTextDocument(document);
+            
+            // Go to the line
+            const line = Math.max(0, comment.line - 1);
+            const position = new vscode.Position(line, 0);
+            editor.selection = new vscode.Selection(position, position);
+            editor.revealRange(new vscode.Range(position, position), vscode.TextEditorRevealType.InCenter);
+            
+            // Show the suggested fix in a diff view or prompt user
+            const choice = await vscode.window.showInformationMessage(
+                `Apply suggested fix at line ${comment.line}?`,
+                { modal: true, detail: `Suggested code:\n\n${comment.suggestedCode}` },
+                'Apply Fix',
+                'Copy to Clipboard',
+                'Cancel'
+            );
+
+            if (choice === 'Apply Fix') {
+                // Try to apply the fix - insert/replace at the line
+                await editor.edit(editBuilder => {
+                    const lineRange = document.lineAt(line).range;
+                    // Replace the current line with suggested code
+                    editBuilder.replace(lineRange, comment.suggestedCode || '');
+                });
+                
+                // Mark as applied (using ignore flag)
+                comment.isIgnored = true;
+                
+                vscode.window.showInformationMessage(`✅ Fix applied at ${comment.filePath}:${comment.line}`);
+            } else if (choice === 'Copy to Clipboard') {
+                await vscode.env.clipboard.writeText(comment.suggestedCode);
+                vscode.window.showInformationMessage('✅ Suggested fix copied to clipboard');
+            }
+        } catch (error) {
+            vscode.window.showErrorMessage(`Failed to apply fix: ${error instanceof Error ? error.message : 'Unknown error'}`);
+        }
+    }
+
+    /**
+     * Apply all fixes from local review
+     */
+    private async applyAllLocalFixes(): Promise<void> {
+        if (!lastReviewData || lastReviewData.comments.length === 0) {
+            vscode.window.showWarningMessage('No review comments available.');
+            return;
+        }
+
+        const fixableComments = lastReviewData.comments.filter(c => c.suggestedCode && !c.isIgnored && !c.isDuplicate);
+        
+        if (fixableComments.length === 0) {
+            vscode.window.showInformationMessage('No fixes available to apply.');
+            return;
+        }
+
+        const choice = await vscode.window.showWarningMessage(
+            `Apply ${fixableComments.length} suggested fixes?`,
+            { modal: true, detail: 'This will modify your files. Make sure to review the changes after.' },
+            'Apply All',
+            'Review One by One',
+            'Cancel'
+        );
+
+        if (choice === 'Cancel') {
+            return;
+        }
+
+        if (choice === 'Review One by One') {
+            // Apply fixes one at a time
+            for (const comment of fixableComments) {
+                const index = lastReviewData!.comments.indexOf(comment);
+                await this.applyLocalFix(index);
+            }
+            return;
+        }
+
+        // Apply all fixes
+        const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+        if (!workspaceFolder) {
+            vscode.window.showWarningMessage('No workspace folder open.');
+            return;
+        }
+
+        const path = require('path');
+        let appliedCount = 0;
+        let failedCount = 0;
+
+        // Group comments by file for efficient editing
+        const commentsByFile = new Map<string, typeof fixableComments>();
+        for (const comment of fixableComments) {
+            const filePath = path.isAbsolute(comment.filePath)
+                ? comment.filePath
+                : path.join(workspaceFolder, comment.filePath);
+            
+            if (!commentsByFile.has(filePath)) {
+                commentsByFile.set(filePath, []);
+            }
+            commentsByFile.get(filePath)!.push(comment);
+        }
+
+        // Apply fixes file by file
+        for (const [filePath, comments] of commentsByFile) {
+            try {
+                const document = await vscode.workspace.openTextDocument(filePath);
+                const editor = await vscode.window.showTextDocument(document);
+                
+                // Sort by line number descending to avoid offset issues
+                comments.sort((a, b) => b.line - a.line);
+                
+                await editor.edit(editBuilder => {
+                    for (const comment of comments) {
+                        try {
+                            const line = Math.max(0, comment.line - 1);
+                            if (line < document.lineCount) {
+                                const lineRange = document.lineAt(line).range;
+                                editBuilder.replace(lineRange, comment.suggestedCode || '');
+                                comment.isIgnored = true; // Mark as applied
+                                appliedCount++;
+                            }
+                        } catch {
+                            failedCount++;
+                        }
+                    }
+                });
+            } catch {
+                failedCount += comments.length;
+            }
+        }
+
+        vscode.window.showInformationMessage(
+            `✅ Applied ${appliedCount} fixes${failedCount > 0 ? `, ${failedCount} failed` : ''}`
+        );
     }
 
     private formatCommentForADO(comment: ReviewComment): string {
@@ -1913,8 +2693,8 @@ Be concise but thorough. Focus on helping a reviewer quickly understand what thi
 ${filesContext}
 
 ## Change Summary:
-- **🆕 NEW FILES (Added in this PR)**: ${addedFiles.length > 0 ? addedFiles.join(', ') : 'None'}
-- **✏️ MODIFIED FILES**: ${modifiedFiles.length > 0 ? modifiedFiles.join(', ') : 'None'}
+- **NEW FILES (Added in this PR)**: ${addedFiles.length > 0 ? addedFiles.join(', ') : 'None'}
+- **MODIFIED FILES**: ${modifiedFiles.length > 0 ? modifiedFiles.join(', ') : 'None'}
 
 ## Your Task:
 Analyze how these files interact with each other. Look for:
@@ -1932,35 +2712,55 @@ If there are NO meaningful interactions between files (e.g., all independent uti
 Otherwise, provide BOTH diagrams in the following format:
 
 ### ASCII DIAGRAM:
-\`\`\`ascii
+\`\`\`
 [Your ASCII art diagram with highlighted PR changes]
 \`\`\`
 
 ASCII diagram requirements:
-- Use box-drawing characters: ┌ ┐ └ ┘ │ ─ ├ ┤ ┬ ┴ ┼
-- Use arrows: ──▶ ◀── │ ▼ ▲
+- Use ONLY basic ASCII characters that render correctly everywhere:
+  - Boxes: + - | (plus, minus, pipe)
+  - Corners: + (use plus for all corners)
+  - Arrows: --> <-- | v ^ (use text arrows)
+- DO NOT use Unicode box-drawing characters (no ┌ ┐ └ ┘ │ ─ ═ ║ etc.)
 - Label connections with what's being called/passed
-- Maximum width of 80 characters
+- Maximum width of 70 characters
 - **HIGHLIGHT NEW/MODIFIED FILES** using these patterns:
-  - NEW files: Use ╔ ╗ ╚ ╝ ║ ═ (double lines) OR add [NEW] label OR use ★ marker
-  - MODIFIED files: Use asterisks ** around the name OR add [MOD] label
-  - Existing/unchanged files: Use regular ┌ ┐ └ ┘ │ ─
+  - NEW files: Use [NEW] label and surround with * asterisks *
+  - MODIFIED files: Use [MOD] label and surround with # hash #
 
-Example ASCII with highlights:
+Example ASCII format (use exactly this style):
 \`\`\`
-┌─────────────────┐
-│   existing.ts   │  (unchanged)
-└────────┬────────┘
-         │
-         ▼
-╔═══════════════════╗
-║ ★ newFile.ts [NEW]║  ◄── NEW FILE
-╚════════╤══════════╝
-         │
-         ▼
-┌─────────────────────┐
-│ **modified.ts** [MOD]│  ◄── MODIFIED
-└─────────────────────┘
++------------------+
+|   existing.ts    |
++--------+---------+
+         |
+         v
+*+==================+*
+*|  newFile.ts      |*  <-- [NEW]
+*+========+=========+*
+          |
+          v
+#+------------------+#
+#|  modified.ts     |#  <-- [MOD]
+#+------------------+#
+\`\`\`
+
+Another example with method calls:
+\`\`\`
++-------------------+       +-------------------+
+|   Controller.cs   |       |   Service.cs      |
++-------------------+       +-------------------+
+         |                           ^
+         |  ProcessRequest()         |
+         +-------------------------->+
+                                     |
+                      GetData()      |
+         +<--------------------------+
+         |
+         v
+*+-------------------+*
+*|   NewRepo.cs      |*  [NEW]
+*+-------------------+*
 \`\`\`
 
 ### MERMAID DIAGRAM:
@@ -1983,9 +2783,9 @@ Example Mermaid with highlighting:
 \`\`\`mermaid
 flowchart TD
     subgraph Legend
-        L1[🆕 New File]
-        L2[✏️ Modified]
-        L3[📄 Existing]
+        L1[New File]
+        L2[Modified]
+        L3[Existing]
     end
     
     subgraph App["Application"]
@@ -2022,19 +2822,26 @@ Now analyze the PR files and generate both diagrams with proper highlighting of 
                 return;
             }
 
-            // Extract ASCII diagram
-            const asciiMatch = fullResponse.match(/```ascii\s*\n([\s\S]*?)```/i) ||
+            // Extract ASCII diagram - look for code blocks
+            const asciiMatch = fullResponse.match(/```(?:ascii|text|plaintext|)\s*\n([\s\S]*?)```/i) ||
                               fullResponse.match(/### ASCII DIAGRAM:[\s\S]*?```\s*\n([\s\S]*?)```/i);
             
             // Extract Mermaid diagram
             const mermaidMatch = fullResponse.match(/```mermaid\s*\n([\s\S]*?)```/i);
 
-            // Fallback: try to find any ASCII-looking content
+            // Get ASCII diagram and clean it up
             let asciiDiagram = asciiMatch ? asciiMatch[1].trim() : null;
+            
+            // If we got an ASCII diagram, clean up any problematic Unicode characters
+            if (asciiDiagram) {
+                asciiDiagram = this.sanitizeAsciiDiagram(asciiDiagram);
+            }
+            
+            // Fallback: try to find any ASCII-looking content (with basic ASCII chars)
             if (!asciiDiagram) {
                 const genericMatch = fullResponse.match(/```(?:\w*\n)?([\s\S]*?)```/);
-                if (genericMatch && (genericMatch[1].includes('┌') || genericMatch[1].includes('│'))) {
-                    asciiDiagram = genericMatch[1].trim();
+                if (genericMatch && (genericMatch[1].includes('+--') || genericMatch[1].includes('|'))) {
+                    asciiDiagram = this.sanitizeAsciiDiagram(genericMatch[1].trim());
                 }
             }
 
@@ -2050,9 +2857,9 @@ Now analyze the PR files and generate both diagrams with proper highlighting of 
             // Show ASCII diagram (renders visually in chat)
             if (asciiDiagram && asciiDiagram.length > 20) {
                 stream.markdown('**Legend:**\n');
-                stream.markdown('- `╔══╗` Double lines + ★ = 🆕 **NEW FILE** (added in this PR)\n');
-                stream.markdown('- `┌──┐` with `**name**` or `[MOD]` = ✏️ **MODIFIED FILE**\n');
-                stream.markdown('- `┌──┐` Regular box = 📄 Existing file (unchanged)\n\n');
+                stream.markdown('- `*+==+*` or `[NEW]` = 🆕 **NEW FILE** (added in this PR)\n');
+                stream.markdown('- `#+--+#` or `[MOD]` = ✏️ **MODIFIED FILE**\n');
+                stream.markdown('- `+----+` Regular box = 📄 Existing file (unchanged)\n\n');
                 stream.markdown('```\n' + asciiDiagram + '\n```\n\n');
             }
             
@@ -2071,6 +2878,49 @@ Now analyze the PR files and generate both diagrams with proper highlighting of 
             console.error('Error generating call flow diagram:', error);
             // Silently skip if we can't generate the diagram
         }
+    }
+
+    /**
+     * Sanitize ASCII diagram by converting Unicode box-drawing characters to basic ASCII
+     * This ensures diagrams render correctly in all environments
+     */
+    private sanitizeAsciiDiagram(diagram: string): string {
+        // Map of Unicode box-drawing characters to basic ASCII equivalents
+        const replacements: [RegExp, string][] = [
+            // Horizontal lines
+            [/[─═━]/g, '-'],
+            // Vertical lines
+            [/[│║┃]/g, '|'],
+            // Corners and intersections
+            [/[┌╔┏]/g, '+'],
+            [/[┐╗┓]/g, '+'],
+            [/[└╚┗]/g, '+'],
+            [/[┘╝┛]/g, '+'],
+            [/[├╠┣]/g, '+'],
+            [/[┤╣┫]/g, '+'],
+            [/[┬╦┳]/g, '+'],
+            [/[┴╩┻]/g, '+'],
+            [/[┼╬╋]/g, '+'],
+            // Arrows
+            [/[▶►→]/g, '>'],
+            [/[◀◄←]/g, '<'],
+            [/[▼▾↓]/g, 'v'],
+            [/[▲▴↑]/g, '^'],
+            [/[◆◇]/g, '*'],
+            [/[★☆]/g, '*'],
+            // Double line markers (keep these visible for NEW files)
+            [/[╔]/g, '*+'],
+            [/[╗]/g, '+*'],
+            [/[╚]/g, '*+'],
+            [/[╝]/g, '+*'],
+        ];
+
+        let result = diagram;
+        for (const [pattern, replacement] of replacements) {
+            result = result.replace(pattern, replacement);
+        }
+
+        return result;
     }
 
     private async performAIReviewWithComments(
@@ -2380,15 +3230,34 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
                         };
                         
                         // Fetch content for each changed file (limit to first 5 for performance)
-                        const changeTypeMap: Record<number, string> = {
-                            1: 'add', 2: 'edit', 4: 'encoding', 8: 'rename',
-                            16: 'delete', 32: 'undelete', 64: 'branch', 128: 'merge',
-                            256: 'lock', 512: 'rollback', 1024: 'sourceRename', 2048: 'targetRename'
+                        // ADO changeType is a bitmask - map common values
+                        const getChangeTypeLabel = (changeType: number): string => {
+                            // Common single values
+                            if (changeType === 1) return 'add';
+                            if (changeType === 2) return 'edit';
+                            if (changeType === 16) return 'delete';
+                            if (changeType === 8) return 'rename';
+                            
+                            // Bitmask combinations (check for primary operation)
+                            if (changeType & 1) return 'add';      // Add is present
+                            if (changeType & 16) return 'delete';  // Delete is present
+                            if (changeType & 8) return 'rename';   // Rename is present
+                            if (changeType & 2) return 'edit';     // Edit is present
+                            
+                            // Other known types
+                            if (changeType & 4) return 'encoding';
+                            if (changeType & 32) return 'undelete';
+                            if (changeType & 128) return 'merge';
+                            if (changeType & 1024) return 'sourceRename';
+                            if (changeType & 2048) return 'targetRename';
+                            
+                            // Default for any unrecognized type
+                            return 'edit';
                         };
 
                         for (const change of changes.changeEntries?.slice(0, 8) || []) {
                             const filePath = change.item?.path || '';
-                            const changeType = changeTypeMap[change.changeType] || 'unknown';
+                            const changeType = getChangeTypeLabel(change.changeType || 2);
                             
                             let content = '';
                             

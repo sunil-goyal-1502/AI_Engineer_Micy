@@ -18,7 +18,9 @@
     "Other"
   ],
   "icon": "resources/icon.png",
-  "activationEvents": [],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
   "main": "./out/extension.js",
   "contributes": {
     "chatParticipants": [
@@ -36,6 +38,10 @@
           {
             "name": "review",
             "description": "Review code from an Azure DevOps PR. Usage: /review <ADO-PR-URL>"
+          },
+          {
+            "name": "review_local",
+            "description": "Review local uncommitted changes before raising PR. Usage: /review_local [staged|unstaged|all]"
           },
           {
             "name": "analyze",
@@ -84,6 +90,14 @@
       {
         "command": "micy.openPRReviewView",
         "title": "Micy: Open PR Review (Diff View)"
+      },
+      {
+        "command": "micy.postReviewComments",
+        "title": "Micy: Post Review Comments to PR"
+      },
+      {
+        "command": "micy.manageIgnoredComments",
+        "title": "Micy: Manage Ignored Comments"
       }
     ],
     "viewsContainers": {

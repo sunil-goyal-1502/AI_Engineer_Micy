@@ -3,6 +3,9 @@
  * 
  * Each plugin contains functions that can be invoked by the orchestrator
  * or called directly. Plugins are organized by capability.
+ * 
+ * IMPORTANT: These plugins use comprehensive prompts with structured REVIEW_DATA
+ * format to ensure comments can be displayed in PR diff views.
  */
 
 import * as vscode from 'vscode';
@@ -13,6 +16,161 @@ import {
     Kernel
 } from 'semantic-kernel';
 import { MicySemanticKernel } from './skKernel';
+
+// Common REVIEW_DATA format instruction - MUST match original performAIReviewWithComments format exactly
+const REVIEW_DATA_FORMAT = `
+## OUTPUT FORMAT REQUIREMENTS
+
+Present your findings in a readable format with:
+1. **Brief Summary** - Overall assessment
+2. **Detailed Findings** - For EACH issue, provide:
+   - The file and line number
+   - Severity (🔴 Critical, 🟡 Warning, or 🔵 Suggestion)
+   - Clear explanation of the issue
+   - **Suggested code fix** shown in a code block
+
+At the END of your response, append the data block below. Do NOT add any headers like "Machine-Readable Data" or "Structured Data Section" - just include the HTML comment block directly.
+
+USE THIS EXACT FORMAT (copy precisely, no extra headers):
+
+<!-- REVIEW_DATA
+[ISSUE]
+FILE: path/to/file.ts
+LINE: 42
+SEVERITY: critical
+SFI_PILLAR: Protect Identities and Secrets
+SFI_PRINCIPLE: Secure by Default
+COMMENT: Description of the issue found
+SUGGESTED_CODE: 
+private readonly IConfiguration _config;
+public MyClass(IConfiguration config) {
+    _config = config;
+}
+var value = _config["SecretKey"];
+[/ISSUE]
+[ISSUE]
+FILE: another/file.cs
+LINE: 100
+SEVERITY: warning
+SFI_PILLAR: NONE
+SFI_PRINCIPLE: NONE
+COMMENT: Another issue description
+SUGGESTED_CODE:
+public async Task<Result> ProcessAsync() {
+    try {
+        return await _service.ExecuteAsync();
+    } catch (Exception ex) {
+        _logger.LogError(ex, "Processing failed");
+        throw;
+    }
+}
+[/ISSUE]
+REVIEW_DATA -->
+
+CRITICAL REQUIREMENTS:
+- Start with <!-- REVIEW_DATA (exactly as shown)
+- End with REVIEW_DATA --> (exactly as shown)  
+- Each issue wrapped in [ISSUE] and [/ISSUE] tags
+- Use EXACT file paths from the code shown above
+- Use ACTUAL line numbers (the numbers before colons in the code)
+- ALL fields are required: FILE, LINE, SEVERITY, SFI_PILLAR, SFI_PRINCIPLE, COMMENT, SUGGESTED_CODE
+- Use NONE for SFI_PILLAR/SFI_PRINCIPLE if not security-related
+- **ALWAYS provide actual working code in SUGGESTED_CODE** - do not just describe what to do
+- SUGGESTED_CODE must contain the COMPLETE fixed code snippet, not instructions
+- Only use NONE for SUGGESTED_CODE if it's purely a documentation/comment issue with no code change
+`;
+
+// SFI reference for security agents - comprehensive mapping
+const SFI_REFERENCE = `
+**Microsoft Secure Future Initiative (SFI) Mapping:**
+
+For security-related issues, you MUST include the relevant SFI pillar and principle:
+
+SFI Pillars:
+- **Protect Identities and Secrets**: Hardcoded credentials, weak auth, token exposure, secret management
+- **Protect Tenants and Isolate Production Systems**: Tenant isolation, prod/dev separation, access controls
+- **Protect Networks**: Network security, firewall rules, TLS/SSL, exposed endpoints
+- **Protect Engineering Systems**: Supply chain, dependencies, build pipeline security
+- **Monitor and Detect Threats**: Logging, monitoring, audit trails, threat detection
+- **Accelerate Response and Remediation**: Incident response, vulnerability patching
+
+SFI Engineering Principles:
+- **Secure by Default**: Default configurations should be secure (e.g., HTTPS by default)
+- **Secure by Design**: Architecture decisions that prevent vulnerabilities (e.g., parameterized queries)
+- **Secure Operations**: Runtime security practices (e.g., least privilege, monitoring)
+
+For EVERY security finding, map it to the appropriate SFI Pillar AND SFI Principle.
+`;
+
+// Unit test format instructions
+const UNIT_TEST_FORMAT = `
+For unit test suggestions, use this EXACT format:
+
+<!-- REVIEW_DATA
+[ISSUE]
+FILE: <path to the file that needs tests>
+LINE: 1
+SEVERITY: suggestion
+SFI_PILLAR: NONE
+SFI_PRINCIPLE: NONE
+COMMENT: Missing unit tests for this file. Here are comprehensive tests that should be added.
+SUGGESTED_CODE:
+// Test file: <suggested test file name, e.g., myFile.test.ts>
+import { describe, it, expect, jest } from '@jest/globals';
+// ... complete runnable test code with multiple test cases ...
+[/ISSUE]
+REVIEW_DATA -->
+
+IMPORTANT for tests:
+- Write COMPLETE, RUNNABLE unit test code (not just suggestions)
+- Use the appropriate testing framework:
+  - TypeScript/JavaScript: Jest or Mocha
+  - Python: pytest or unittest
+  - C#: xUnit or NUnit
+  - Java: JUnit
+- Include multiple test cases covering:
+  - ✅ Happy path scenarios
+  - ⚠️ Edge cases (null, empty, boundary values)
+  - ❌ Error scenarios
+- Provide the FULL test file content that can be directly used
+- NEVER just say "add unit tests" - write the actual test code
+`;
+
+// Duplicate code format instructions  
+const DUPLICATE_CODE_FORMAT = `
+For duplicate code findings, use this EXACT format:
+
+<!-- REVIEW_DATA
+[ISSUE]
+FILE: <path to first file with duplicate>
+LINE: <starting line of duplicate>
+SEVERITY: warning
+SFI_PILLAR: NONE
+SFI_PRINCIPLE: NONE
+COMMENT: 🔄 DUPLICATE CODE DETECTED: This code block (~X lines) is duplicated in [list other locations with file:line]. This violates the DRY principle and increases maintenance burden. Here's a refactored solution to eliminate the duplication.
+SUGGESTED_CODE:
+// Shared utility: <suggested utility file name>
+<complete refactored code that eliminates duplication>
+
+// Usage in <file1>:
+import { sharedFunction } from './shared';
+<how to use the shared code>
+
+// Usage in <file2>:
+import { sharedFunction } from './shared';
+<how to use the shared code>
+[/ISSUE]
+REVIEW_DATA -->
+
+IMPORTANT for duplicates:
+- Identify ALL locations where the duplicate exists (file paths and line numbers)
+- Calculate approximate duplication (e.g., "~15 lines duplicated")
+- ALWAYS provide a COMPLETE refactored solution:
+  - Extract to a shared utility function/method
+  - Show the complete shared code
+  - Show how to import and use it in each location
+- NEVER just say "remove duplicates" - provide the actual refactored code
+`;
 
 /**
  * Create the Analyzer Plugin
@@ -220,84 +378,17 @@ Provide:
 
 /**
  * Create the Reviewer Plugin
- * Capabilities: review code, provide feedback
+ * Capabilities: review code, provide feedback with structured REVIEW_DATA format
+ * 
+ * This plugin produces structured output that can be parsed for PR diff view comments
  */
 export function createReviewerPlugin(sk: MicySemanticKernel): KernelPlugin {
-    const reviewCode = kernelFunction(
-        async (args: { code: string; filePath: string; context?: string }, kernel?: Kernel) => {
-            const memContext = sk.buildContext();
-            
-            const systemPrompt = `You are an expert code reviewer with years of experience. Review the code thoroughly.
-
-${memContext}
-
-IMPORTANT:
-- Check for bugs, security issues, performance problems
-- Verify the code follows previous decisions
-- Categorize issues by severity: Critical, High, Medium, Low
-- Be constructive and specific`;
-
-            const userPrompt = `Review this code:
-
-**File:** ${args.filePath}
-\`\`\`
-${args.code}
-\`\`\`
-
-${args.context ? `**Context:** ${args.context}` : ''}
-
-Provide:
-## Summary
-Brief overall assessment
-
-## Issues Found
-### Critical
-- List critical issues
-
-### High  
-- List high priority issues
-
-### Medium
-- List medium priority issues
-
-## Suggestions
-- Improvement suggestions
-
-## Verdict
-APPROVE / REQUEST_CHANGES / NEEDS_DISCUSSION`;
-
-            const result = await sk.chat(systemPrompt, userPrompt);
-            
-            // Log critical issues as errors to prevent repetition
-            if (result.toLowerCase().includes('critical')) {
-                sk.logError('reviewer', `Critical issues found in ${args.filePath}`);
-            }
-            
-            sk.logDecision('reviewer', `Reviewed code in ${args.filePath}`);
-            
-            return result;
-        },
-        {
-            name: 'reviewCode',
-            description: 'Review code for quality, bugs, and best practices',
-            schema: {
-                type: 'object',
-                properties: {
-                    code: { type: 'string', description: 'Code to review' },
-                    filePath: { type: 'string', description: 'File path of the code' },
-                    context: { type: 'string', description: 'Additional context about the changes' }
-                },
-                required: ['code', 'filePath']
-            } as const
-        }
-    );
-
-    // PR Review function - Reviews multiple files with security focus
-    const reviewPRFiles = kernelFunction(
+    
+    // Bugs & Code Quality Review Agent
+    const reviewBugsAndQuality = kernelFunction(
         async (args: { 
             files: Array<{ path: string; content: string; changeType: string }>;
             prTitle: string;
-            prDescription?: string;
             existingComments?: string;
         }, kernel?: Kernel) => {
             const memContext = sk.buildContext();
@@ -309,198 +400,315 @@ APPROVE / REQUEST_CHANGES / NEEDS_DISCUSSION`;
                 return `### File: ${f.path} (${f.changeType})\n\`\`\`\n${numberedContent}\n\`\`\`\n`;
             }).join('\n');
             
-            const systemPrompt = `You are an experienced senior engineer conducting a thorough PR code review.
+            const systemPrompt = `You are an expert code reviewer focusing on BUGS and CODE QUALITY issues.
 
 ${memContext}
 
-Focus on:
-1. **Security Issues** - SQL injection, XSS, hardcoded secrets, auth problems
-2. **Bugs** - Logic errors, null handling, edge cases
-3. **Performance** - N+1 queries, unnecessary loops, memory leaks
-4. **Code Quality** - Naming, readability, duplication
-5. **Best Practices** - Error handling, logging, type safety
+Your SPECIFIC responsibilities:
+1. **🐛 Bugs & Issues**: Logic errors, potential runtime issues, null/undefined handling, type mismatches
+2. **📝 Code Quality**: Naming conventions, readability, SOLID principles, clean code
+3. **⚡ Performance**: N+1 queries, unnecessary loops, memory leaks, inefficient algorithms
+4. **✅ Best Practices**: Error handling, logging, type safety, defensive coding
 
-For each issue, provide:
-- File and line number
-- Severity (Critical/Warning/Suggestion)
-- Clear explanation
-- Suggested fix with code`;
+${args.existingComments ? `\n## ⚠️ EXISTING COMMENTS (Don't duplicate):\n${args.existingComments}\n` : ''}
 
-            const userPrompt = `Review this Pull Request:
+${REVIEW_DATA_FORMAT}
 
-**Title:** ${args.prTitle}
-**Description:** ${args.prDescription || 'No description'}
+CRITICAL: Include exact file paths and line numbers. Every issue MUST have a [ISSUE]...[/ISSUE] block.`;
 
-${args.existingComments ? `## Existing Comments (Don't duplicate):\n${args.existingComments}\n` : ''}
+            const userPrompt = `Review this PR for BUGS and CODE QUALITY issues:
 
-## Files Changed:
+**PR Title:** ${args.prTitle}
+
+## Files to Review (with line numbers):
 ${filesContext}
 
-Provide a comprehensive review with specific line-by-line feedback.`;
+Find all bugs, logic errors, code quality issues, and performance problems.
+
+IMPORTANT - For EVERY issue you find:
+1. Explain the problem clearly
+2. Show the exact file and line number  
+3. **ALWAYS provide the ACTUAL FIXED CODE in SUGGESTED_CODE** - not just a description!
+   - Show the complete corrected code snippet
+   - Include enough context (surrounding lines) for the fix to be clear
+   - The code should be copy-paste ready
+
+Do NOT just say "consider doing X" or "should add Y" - write the actual code!
+
+Remember: Include REVIEW_DATA section with [ISSUE] blocks for EACH finding.`;
 
             const result = await sk.chat(systemPrompt, userPrompt);
-            sk.logDecision('reviewer', `Reviewed PR: ${args.prTitle}`);
+            sk.logDecision('bugs-quality-reviewer', `Reviewed ${args.files.length} files for bugs and quality`);
             
             return result;
         },
         {
-            name: 'reviewPRFiles',
-            description: 'Review multiple files in a PR for quality, security, and best practices',
+            name: 'reviewBugsAndQuality',
+            description: 'Review code for bugs, logic errors, and code quality issues',
             schema: {
                 type: 'object',
                 properties: {
-                    files: { 
-                        type: 'array', 
-                        description: 'Files to review with path, content, and changeType',
-                        items: {
-                            type: 'object',
-                            properties: {
-                                path: { type: 'string' },
-                                content: { type: 'string' },
-                                changeType: { type: 'string' }
-                            }
-                        }
-                    },
+                    files: { type: 'array', description: 'Files to review' },
                     prTitle: { type: 'string', description: 'PR title' },
-                    prDescription: { type: 'string', description: 'PR description' },
-                    existingComments: { type: 'string', description: 'Existing comments to avoid duplicates' }
+                    existingComments: { type: 'string', description: 'Existing comments to avoid' }
                 },
                 required: ['files', 'prTitle']
             } as const
         }
     );
 
-    // Security-focused review
+    // Security Review Agent with SFI mapping
     const reviewSecurity = kernelFunction(
-        async (args: { code: string; filePath: string }, kernel?: Kernel) => {
+        async (args: { 
+            files: Array<{ path: string; content: string; changeType: string }>;
+            prTitle: string;
+            existingComments?: string;
+        }, kernel?: Kernel) => {
             const memContext = sk.buildContext();
             
-            const systemPrompt = `You are a security expert reviewing code for vulnerabilities.
+            const filesContext = args.files.map(f => {
+                const numberedContent = f.content.split('\n')
+                    .map((line, i) => `${i + 1}: ${line}`)
+                    .join('\n');
+                return `### File: ${f.path} (${f.changeType})\n\`\`\`\n${numberedContent}\n\`\`\`\n`;
+            }).join('\n');
+            
+            const systemPrompt = `You are a SECURITY EXPERT reviewing code for vulnerabilities with Microsoft SFI mapping.
 
 ${memContext}
 
-Focus on Microsoft Secure Future Initiative (SFI) pillars:
-1. **Protect Identities and Secrets** - Hardcoded credentials, token exposure
-2. **Protect Tenants and Isolate Production** - Access controls, tenant isolation
-3. **Protect Networks** - TLS/SSL, exposed endpoints
-4. **Protect Engineering Systems** - Supply chain, dependencies
-5. **Monitor and Detect Threats** - Logging, audit trails
-6. **Accelerate Response** - Incident response readiness
+Your SPECIFIC responsibilities - Security Review with SFI Mapping:
+1. **🔒 SQL Injection** - Unsanitized inputs in database queries
+2. **🔒 XSS (Cross-Site Scripting)** - Unescaped user input in HTML/JS
+3. **🔒 Hardcoded Secrets** - API keys, passwords, tokens in code
+4. **🔒 Authentication Issues** - Weak auth, missing validation, token exposure
+5. **🔒 Authorization Flaws** - Missing access controls, privilege escalation
+6. **🔒 Insecure Dependencies** - Known vulnerable packages
+7. **🔒 Data Exposure** - Sensitive data in logs, responses, or errors
 
-For each finding, map to the relevant SFI pillar and principle.`;
+${SFI_REFERENCE}
 
-            const userPrompt = `Security review for: ${args.filePath}
+${args.existingComments ? `\n## ⚠️ EXISTING COMMENTS (Don't duplicate):\n${args.existingComments}\n` : ''}
 
-\`\`\`
-${args.code}
-\`\`\`
+For EVERY security issue, you MUST:
+1. Identify the exact file and line number
+2. Map to the appropriate SFI Pillar
+3. Map to the appropriate SFI Principle  
+4. Provide the secure code fix
 
-Identify all security vulnerabilities and map them to SFI pillars.`;
+${REVIEW_DATA_FORMAT}
+
+For security issues, ALWAYS fill in SFI_PILLAR and SFI_PRINCIPLE (never use NONE for security findings).`;
+
+            const userPrompt = `SECURITY REVIEW for PR: ${args.prTitle}
+
+## Files to Review (with line numbers):
+${filesContext}
+
+Find ALL security vulnerabilities and map each to Microsoft SFI pillars/principles.
+
+IMPORTANT - For EVERY security issue you find:
+1. Explain the vulnerability and its potential impact
+2. Map to SFI Pillar and Principle
+3. **ALWAYS provide the SECURE FIXED CODE in SUGGESTED_CODE** - not just advice!
+   - Show the complete secure code implementation
+   - Include parameterized queries, proper encoding, config-based secrets, etc.
+   - The code should be copy-paste ready
+
+Do NOT just say "use parameterized queries" - show the actual parameterized query code!
+Do NOT just say "move to config" - show the actual IConfiguration injection code!
+
+Remember: Include REVIEW_DATA section with [ISSUE] blocks for EACH security finding.
+Security issues should have severity "critical" or "warning".`;
 
             const result = await sk.chat(systemPrompt, userPrompt);
             
             if (result.toLowerCase().includes('critical') || result.toLowerCase().includes('vulnerability')) {
-                sk.logError('security-reviewer', `Security issues in ${args.filePath}`);
+                sk.logError('security-reviewer', `Security vulnerabilities found in PR`);
             }
             
-            sk.logDecision('security-reviewer', `Security review complete for ${args.filePath}`);
+            sk.logDecision('security-reviewer', `Security review complete for ${args.files.length} files`);
             
             return result;
         },
         {
             name: 'reviewSecurity',
-            description: 'Security-focused code review with SFI mapping',
+            description: 'Security-focused review with Microsoft SFI pillar mapping',
             schema: {
                 type: 'object',
                 properties: {
-                    code: { type: 'string', description: 'Code to review' },
-                    filePath: { type: 'string', description: 'File path' }
+                    files: { type: 'array', description: 'Files to review' },
+                    prTitle: { type: 'string', description: 'PR title' },
+                    existingComments: { type: 'string', description: 'Existing comments to avoid' }
                 },
-                required: ['code', 'filePath']
+                required: ['files', 'prTitle']
             } as const
         }
     );
 
-    // Generate unit tests for code
-    const suggestTests = kernelFunction(
-        async (args: { code: string; filePath: string; language: string }, kernel?: Kernel) => {
+    // Unit Test Suggestion Agent
+    const suggestUnitTests = kernelFunction(
+        async (args: { 
+            files: Array<{ path: string; content: string; changeType: string }>;
+            prTitle: string;
+        }, kernel?: Kernel) => {
             const memContext = sk.buildContext();
             
-            const systemPrompt = `You are a testing expert. Generate comprehensive unit tests.
+            const filesContext = args.files.map(f => {
+                const numberedContent = f.content.split('\n')
+                    .map((line, i) => `${i + 1}: ${line}`)
+                    .join('\n');
+                return `### File: ${f.path} (${f.changeType})\n\`\`\`\n${numberedContent}\n\`\`\`\n`;
+            }).join('\n');
+            
+            // Detect language from file extensions
+            const getTestFramework = (path: string): string => {
+                if (path.endsWith('.ts') || path.endsWith('.tsx')) return 'Jest (TypeScript)';
+                if (path.endsWith('.js') || path.endsWith('.jsx')) return 'Jest (JavaScript)';
+                if (path.endsWith('.py')) return 'pytest (Python)';
+                if (path.endsWith('.cs')) return 'xUnit (C#)';
+                if (path.endsWith('.java')) return 'JUnit (Java)';
+                return 'Jest';
+            };
+            
+            const frameworks = [...new Set(args.files.map(f => getTestFramework(f.path)))].join(', ');
+            
+            const systemPrompt = `You are a TESTING EXPERT. Your job is to write COMPLETE, RUNNABLE unit tests.
 
 ${memContext}
 
-Use the appropriate testing framework:
-- TypeScript/JavaScript: Jest
-- Python: pytest
-- C#: xUnit
-- Java: JUnit
+Your SPECIFIC responsibilities - Generate Unit Tests:
+1. Identify functions/methods that lack test coverage
+2. Write COMPLETE test files (not just suggestions)
+3. Use the appropriate testing framework: ${frameworks}
+4. Include multiple test cases:
+   - ✅ Happy path scenarios
+   - ⚠️ Edge cases (null, empty, boundary values)
+   - ❌ Error scenarios
+   - 🔄 Async handling if applicable
+5. Include proper mocking for dependencies
+6. Follow testing best practices (Arrange-Act-Assert)
 
-Include:
-1. Happy path tests
-2. Edge cases (null, empty, boundary)
-3. Error scenarios
-4. Mocks for dependencies`;
+IMPORTANT: Write ACTUAL test code, not just "add tests for X".
 
-            const userPrompt = `Generate unit tests for:
+${REVIEW_DATA_FORMAT}
 
-**File:** ${args.filePath}
-**Language:** ${args.language}
+For test suggestions, use this format:
+FILE: <path to the file that needs tests>
+LINE: 1
+SEVERITY: suggestion
+COMMENT: Missing unit tests for [function/class]. Here are comprehensive tests.
+SUGGESTED_CODE: 
+// Test file: <filename>.test.ts (or .spec.ts, _test.py, etc.)
+<complete runnable test code>`;
 
-\`\`\`
-${args.code}
-\`\`\`
+            const userPrompt = `Generate UNIT TESTS for PR: ${args.prTitle}
 
-Provide complete, runnable test code.`;
+## Files to Analyze (with line numbers):
+${filesContext}
+
+For each file that needs tests:
+1. Identify testable functions/methods/classes
+2. Write COMPLETE, RUNNABLE test code
+3. Include happy path, edge cases, and error scenarios
+
+DO NOT just say "add tests" - write the actual test code!
+Include REVIEW_DATA section with [ISSUE] blocks containing full test code in SUGGESTED_CODE.`;
 
             const result = await sk.chat(systemPrompt, userPrompt);
-            sk.logDecision('test-generator', `Generated tests for ${args.filePath}`);
+            sk.logDecision('test-suggester', `Generated test suggestions for ${args.files.length} files`);
             
             return result;
         },
         {
-            name: 'suggestTests',
-            description: 'Generate unit tests for code',
+            name: 'suggestUnitTests',
+            description: 'Generate complete, runnable unit tests for code',
             schema: {
                 type: 'object',
                 properties: {
-                    code: { type: 'string', description: 'Code to test' },
-                    filePath: { type: 'string', description: 'File path' },
-                    language: { type: 'string', description: 'Programming language' }
+                    files: { type: 'array', description: 'Files to generate tests for' },
+                    prTitle: { type: 'string', description: 'PR title' }
                 },
-                required: ['code', 'filePath', 'language']
+                required: ['files', 'prTitle']
             } as const
         }
     );
 
-    // Detect duplicate code
+    // Duplicate Code Detection Agent
     const detectDuplicates = kernelFunction(
-        async (args: { files: Array<{ path: string; content: string }> }, kernel?: Kernel) => {
+        async (args: { 
+            files: Array<{ path: string; content: string; changeType: string }>;
+            prTitle: string;
+        }, kernel?: Kernel) => {
             const memContext = sk.buildContext();
             
-            const filesContext = args.files.map(f => 
-                `### ${f.path}\n\`\`\`\n${f.content}\n\`\`\``
-            ).join('\n\n');
+            const filesContext = args.files.map(f => {
+                const numberedContent = f.content.split('\n')
+                    .map((line, i) => `${i + 1}: ${line}`)
+                    .join('\n');
+                return `### File: ${f.path} (${f.changeType})\n\`\`\`\n${numberedContent}\n\`\`\`\n`;
+            }).join('\n');
             
-            const systemPrompt = `You are a code quality expert detecting code duplication.
+            const systemPrompt = `You are a CODE DUPLICATION EXPERT. Your job is to find duplicate code and provide refactored solutions.
 
 ${memContext}
 
-Look for:
-1. **Within-file duplicates** - Repeated code blocks in same file
-2. **Cross-file duplicates** - Similar code across files
-3. **Near duplicates** - Almost identical with minor variations
+Your SPECIFIC responsibilities - Duplicate Code Detection:
+1. **Within-File Duplicates**: Repeated code blocks in the same file
+2. **Cross-File Duplicates**: Similar code across different files
+3. **Near Duplicates**: Almost identical code with minor variations (different variable names, slight logic changes)
 
-For each duplicate:
-- Identify all locations
-- Calculate approximate duplication
-- Provide refactored solution`;
+For EACH duplicate found:
+1. Identify ALL locations (file paths and line numbers)
+2. Calculate approximate lines duplicated
+3. Provide a COMPLETE refactored solution:
+   - Extract to shared utility function/method
+   - Create base class or mixin if appropriate
+   - Show the new shared code
+   - Show how to use it in each location
 
-            const userPrompt = `Analyze these files for code duplication:
+IMPORTANT: Don't just say "remove duplicates" - provide the actual refactored code!
 
+${REVIEW_DATA_FORMAT}
+
+For duplicate code, use this format:
+FILE: <path to first file with duplicate>
+LINE: <starting line of duplicate>
+SEVERITY: warning
+COMMENT: 🔄 DUPLICATE CODE DETECTED: This code block (~X lines) is duplicated in [list locations]. Violates DRY principle.
+SUGGESTED_CODE:
+// Shared utility: <suggested utility file name>
+<complete refactored shared code>
+
+// Usage in <file1>:
+<how to use the shared code>
+
+// Usage in <file2>:
+<how to use the shared code>`;
+
+            const userPrompt = `DUPLICATE CODE DETECTION for PR: ${args.prTitle}
+
+## Files to Analyze (with line numbers):
 ${filesContext}
 
-Find all duplicates and provide DRY refactoring suggestions.`;
+Find ALL code duplications:
+1. Within-file duplicates
+2. Cross-file duplicates  
+3. Near-duplicates (similar with minor variations)
+
+IMPORTANT - For EACH duplicate you find:
+1. List all locations where the duplicate exists
+2. State approximate lines duplicated
+3. **ALWAYS provide COMPLETE REFACTORED CODE in SUGGESTED_CODE**:
+   - Create a shared utility function/method
+   - Show the FULL implementation of the shared code
+   - Show exactly how to call it from each original location
+   - The code should be copy-paste ready
+
+Do NOT just say "extract to shared method" - write the actual shared method!
+Do NOT just say "create utility class" - write the actual utility class code!
+
+Include REVIEW_DATA section with [ISSUE] blocks containing full refactored code in SUGGESTED_CODE.`;
 
             const result = await sk.chat(systemPrompt, userPrompt);
             sk.logDecision('duplicate-detector', `Analyzed ${args.files.length} files for duplicates`);
@@ -509,31 +717,68 @@ Find all duplicates and provide DRY refactoring suggestions.`;
         },
         {
             name: 'detectDuplicates',
-            description: 'Detect duplicate code across files',
+            description: 'Detect duplicate code and provide DRY refactoring solutions',
             schema: {
                 type: 'object',
                 properties: {
-                    files: { 
-                        type: 'array', 
-                        description: 'Files to analyze',
-                        items: {
-                            type: 'object',
-                            properties: {
-                                path: { type: 'string' },
-                                content: { type: 'string' }
-                            }
-                        }
-                    }
+                    files: { type: 'array', description: 'Files to analyze' },
+                    prTitle: { type: 'string', description: 'PR title' }
                 },
-                required: ['files']
+                required: ['files', 'prTitle']
+            } as const
+        }
+    );
+
+    // Legacy single-file review (for bug command compatibility)
+    const reviewCode = kernelFunction(
+        async (args: { code: string; filePath: string; context?: string }, kernel?: Kernel) => {
+            const memContext = sk.buildContext();
+            
+            const numberedCode = args.code.split('\n')
+                .map((line, i) => `${i + 1}: ${line}`)
+                .join('\n');
+            
+            const systemPrompt = `You are an expert code reviewer. Review thoroughly and provide structured feedback.
+
+${memContext}
+
+${REVIEW_DATA_FORMAT}`;
+
+            const userPrompt = `Review this code:
+
+**File:** ${args.filePath}
+\`\`\`
+${numberedCode}
+\`\`\`
+
+${args.context ? `**Context:** ${args.context}` : ''}
+
+Find issues and include REVIEW_DATA section with [ISSUE] blocks.`;
+
+            const result = await sk.chat(systemPrompt, userPrompt);
+            sk.logDecision('reviewer', `Reviewed ${args.filePath}`);
+            
+            return result;
+        },
+        {
+            name: 'reviewCode',
+            description: 'Review single file for all issues',
+            schema: {
+                type: 'object',
+                properties: {
+                    code: { type: 'string', description: 'Code to review' },
+                    filePath: { type: 'string', description: 'File path' },
+                    context: { type: 'string', description: 'Additional context' }
+                },
+                required: ['code', 'filePath']
             } as const
         }
     );
 
     return {
         name: 'ReviewerPlugin',
-        description: 'Functions for reviewing code',
-        functions: [reviewCode, reviewPRFiles, reviewSecurity, suggestTests, detectDuplicates]
+        description: 'Functions for comprehensive code review with structured output',
+        functions: [reviewBugsAndQuality, reviewSecurity, suggestUnitTests, detectDuplicates, reviewCode]
     };
 }
 
