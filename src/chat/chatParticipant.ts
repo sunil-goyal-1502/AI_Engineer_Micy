@@ -74,6 +74,20 @@ let lastMermaidDiagram: string | null = null;
 // Global storage for the last architecture diagram
 let lastArchitectureDiagram: string | null = null;
 
+/**
+ * Helper function to get authorization headers for ADO API calls
+ * Supports both Microsoft SSO and PAT authentication
+ */
+async function getADOAuthHeaders(): Promise<{ Authorization: string; 'Content-Type': string } | null> {
+    const authHeader = await SetupWizard.getAuthHeader();
+    if (!authHeader) {
+        return null;
+    }
+    return {
+        'Authorization': authHeader,
+        'Content-Type': 'application/json'
+    };
+}
 
 
 export class MicyChatParticipant implements vscode.Disposable {
@@ -546,12 +560,11 @@ ${mermaidCode}
         }
 
         const config = SetupWizard.getConfig();
-        const authString = `:${config.pat}`;
-        const encoded = Buffer.from(authString).toString('base64');
-        const headers = {
-            'Authorization': `Basic ${encoded}`,
-            'Content-Type': 'application/json'
-        };
+        const headers = await getADOAuthHeaders();
+        if (!headers) {
+            vscode.window.showErrorMessage('Authentication failed. Please run /setup to reconfigure.');
+            return;
+        }
 
         try {
             const threadBody = {
@@ -1250,12 +1263,12 @@ ${mermaidCode}
 
             const url = `https://dev.azure.com/${config.organization}/${config.project}/_apis/wit/workitems/${bugId}?api-version=7.0`;
             
-            const response = await fetch(url, {
-                headers: {
-                    'Authorization': `Basic ${Buffer.from(':' + config.pat).toString('base64')}`,
-                    'Content-Type': 'application/json'
-                }
-            });
+            const headers = await getADOAuthHeaders();
+            if (!headers) {
+                return { success: false, error: 'Authentication failed. Please run /setup.' };
+            }
+
+            const response = await fetch(url, { headers });
 
             if (!response.ok) {
                 return { success: false, error: `Failed to fetch bug: ${response.statusText}` };
@@ -2092,12 +2105,11 @@ ${mermaidCode}
             title: 'Posting review comments to PR...',
             cancellable: false
         }, async (progress) => {
-            const authString = `:${config.pat}`;
-            const encoded = Buffer.from(authString).toString('base64');
-            const headers = {
-                'Authorization': `Basic ${encoded}`,
-                'Content-Type': 'application/json'
-            };
+            const headers = await getADOAuthHeaders();
+            if (!headers) {
+                vscode.window.showErrorMessage('Authentication failed. Please run /setup.');
+                return;
+            }
 
             let successCount = 0;
             let failCount = 0;
@@ -3172,12 +3184,10 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
         }
 
         try {
-            const authString = `:${config.pat}`;
-            const encoded = Buffer.from(authString).toString('base64');
-            const headers = {
-                'Authorization': `Basic ${encoded}`,
-                'Content-Type': 'application/json'
-            };
+            const headers = await getADOAuthHeaders();
+            if (!headers) {
+                return { success: false, error: 'Authentication failed. Please run /setup.' };
+            }
 
             // Fetch PR details
             const prResponse = await fetch(
@@ -3311,12 +3321,11 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
         const existingComments: ExistingPRComment[] = [];
 
         try {
-            const authString = `:${config.pat}`;
-            const encoded = Buffer.from(authString).toString('base64');
-            const headers = {
-                'Authorization': `Basic ${encoded}`,
-                'Content-Type': 'application/json'
-            };
+            const headers = await getADOAuthHeaders();
+            if (!headers) {
+                console.error('Failed to get auth headers for PR comments');
+                return existingComments;
+            }
 
             // Fetch all threads (comments) on the PR
             const threadsResponse = await fetch(
@@ -3626,12 +3635,10 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
         }
 
         try {
-            const authString = `:${config.pat}`;
-            const encoded = Buffer.from(authString).toString('base64');
-            const headers = {
-                'Authorization': `Basic ${encoded}`,
-                'Content-Type': 'application/json'
-            };
+            const headers = await getADOAuthHeaders();
+            if (!headers) {
+                return { success: false, error: 'Authentication failed. Please run /setup.' };
+            }
 
             // Use parsed org/project from URL, or fall back to configured values
             const apiOrg = orgUrl || config.organization;
@@ -3751,13 +3758,13 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
         const apiProject = project || config.project;
 
         try {
-            const authString = `:${config.pat}`;
-            const encoded = Buffer.from(authString).toString('base64');
-            const headers = {
-                'Authorization': `Basic ${encoded}`,
-                'Content-Type': 'application/json',
-                'Accept': 'application/json'
-            };
+            const headers = await getADOAuthHeaders();
+            if (!headers) {
+                console.error('Failed to get auth headers for repo structure');
+                return items;
+            }
+            // Add Accept header
+            (headers as any)['Accept'] = 'application/json';
 
             // Use recursionLevel=Full to get entire tree structure in one call
             // API: GET {org}/{project}/_apis/git/repositories/{repoId}/items?recursionLevel=Full&versionDescriptor.version={branch}
@@ -3840,12 +3847,11 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
         ];
 
         try {
-            const authString = `:${config.pat}`;
-            const encoded = Buffer.from(authString).toString('base64');
-            const headers = {
-                'Authorization': `Basic ${encoded}`,
-                'Content-Type': 'application/json'
-            };
+            const headers = await getADOAuthHeaders();
+            if (!headers) {
+                console.error('Failed to get auth headers for file contents');
+                return keyFiles;
+            }
 
             // Find matching files from structure
             const filesToFetch = structure
