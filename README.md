@@ -113,9 +113,10 @@ An AI-powered full-stack engineering assistant that integrates directly with VS 
    
    Or manually configure in VS Code Settings:
    - `micy.adoOrganization`: Your ADO organization URL (e.g., `https://dev.azure.com/myorg`)
-   - `micy.adoProject`: Your project name
    - `micy.adoAuthMethod`: `microsoft` (SSO) or `pat` (Personal Access Token)
    - `micy.adoPat`: Your Personal Access Token (only if using PAT auth)
+   
+   **Note**: Project is automatically inferred from PR/Bug URLs - no need to configure it!
 
 ## Usage
 
@@ -134,16 +135,21 @@ An AI-powered full-stack engineering assistant that integrates directly with VS 
 This will guide you through:
 1. Choose authentication method (Microsoft SSO or PAT)
 2. Enter your Azure DevOps organization URL
-3. Enter your project name
-4. Sign in or enter PAT
-5. Test the connection
+3. Sign in or enter PAT
+4. Test the connection
+
+**Project is automatically inferred** from the URLs you provide in commands!
 
 #### Fix a Bug
 ```
-@micy /bug 12345
+@micy /bug <ADO-BUG-URL>
+```
+Example:
+```
+@micy /bug https://dev.azure.com/myorg/myproject/_workitems/edit/12345
 ```
 This will:
-1. Fetch bug #12345 from Azure DevOps
+1. Fetch bug details from Azure DevOps
 2. Analyze the bug details
 3. Create a TODO list for fixing
 4. Suggest code changes
@@ -153,10 +159,12 @@ This will:
 ```
 @micy /review https://dev.azure.com/org/project/_git/repo/pullrequest/789
 ```
-or simply:
+or with visualstudio.com format:
 ```
-@micy /review 789
+@micy /review https://org.visualstudio.com/project/_git/repo/pullrequest/789
 ```
+**Note**: The project is automatically extracted from the URL - works across any project!
+
 This will:
 1. Fetch PR details from Azure DevOps
 2. Generate PR Score Card with quality metrics

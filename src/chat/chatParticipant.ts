@@ -60,6 +60,8 @@ const SFI_PRINCIPLES = {
 interface PRReviewData {
     prId: string;
     repoId: string;
+    organization?: string;  // Organization URL for API calls
+    project?: string;       // Project name for API calls
     comments: ReviewComment[];
     files?: Array<{ path: string; changeType: string; content?: string }>;
     title?: string;
@@ -87,6 +89,120 @@ async function getADOAuthHeaders(): Promise<{ Authorization: string; 'Content-Ty
         'Authorization': authHeader,
         'Content-Type': 'application/json'
     };
+}
+
+/**
+ * Parsed components from an Azure DevOps URL
+ */
+interface ParsedADOUrl {
+    organization: string;      // Full org URL like https://dev.azure.com/org or https://org.visualstudio.com
+    project: string;           // Project name extracted from URL
+    repoName?: string;         // Repository name if present
+    prId?: string;             // Pull Request ID if present
+    workItemId?: string;       // Work Item/Bug ID if present
+}
+
+/**
+ * Parse an Azure DevOps URL to extract organization, project, repo, and IDs
+ * Supports both dev.azure.com and visualstudio.com formats
+ * 
+ * Formats supported:
+ * - https://dev.azure.com/org/project/_git/repo/pullrequest/123
+ * - https://org.visualstudio.com/project/_git/repo/pullrequest/123
+ * - https://dev.azure.com/org/project/_workitems/edit/456
+ * - https://org.visualstudio.com/project/_workitems/edit/456
+ */
+function parseADOUrl(url: string): ParsedADOUrl | null {
+    try {
+        const config = SetupWizard.getConfig();
+        
+        // If not a URL, return null
+        if (!url.includes('dev.azure.com') && !url.includes('visualstudio.com')) {
+            return null;
+        }
+
+        const parsedUrl = new URL(url);
+        const pathParts = parsedUrl.pathname.split('/').filter(p => p);
+        
+        let organization = config.organization;
+        let project = '';
+        let repoName: string | undefined;
+        let prId: string | undefined;
+        let workItemId: string | undefined;
+        
+        // Parse dev.azure.com format: /org/project/_git/repo/pullrequest/123
+        if (url.includes('dev.azure.com')) {
+            if (pathParts.length >= 1) {
+                organization = `https://dev.azure.com/${pathParts[0]}`;
+            }
+            if (pathParts.length >= 2) {
+                project = pathParts[1];
+            }
+            
+            // Extract repo name if present
+            const gitIndex = pathParts.indexOf('_git');
+            if (gitIndex !== -1 && pathParts.length > gitIndex + 1) {
+                repoName = pathParts[gitIndex + 1].split('?')[0];
+            }
+            
+            // Extract PR ID if present
+            const prIndex = pathParts.indexOf('pullrequest');
+            if (prIndex !== -1 && pathParts.length > prIndex + 1) {
+                prId = pathParts[prIndex + 1].split('?')[0];
+            }
+            
+            // Extract work item ID if present
+            const wiEditIndex = pathParts.indexOf('edit');
+            if (pathParts.includes('_workitems') && wiEditIndex !== -1 && pathParts.length > wiEditIndex + 1) {
+                workItemId = pathParts[wiEditIndex + 1].split('?')[0];
+            }
+        }
+        // Parse visualstudio.com format: /project/_git/repo/pullrequest/123
+        else if (url.includes('visualstudio.com')) {
+            // Org is in the subdomain
+            const hostParts = parsedUrl.hostname.split('.');
+            const orgName = hostParts[0];
+            organization = `https://${orgName}.visualstudio.com`;
+            
+            if (pathParts.length >= 1) {
+                project = pathParts[0];
+            }
+            
+            // Extract repo name if present
+            const gitIndex = pathParts.indexOf('_git');
+            if (gitIndex !== -1 && pathParts.length > gitIndex + 1) {
+                repoName = pathParts[gitIndex + 1].split('?')[0];
+            }
+            
+            // Extract PR ID if present
+            const prIndex = pathParts.indexOf('pullrequest');
+            if (prIndex !== -1 && pathParts.length > prIndex + 1) {
+                prId = pathParts[prIndex + 1].split('?')[0];
+            }
+            
+            // Extract work item ID if present
+            const wiEditIndex = pathParts.indexOf('edit');
+            if (pathParts.includes('_workitems') && wiEditIndex !== -1 && pathParts.length > wiEditIndex + 1) {
+                workItemId = pathParts[wiEditIndex + 1].split('?')[0];
+            }
+        }
+        
+        // Must have at least organization
+        if (!organization) {
+            return null;
+        }
+        
+        return {
+            organization,
+            project,
+            repoName,
+            prId,
+            workItemId
+        };
+    } catch (e) {
+        console.error('Failed to parse ADO URL:', e);
+        return null;
+    }
 }
 
 
@@ -566,6 +682,15 @@ ${mermaidCode}
             return;
         }
 
+        // Use organization/project from lastReviewData (parsed from original URL) or fall back to config
+        const organization = lastReviewData.organization || config.organization;
+        const project = lastReviewData.project || config.project || '';
+
+        if (!project) {
+            vscode.window.showErrorMessage('Could not determine project for posting comment.');
+            return;
+        }
+
         try {
             const threadBody = {
                 comments: [{
@@ -582,7 +707,7 @@ ${mermaidCode}
             };
 
             const response = await fetch(
-                `${config.organization}/${config.project}/_apis/git/repositories/${lastReviewData.repoId}/pullRequests/${lastReviewData.prId}/threads?api-version=7.0`,
+                `${organization}/${project}/_apis/git/repositories/${lastReviewData.repoId}/pullRequests/${lastReviewData.prId}/threads?api-version=7.0`,
                 {
                     method: 'POST',
                     headers,
@@ -1244,8 +1369,9 @@ ${mermaidCode}
 
     /**
      * Fetch bug details from Azure DevOps
+     * Accepts either a numeric bug ID or a full ADO work item URL
      */
-    private async fetchBugDetails(bugId: string): Promise<{
+    private async fetchBugDetails(bugIdOrUrl: string): Promise<{
         success: boolean;
         error?: string;
         title?: string;
@@ -1257,11 +1383,32 @@ ${mermaidCode}
     }> {
         try {
             const config = SetupWizard.getConfig();
-            if (!config) {
-                return { success: false, error: 'ADO not configured' };
+            if (!config || !config.organization) {
+                return { success: false, error: 'ADO not configured. Please run /setup.' };
             }
 
-            const url = `https://dev.azure.com/${config.organization}/${config.project}/_apis/wit/workitems/${bugId}?api-version=7.0`;
+            // Try to parse as URL first
+            const parsedUrl = parseADOUrl(bugIdOrUrl);
+            
+            // Determine organization, project, and work item ID
+            let organization = parsedUrl?.organization || config.organization;
+            let project = parsedUrl?.project || config.project || '';
+            let bugId = parsedUrl?.workItemId || bugIdOrUrl;
+            
+            // If no project found and input is just a number, we need project from somewhere
+            if (!project && /^\d+$/.test(bugIdOrUrl)) {
+                return { success: false, error: 'Could not determine project. Please provide a full ADO work item URL or configure a default project.' };
+            }
+            
+            // Clean the bug ID - just the numeric part
+            bugId = bugId.replace(/\D/g, '');
+            
+            if (!bugId) {
+                return { success: false, error: 'Invalid bug ID format' };
+            }
+            
+            // Build the URL - organization is the full URL, so we use it directly
+            const url = `${organization}/${project}/_apis/wit/workitems/${bugId}?api-version=7.0`;
             
             const headers = await getADOAuthHeaders();
             if (!headers) {
@@ -1271,7 +1418,7 @@ ${mermaidCode}
             const response = await fetch(url, { headers });
 
             if (!response.ok) {
-                return { success: false, error: `Failed to fetch bug: ${response.statusText}` };
+                return { success: false, error: `Failed to fetch bug: ${response.status} ${response.statusText}` };
             }
 
             const data = await response.json() as { fields?: Record<string, any> };
@@ -1758,7 +1905,12 @@ ${mermaidCode}
         stream.progress('Fetching existing PR comments...');
         let existingComments: ExistingPRComment[] = [];
         try {
-            existingComments = await this.fetchExistingPRComments(prData.repoId || '', prData.prId || '');
+            existingComments = await this.fetchExistingPRComments(
+                prData.repoId || '', 
+                prData.prId || '',
+                prData.organization,
+                prData.project
+            );
             if (existingComments.length > 0) {
                 stream.markdown(`📝 **Found ${existingComments.length} existing comments** from other reviewers. Will check for duplicates.\n\n`);
             }
@@ -1816,6 +1968,8 @@ ${mermaidCode}
         lastReviewData = {
             prId: prData.prId || '',
             repoId: prData.repoId || '',
+            organization: prData.organization,  // Store org from parsed URL
+            project: prData.project,            // Store project from parsed URL
             comments: [],
             files: (prData.files || []).map(f => ({
                 path: f.path,
@@ -2038,7 +2192,16 @@ ${mermaidCode}
         }
 
         const config = SetupWizard.getConfig();
-        const { prId, repoId, comments } = lastReviewData;
+        const { prId, repoId, comments, organization: reviewOrg, project: reviewProject } = lastReviewData;
+
+        // Use organization/project from lastReviewData (parsed from original URL) or fall back to config
+        const organization = reviewOrg || config.organization;
+        const project = reviewProject || config.project || '';
+
+        if (!project) {
+            vscode.window.showErrorMessage('Could not determine project for posting comments.');
+            return;
+        }
 
         // Filter out duplicate and ignored comments
         const newComments = comments.filter(c => !c.isDuplicate && !c.isIgnored);
@@ -2138,7 +2301,7 @@ ${mermaidCode}
                     };
 
                     const response = await fetch(
-                        `${config.organization}/${config.project}/_apis/git/repositories/${repoId}/pullRequests/${prId}/threads?api-version=7.0`,
+                        `${organization}/${project}/_apis/git/repositories/${repoId}/pullRequests/${prId}/threads?api-version=7.0`,
                         {
                             method: 'POST',
                             headers,
@@ -3158,6 +3321,8 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
         error?: string;
         prId?: string;
         repoId?: string;
+        organization?: string;  // Organization URL used for API calls
+        project?: string;       // Project name used for API calls
         title?: string;
         description?: string;
         author?: string;
@@ -3167,20 +3332,23 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
     }> {
         const config = SetupWizard.getConfig();
         
+        // Parse the ADO URL to get org, project, and PR ID
+        const parsedUrl = parseADOUrl(prUrl);
+        
+        // Use parsed values or fall back to config/manual extraction
+        const organization = parsedUrl?.organization || config.organization;
+        const project = parsedUrl?.project || config.project || '';
+        
         // Extract PR ID from URL
-        let prId = prUrl;
-        if (prUrl.includes('/pullrequest/')) {
+        let prId = parsedUrl?.prId || prUrl;
+        if (!parsedUrl?.prId && prUrl.includes('/pullrequest/')) {
             const parts = prUrl.split('/pullrequest/');
             prId = parts[1]?.split('/')[0]?.split('?')[0] || prUrl;
         }
 
-        // Extract repository info from URL if available
-        let repoName = '';
-        if (prUrl.includes('/_git/')) {
-            const gitParts = prUrl.split('/_git/');
-            if (gitParts[1]) {
-                repoName = gitParts[1].split('/')[0];
-            }
+        // Validate we have required info
+        if (!project) {
+            return { success: false, error: 'Could not determine project from URL. Please provide a full ADO PR URL.' };
         }
 
         try {
@@ -3189,9 +3357,9 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
                 return { success: false, error: 'Authentication failed. Please run /setup.' };
             }
 
-            // Fetch PR details
+            // Fetch PR details using org/project from URL
             const prResponse = await fetch(
-                `${config.organization}/${config.project}/_apis/git/pullrequests/${prId}?api-version=7.0`,
+                `${organization}/${project}/_apis/git/pullrequests/${prId}?api-version=7.0`,
                 { headers }
             );
 
@@ -3214,7 +3382,7 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
             // Fetch PR iterations to get file changes
             const repoId = prDetails.repository.id;
             const iterationsResponse = await fetch(
-                `${config.organization}/${config.project}/_apis/git/repositories/${repoId}/pullrequests/${prId}/iterations?api-version=7.0`,
+                `${organization}/${project}/_apis/git/repositories/${repoId}/pullrequests/${prId}/iterations?api-version=7.0`,
                 { headers }
             );
 
@@ -3227,7 +3395,7 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
                     
                     // Get changes from latest iteration
                     const changesResponse = await fetch(
-                        `${config.organization}/${config.project}/_apis/git/repositories/${repoId}/pullrequests/${prId}/iterations/${latestIteration}/changes?api-version=7.0`,
+                        `${organization}/${project}/_apis/git/repositories/${repoId}/pullrequests/${prId}/iterations/${latestIteration}/changes?api-version=7.0`,
                         { headers }
                     );
 
@@ -3239,7 +3407,7 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
                             }> 
                         };
                         
-                        // Fetch content for each changed file (limit to first 5 for performance)
+                        // Fetch content for each changed file (limit to first 8 for performance)
                         // ADO changeType is a bitmask - map common values
                         const getChangeTypeLabel = (changeType: number): string => {
                             // Common single values
@@ -3275,7 +3443,7 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
                             if (changeType !== 'delete' && change.item?.objectId) {
                                 try {
                                     const contentResponse = await fetch(
-                                        `${config.organization}/${config.project}/_apis/git/repositories/${repoId}/blobs/${change.item.objectId}?api-version=7.0&$format=text`,
+                                        `${organization}/${project}/_apis/git/repositories/${repoId}/blobs/${change.item.objectId}?api-version=7.0&$format=text`,
                                         { headers }
                                     );
                                     if (contentResponse.ok) {
@@ -3300,6 +3468,8 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
                 success: true,
                 prId: String(prDetails.pullRequestId),
                 repoId: prDetails.repository.id,
+                organization,  // Include organization for later API calls
+                project,       // Include project for later API calls
                 title: prDetails.title,
                 description: prDetails.description,
                 author: prDetails.createdBy?.displayName || 'Unknown',
@@ -3316,9 +3486,18 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
         }
     }
 
-    private async fetchExistingPRComments(repoId: string, prId: string): Promise<ExistingPRComment[]> {
+    private async fetchExistingPRComments(repoId: string, prId: string, organization?: string, project?: string): Promise<ExistingPRComment[]> {
         const config = SetupWizard.getConfig();
         const existingComments: ExistingPRComment[] = [];
+
+        // Use passed org/project or fall back to config
+        const org = organization || config.organization;
+        const proj = project || config.project || '';
+
+        if (!proj) {
+            console.error('No project available for fetching PR comments');
+            return existingComments;
+        }
 
         try {
             const headers = await getADOAuthHeaders();
@@ -3329,7 +3508,7 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
 
             // Fetch all threads (comments) on the PR
             const threadsResponse = await fetch(
-                `${config.organization}/${config.project}/_apis/git/repositories/${repoId}/pullrequests/${prId}/threads?api-version=7.0`,
+                `${org}/${proj}/_apis/git/repositories/${repoId}/pullrequests/${prId}/threads?api-version=7.0`,
                 { headers }
             );
 
@@ -3475,8 +3654,8 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
         const config = SetupWizard.getConfig();
         stream.markdown(`<details>\n<summary>🔧 Debug: Connection Info</summary>\n\n`);
         stream.markdown(`- **Configured Org**: \`${config.organization}\`\n`);
-        stream.markdown(`- **Configured Project**: \`${config.project}\`\n`);
-        stream.markdown(`- **PAT**: \`${config.pat ? '****' + config.pat.slice(-4) : 'NOT SET'}\`\n`);
+        stream.markdown(`- **Configured Project**: \`${config.project || '(inferred from URL)'}\`\n`);
+        stream.markdown(`- **Auth Method**: \`${config.authMethod}\`\n`);
         stream.markdown(`- **Input URL**: \`${repoInput}\`\n`);
         stream.markdown(`\n</details>\n\n`);
 
@@ -4402,16 +4581,16 @@ Be specific with actual commands and file paths from the repository. If informat
             const config = SetupWizard.getConfig();
             stream.markdown('✅ **Current Configuration:**\n');
             stream.markdown(`- **Organization**: ${config.organization}\n`);
-            stream.markdown(`- **Project**: ${config.project}\n`);
-            stream.markdown(`- **PAT**: ${'*'.repeat(20)} (hidden)\n\n`);
+            stream.markdown(`- **Project**: ${config.project || '(inferred from URLs)'}\n`);
+            stream.markdown(`- **Auth Method**: ${config.authMethod === 'microsoft' ? 'Microsoft SSO' : 'PAT'}\n\n`);
             stream.markdown('---\n\n');
             stream.markdown('Would you like to reconfigure? The setup wizard will open shortly...\n');
         } else {
             stream.markdown('No Azure DevOps configuration found.\n\n');
             stream.markdown('The setup wizard will guide you through:\n');
-            stream.markdown('1. 🏢 **Organization URL** - Your ADO organization\n');
-            stream.markdown('2. 📁 **Project Name** - The project to work with\n');
-            stream.markdown('3. 🔑 **Personal Access Token** - For authentication\n\n');
+            stream.markdown('1. 🔐 **Authentication Method** - Microsoft SSO or PAT\n');
+            stream.markdown('2. 🏢 **Organization URL** - Your ADO organization\n');
+            stream.markdown('\n*Note: Project is inferred automatically from PR/Bug URLs.*\n\n');
             stream.markdown('---\n\n');
             stream.markdown('Opening setup wizard...\n');
         }

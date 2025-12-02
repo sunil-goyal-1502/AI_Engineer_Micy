@@ -1,8 +1,12 @@
 import * as vscode from 'vscode';
 
+/**
+ * ADO Configuration interface
+ * Note: project is optional - it will be inferred from URLs when needed
+ */
 export interface ADOConfig {
     organization: string;
-    project: string;
+    project?: string;  // Optional - inferred from PR/Bug URLs
     pat: string;
     authMethod: 'pat' | 'microsoft';  // Authentication method
 }
@@ -47,7 +51,7 @@ export class SetupWizard {
                 }
             ],
             {
-                title: 'Step 1/3: Choose Authentication Method',
+                title: 'Step 1/2: Choose Authentication Method',
                 placeHolder: 'How would you like to authenticate with Azure DevOps?'
             }
         );
@@ -60,8 +64,8 @@ export class SetupWizard {
         // Step 3: Get ADO Organization URL
         const currentOrg = config.get<string>('adoOrganization', '');
         const organization = await vscode.window.showInputBox({
-            title: 'Step 2/3: Azure DevOps Organization',
-            prompt: 'Enter your Azure DevOps organization URL',
+            title: 'Step 2/2: Azure DevOps Organization',
+            prompt: 'Enter your Azure DevOps organization URL (project will be inferred from PR/Bug URLs)',
             placeHolder: 'https://dev.azure.com/your-org or https://your-org.visualstudio.com',
             value: currentOrg,
             ignoreFocusOut: true,
@@ -81,39 +85,18 @@ export class SetupWizard {
             return false;
         }
 
-        // Step 4: Get ADO Project Name
-        const currentProject = config.get<string>('adoProject', '');
-        const project = await vscode.window.showInputBox({
-            title: 'Step 3/3: Azure DevOps Project',
-            prompt: 'Enter your Azure DevOps project name',
-            placeHolder: 'MyProject',
-            value: currentProject,
-            ignoreFocusOut: true,
-            validateInput: (value) => {
-                if (!value) {
-                    return 'Project name is required';
-                }
-                return null;
-            }
-        });
-
-        if (project === undefined) {
-            vscode.window.showWarningMessage('Setup cancelled.');
-            return false;
-        }
-
         // Handle authentication based on method
         if (authMethod.value === 'microsoft') {
-            return await SetupWizard.setupMicrosoftAuth(organization, project);
+            return await SetupWizard.setupMicrosoftAuth(organization);
         } else {
-            return await SetupWizard.setupPATAuth(organization, project);
+            return await SetupWizard.setupPATAuth(organization);
         }
     }
 
     /**
      * Setup Microsoft SSO authentication
      */
-    static async setupMicrosoftAuth(organization: string, project: string): Promise<boolean> {
+    static async setupMicrosoftAuth(organization: string): Promise<boolean> {
         const config = vscode.workspace.getConfiguration('micy');
 
         try {
@@ -136,9 +119,8 @@ export class SetupWizard {
             // Store the session
             microsoftSession = session;
 
-            // Save configuration
+            // Save configuration (project is not required - will be inferred from URLs)
             await config.update('adoOrganization', organization, vscode.ConfigurationTarget.Global);
-            await config.update('adoProject', project, vscode.ConfigurationTarget.Global);
             await config.update('adoAuthMethod', 'microsoft', vscode.ConfigurationTarget.Global);
             await config.update('adoPat', '', vscode.ConfigurationTarget.Global);  // Clear PAT if previously set
 
@@ -166,7 +148,7 @@ export class SetupWizard {
     /**
      * Setup PAT authentication (original flow)
      */
-    static async setupPATAuth(organization: string, project: string): Promise<boolean> {
+    static async setupPATAuth(organization: string): Promise<boolean> {
         const config = vscode.workspace.getConfiguration('micy');
 
         // Show PAT guidance
@@ -210,10 +192,9 @@ export class SetupWizard {
             return false;
         }
 
-        // Save configuration
+        // Save configuration (project is not required - will be inferred from URLs)
         try {
             await config.update('adoOrganization', organization, vscode.ConfigurationTarget.Global);
-            await config.update('adoProject', project, vscode.ConfigurationTarget.Global);
             await config.update('adoPat', pat, vscode.ConfigurationTarget.Global);
             await config.update('adoAuthMethod', 'pat', vscode.ConfigurationTarget.Global);
 
@@ -316,12 +297,11 @@ Micy needs these minimum permissions:
     static async testConnection(): Promise<boolean> {
         const config = vscode.workspace.getConfiguration('micy');
         const organization = config.get<string>('adoOrganization', '');
-        const project = config.get<string>('adoProject', '');
         const authMethod = config.get<string>('adoAuthMethod', 'pat');
         const pat = config.get<string>('adoPat', '');
 
-        if (!organization || !project) {
-            vscode.window.showErrorMessage('Missing configuration. Please run setup first.');
+        if (!organization) {
+            vscode.window.showErrorMessage('Missing organization configuration. Please run setup first.');
             return false;
         }
 
@@ -345,9 +325,9 @@ Micy needs these minimum permissions:
                     return false;
                 }
 
-                // Test API call to get project info
+                // Test API call to list projects (no specific project required)
                 const response = await fetch(
-                    `${organization}/_apis/projects/${project}?api-version=7.0`,
+                    `${organization}/_apis/projects?api-version=7.0&$top=1`,
                     {
                         headers: {
                             'Authorization': authHeader,
@@ -357,20 +337,16 @@ Micy needs these minimum permissions:
                 );
 
                 if (response.ok) {
-                    const data = await response.json() as { name: string };
+                    const data = await response.json() as { count: number; value: Array<{ name: string }> };
+                    const projectCount = data.count || data.value?.length || 0;
                     vscode.window.showInformationMessage(
-                        `✅ Connection successful! Connected to project: ${data.name}`
+                        `✅ Connection successful! Found ${projectCount} accessible project(s).`
                     );
                     return true;
                 } else if (response.status === 401) {
                     const authType = authMethod === 'microsoft' ? 'Microsoft account' : 'PAT';
                     vscode.window.showErrorMessage(
                         `❌ Authentication failed. Please check your ${authType} has the correct permissions.`
-                    );
-                    return false;
-                } else if (response.status === 404) {
-                    vscode.window.showErrorMessage(
-                        '❌ Project not found. Please check your organization URL and project name.'
                     );
                     return false;
                 } else {
@@ -440,22 +416,22 @@ Micy needs these minimum permissions:
 
     /**
      * Check if ADO is configured
+     * Note: Only requires organization and auth - project is inferred from URLs
      */
     static isConfigured(): boolean {
         const config = vscode.workspace.getConfiguration('micy');
         const organization = config.get<string>('adoOrganization', '');
-        const project = config.get<string>('adoProject', '');
         const authMethod = config.get<string>('adoAuthMethod', 'pat');
         const pat = config.get<string>('adoPat', '');
 
-        // Must have org and project
-        if (!organization || !project) {
+        // Must have organization
+        if (!organization) {
             return false;
         }
 
         // Check auth based on method
         if (authMethod === 'microsoft') {
-            // For Microsoft auth, we just need org and project configured
+            // For Microsoft auth, we just need org configured
             // Token will be fetched when needed
             return true;
         } else {
