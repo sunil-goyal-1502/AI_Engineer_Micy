@@ -2,7 +2,10 @@ using System;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
+using Azure.Core;
+using Azure.Identity;
 using Microsoft.VisualStudio.Shell;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -17,6 +20,8 @@ namespace MicyVS.Services
         private static MicyPackage? _package;
         private static HttpClient? _httpClient;
         private static string? _cachedToken;
+        private static DateTime _tokenExpiry = DateTime.MinValue;
+        private static readonly string[] AzureDevOpsScopes = new[] { "499b84ac-1321-427f-aa17-267ca6975798/.default" }; // Azure DevOps scope
 
         public static async Task InitializeAsync(MicyPackage package)
         {
@@ -57,27 +62,58 @@ namespace MicyVS.Services
         }
 
         /// <summary>
-        /// Get Microsoft SSO token using Visual Studio's authentication
+        /// Get Microsoft SSO token using Azure Identity with Visual Studio credential chain
         /// </summary>
         private static async Task<string?> GetMicrosoftSSOTokenAsync()
         {
             try
             {
-                await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
-
-                // For SSO, we need to use Visual Studio's built-in authentication
-                // This is a simplified implementation - in production, you'd use Azure Identity
-                // or the Visual Studio Account API
-                
-                // Try to get token from cached value
-                if (!string.IsNullOrEmpty(_cachedToken))
+                // Check if we have a valid cached token
+                if (!string.IsNullOrEmpty(_cachedToken) && DateTime.UtcNow < _tokenExpiry)
+                {
                     return _cachedToken;
+                }
 
-                // Note: Full SSO implementation would use Azure.Identity or
-                // Microsoft.VisualStudio.Services.Client with VisualStudioCredential
-                await OutputWindowHelper.WriteLineAsync("SSO authentication: Using cached credentials or falling back to PAT");
+                await OutputWindowHelper.WriteLineAsync("SSO: Acquiring token using Visual Studio credentials...");
+
+                // Use a credential chain that tries Visual Studio credentials first,
+                // then falls back to other Azure identity mechanisms
+                var credentialOptions = new DefaultAzureCredentialOptions
+                {
+                    ExcludeEnvironmentCredential = true,
+                    ExcludeWorkloadIdentityCredential = true,
+                    ExcludeManagedIdentityCredential = true,
+                    ExcludeAzureCliCredential = false,       // Allow Azure CLI as backup
+                    ExcludeVisualStudioCredential = false,   // Use VS credentials (primary)
+                    ExcludeVisualStudioCodeCredential = false, // Allow VS Code as backup
+                    ExcludeInteractiveBrowserCredential = false, // Allow browser login as last resort
+                    ExcludeSharedTokenCacheCredential = false,
+                    // Tenant ID can be set if needed
+                    // TenantId = "your-tenant-id"
+                };
+
+                var credential = new DefaultAzureCredential(credentialOptions);
                 
+                // Request token for Azure DevOps
+                var tokenRequestContext = new TokenRequestContext(AzureDevOpsScopes);
+                var token = await credential.GetTokenAsync(tokenRequestContext, CancellationToken.None);
+
+                _cachedToken = token.Token;
+                _tokenExpiry = token.ExpiresOn.UtcDateTime.AddMinutes(-5); // Refresh 5 minutes early
+
+                await OutputWindowHelper.WriteLineAsync("SSO: Token acquired successfully!");
                 return _cachedToken;
+            }
+            catch (CredentialUnavailableException ex)
+            {
+                await OutputWindowHelper.WriteLineAsync($"SSO: No credentials available - {ex.Message}");
+                await OutputWindowHelper.WriteLineAsync("SSO: Please sign in to Visual Studio with your Microsoft account (File > Account Settings)");
+                return null;
+            }
+            catch (AuthenticationFailedException ex)
+            {
+                await OutputWindowHelper.WriteLineAsync($"SSO: Authentication failed - {ex.Message}");
+                return null;
             }
             catch (Exception ex)
             {
@@ -87,14 +123,21 @@ namespace MicyVS.Services
         }
 
         /// <summary>
+        /// Force re-authentication by clearing cached token
+        /// </summary>
+        public static void ClearCachedToken()
+        {
+            _cachedToken = null;
+            _tokenExpiry = DateTime.MinValue;
+        }
+
+        /// <summary>
         /// Get Azure DevOps token using VS account manager
         /// </summary>
         private static async Task<string?> GetAzureDevOpsTokenFromVSAsync()
         {
-            // This is a simplified implementation
-            // In production, you'd use the full VS Account API
-            await Task.Yield();
-            return _cachedToken;
+            // Delegate to the SSO method
+            return await GetMicrosoftSSOTokenAsync();
         }
 
         /// <summary>

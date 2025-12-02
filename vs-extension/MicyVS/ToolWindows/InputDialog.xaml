@@ -5,6 +5,9 @@
         Title="Micy" Height="180" Width="450"
         WindowStartupLocation="CenterOwner"
         ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        Topmost="True"
+        FocusManager.FocusedElement="{Binding ElementName=txtInput}"
         Background="{DynamicResource {x:Static vsshell:VsBrushes.ToolWindowBackgroundKey}}"
         Foreground="{DynamicResource {x:Static vsshell:VsBrushes.ToolWindowTextKey}}">
     
@@ -24,11 +27,13 @@
         
         <!-- Input -->
         <TextBox x:Name="txtInput" Grid.Row="2" VerticalAlignment="Top" 
-                 Padding="8" FontSize="13"/>
+                 Padding="8" FontSize="13" 
+                 Focusable="True" IsTabStop="True"
+                 AcceptsReturn="False" AcceptsTab="False"/>
         
         <!-- Buttons -->
         <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,15,0,0">
-            <Button Content="Cancel" Width="80" Padding="5" Click="BtnCancel_Click"/>
+            <Button Content="Cancel" Width="80" Padding="5" IsCancel="True" Click="BtnCancel_Click"/>
             <Button Content="OK" Width="80" Padding="5" Margin="10,0,0,0" IsDefault="True" Click="BtnOK_Click"/>
         </StackPanel>
     </Grid>

@@ -57,3 +57,14 @@ htmlcov/
 # Misc
 .eslintcache
 *.tsbuildinfo
+
+# Visual Studio Extension
+vs-extension/.vs/
+vs-extension/MicyVS/bin/
+vs-extension/MicyVS/obj/
+vs-extension/MicyVS/vsix_package/
+vs-extension/vsix_temp/
+.vs/
+*.user
+*.suo
+*.cache

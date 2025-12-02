@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="utf-8"?>
+<CommandTable xmlns="http://schemas.microsoft.com/VisualStudio/2005-10-18/CommandTable" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <Extern href="stdidcmd.h"/>
+  <Extern href="vsshlids.h"/>
+
+  <Commands package="guidMicyPackage">
+    <Menus>
+      <Menu guid="guidMicyCmdSet" id="MicySubMenu" priority="0x0100" type="Menu">
+        <Parent guid="guidSHLMainMenu" id="IDG_VS_MM_TOOLSADDINS"/>
+        <Strings>
+          <ButtonText>AI Engineer Micy</ButtonText>
+        </Strings>
+      </Menu>
+    </Menus>
+
+    <Groups>
+      <Group guid="guidMicyCmdSet" id="MicyMenuGroup" priority="0x0600">
+        <Parent guid="guidMicyCmdSet" id="MicySubMenu"/>
+      </Group>
+    </Groups>
+
+    <Buttons>
+      <Button guid="guidMicyCmdSet" id="OpenMicyWindowCommandId" priority="0x0100" type="Button">
+        <Parent guid="guidMicyCmdSet" id="MicyMenuGroup"/>
+        <Strings>
+          <ButtonText>Open Micy Window</ButtonText>
+        </Strings>
+      </Button>
+
+      <Button guid="guidMicyCmdSet" id="ReviewPRCommandId" priority="0x0101" type="Button">
+        <Parent guid="guidMicyCmdSet" id="MicyMenuGroup"/>
+        <Strings>
+          <ButtonText>Review Pull Request</ButtonText>
+        </Strings>
+      </Button>
+
+      <Button guid="guidMicyCmdSet" id="FixBugCommandId" priority="0x0102" type="Button">
+        <Parent guid="guidMicyCmdSet" id="MicyMenuGroup"/>
+        <Strings>
+          <ButtonText>Fix ADO Bug</ButtonText>
+        </Strings>
+      </Button>
+
+      <Button guid="guidMicyCmdSet" id="ReviewLocalCommandId" priority="0x0103" type="Button">
+        <Parent guid="guidMicyCmdSet" id="MicyMenuGroup"/>
+        <Strings>
+          <ButtonText>Review Local Changes</ButtonText>
+        </Strings>
+      </Button>
+
+      <Button guid="guidMicyCmdSet" id="AnalyzeRepoCommandId" priority="0x0104" type="Button">
+        <Parent guid="guidMicyCmdSet" id="MicyMenuGroup"/>
+        <Strings>
+          <ButtonText>Analyze Repository</ButtonText>
+        </Strings>
+      </Button>
+
+      <Button guid="guidMicyCmdSet" id="SetupCommandId" priority="0x0105" type="Button">
+        <Parent guid="guidMicyCmdSet" id="MicyMenuGroup"/>
+        <Strings>
+          <ButtonText>Setup</ButtonText>
+        </Strings>
+      </Button>
+    </Buttons>
+  </Commands>
+
+  <Symbols>
+    <GuidSymbol name="guidMicyPackage" value="{a1b2c3d4-e5f6-7890-abcd-ef1234567890}" />
+    <GuidSymbol name="guidMicyCmdSet" value="{a1b2c3d4-e5f6-7890-abcd-ef1234567891}">
+      <IDSymbol name="MicySubMenu" value="0x1000" />
+      <IDSymbol name="MicyMenuGroup" value="0x1020" />
+      <IDSymbol name="OpenMicyWindowCommandId" value="0x0100" />
+      <IDSymbol name="ReviewPRCommandId" value="0x0101" />
+      <IDSymbol name="FixBugCommandId" value="0x0102" />
+      <IDSymbol name="ReviewLocalCommandId" value="0x0103" />
+      <IDSymbol name="AnalyzeRepoCommandId" value="0x0104" />
+      <IDSymbol name="SetupCommandId" value="0x0105" />
+    </GuidSymbol>
+  </Symbols>
+</CommandTable>

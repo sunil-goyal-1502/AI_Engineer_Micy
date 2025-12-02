@@ -1,6 +1,7 @@
 using System;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using Microsoft.VisualStudio.Shell;
 using MicyVS.Services;
 
@@ -11,125 +12,174 @@ namespace MicyVS.ToolWindows
     /// </summary>
     public partial class MicyToolWindowControl : UserControl
     {
+        private Action<string>? _inputCallback;
+        private string _currentInputMode = "";
+
         public MicyToolWindowControl()
         {
             InitializeComponent();
         }
 
-        private async void BtnReviewPR_Click(object sender, RoutedEventArgs e)
+        #region Inline Input Handling
+
+        private void ShowInputPanel(string prompt, string mode, Action<string> callback)
         {
-            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
-            
-            // Prompt for PR URL
-            var prUrl = PromptForInput("Review Pull Request", "Enter the Azure DevOps PR URL:");
-            if (string.IsNullOrEmpty(prUrl))
-                return;
+            txtInputPrompt.Text = prompt;
+            txtInputBox.Text = "";
+            _inputCallback = callback;
+            _currentInputMode = mode;
+            inputPanel.Visibility = Visibility.Visible;
+            txtInputBox.Focus();
+        }
 
-            txtStatus.Text = "Fetching PR details...";
-            bugDetailsPanel.Visibility = Visibility.Collapsed;
+        private void HideInputPanel()
+        {
+            inputPanel.Visibility = Visibility.Collapsed;
+            _inputCallback = null;
+            _currentInputMode = "";
+        }
 
-            try
+        private void BtnInputSubmit_Click(object sender, RoutedEventArgs e)
+        {
+            var input = txtInputBox.Text?.Trim();
+            if (!string.IsNullOrEmpty(input))
             {
-                // Fetch PR details using static service
-                var pr = await AzureDevOpsService.FetchPullRequestAsync(prUrl);
-
-                if (pr == null)
-                {
-                    txtStatus.Text = "❌ Could not fetch PR details. Please check the URL and your credentials.";
-                    return;
-                }
-
-                txtStatus.Text = $"✅ Loaded PR #{pr.Id}: {pr.Title}\n\nAnalyzing code changes...";
-
-                // Use SK to analyze
-                var comments = await SemanticKernelService.ReviewCodeAsync(pr);
-
-                // Open review window with results
-                var reviewWindow = new MicyReviewWindowControl();
-                reviewWindow.SetReviewData(pr, comments);
-                
-                // Show in new tool window
-                OpenReviewWindow(reviewWindow);
-            }
-            catch (Exception ex)
-            {
-                txtStatus.Text = $"❌ Error: {ex.Message}";
-                await OutputWindowHelper.WriteLineAsync($"Error reviewing PR: {ex}");
+                var callback = _inputCallback;
+                HideInputPanel();
+                callback?.Invoke(input);
             }
         }
 
-        private async void BtnFixBug_Click(object sender, RoutedEventArgs e)
+        private void BtnInputCancel_Click(object sender, RoutedEventArgs e)
         {
-            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
-            
-            // Prompt for bug URL or ID
-            var bugInput = PromptForInput("Fix Bug", "Enter the Azure DevOps Bug URL or Work Item ID:");
-            if (string.IsNullOrEmpty(bugInput))
-                return;
+            HideInputPanel();
+            txtStatus.Text = "Cancelled.";
+        }
 
-            txtStatus.Text = "Fetching bug details...";
-            bugDetailsPanel.Visibility = Visibility.Collapsed;
-
-            try
+        private void TxtInputBox_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.Enter)
             {
-                BugData? bug = null;
+                BtnInputSubmit_Click(sender, e);
+            }
+            else if (e.Key == Key.Escape)
+            {
+                BtnInputCancel_Click(sender, e);
+            }
+        }
 
-                // Check if it's a URL or just an ID
-                if (bugInput.Contains("dev.azure.com") || bugInput.Contains("visualstudio.com"))
-                {
-                    bug = await AzureDevOpsService.FetchBugAsync(bugInput);
-                }
-                else if (int.TryParse(bugInput, out int bugId))
-                {
-                    // Need org URL from settings
-                    var options = MicyOptionsPage.GetOptions();
-                    if (string.IsNullOrEmpty(options.OrganizationUrl))
-                    {
-                        txtStatus.Text = "❌ Please configure your ADO Organization URL in Settings first.";
-                        return;
-                    }
-                    
-                    // Prompt for project
-                    var project = PromptForInput("Project Required", "Enter the project name:");
-                    if (string.IsNullOrEmpty(project))
-                        return;
-                    
-                    // Construct URL and fetch
-                    var parsed = AzureDevOpsService.ParseUrl(options.OrganizationUrl);
-                    if (parsed != null)
-                    {
-                        var bugUrl = $"{parsed.Organization}/{project}/_workitems/edit/{bugId}";
-                        bug = await AzureDevOpsService.FetchBugAsync(bugUrl);
-                    }
-                }
-                else
-                {
-                    txtStatus.Text = "❌ Invalid input. Please provide a valid URL or numeric bug ID.";
-                    return;
-                }
+        #endregion
 
-                if (bug == null)
-                {
-                    txtStatus.Text = "❌ Could not fetch bug details. Please check the URL/ID and your credentials.";
-                    return;
-                }
-
-                // Display bug details
-                txtStatus.Text = $"✅ Loaded Bug #{bug.Id}";
-                txtBugTitle.Text = bug.Title;
-                txtBugId.Text = $"ID: {bug.Id} | State: {bug.State}";
-                txtBugSeverity.Text = $"Severity: {bug.Severity} | Priority: {bug.Priority}";
-                txtBugDescription.Text = bug.Description ?? "(No description provided)";
-                txtBugReproSteps.Text = bug.ReproSteps ?? "(No repro steps provided)";
+        private void BtnReviewPR_Click(object sender, RoutedEventArgs e)
+        {
+            ShowInputPanel("Enter the Azure DevOps PR URL:", "reviewPR", async (prUrl) =>
+            {
+                await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
                 
-                bugDetailsPanel.Visibility = Visibility.Visible;
-                bugDetailsPanel.Tag = bug; // Store for later use
-            }
-            catch (Exception ex)
+                txtStatus.Text = "Fetching PR details...";
+                bugDetailsPanel.Visibility = Visibility.Collapsed;
+
+                try
+                {
+                    var pr = await AzureDevOpsService.FetchPullRequestAsync(prUrl);
+
+                    if (pr == null)
+                    {
+                        txtStatus.Text = "❌ Could not fetch PR details. Please check the URL and your credentials.";
+                        return;
+                    }
+
+                    txtStatus.Text = $"✅ Loaded PR #{pr.Id}: {pr.Title}\n\nAnalyzing code changes...";
+
+                    var comments = await SemanticKernelService.ReviewCodeAsync(pr);
+
+                    var reviewWindow = new MicyReviewWindowControl();
+                    reviewWindow.SetReviewData(pr, comments);
+                    
+                    OpenReviewWindow(reviewWindow);
+                }
+                catch (Exception ex)
+                {
+                    txtStatus.Text = $"❌ Error: {ex.Message}";
+                    await OutputWindowHelper.WriteLineAsync($"Error reviewing PR: {ex}");
+                }
+            });
+        }
+
+        private void BtnFixBug_Click(object sender, RoutedEventArgs e)
+        {
+            ShowInputPanel("Enter the Azure DevOps Bug URL or Work Item ID:", "fixBug", async (bugInput) =>
             {
-                txtStatus.Text = $"❌ Error: {ex.Message}";
-                await OutputWindowHelper.WriteLineAsync($"Error fetching bug: {ex}");
+                await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+                
+                txtStatus.Text = "Fetching bug details...";
+                bugDetailsPanel.Visibility = Visibility.Collapsed;
+
+                try
+                {
+                    BugData? bug = null;
+
+                    if (bugInput.Contains("dev.azure.com") || bugInput.Contains("visualstudio.com"))
+                    {
+                        bug = await AzureDevOpsService.FetchBugAsync(bugInput);
+                    }
+                    else if (int.TryParse(bugInput, out int bugId))
+                    {
+                        var options = MicyOptionsPage.GetOptions();
+                        if (string.IsNullOrEmpty(options.OrganizationUrl))
+                        {
+                            txtStatus.Text = "❌ Please configure your ADO Organization URL in Settings first.";
+                            return;
+                        }
+                        
+                        // Show input for project name
+                        ShowInputPanel("Enter the project name:", "projectForBug", async (project) =>
+                        {
+                            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+                            
+                            var parsed = AzureDevOpsService.ParseUrl(options.OrganizationUrl);
+                            if (parsed != null)
+                            {
+                                var bugUrl = $"{parsed.Organization}/{project}/_workitems/edit/{bugId}";
+                                bug = await AzureDevOpsService.FetchBugAsync(bugUrl);
+                                DisplayBugDetails(bug);
+                            }
+                        });
+                        return;
+                    }
+                    else
+                    {
+                        txtStatus.Text = "❌ Invalid input. Please provide a valid URL or numeric bug ID.";
+                        return;
+                    }
+
+                    DisplayBugDetails(bug);
+                }
+                catch (Exception ex)
+                {
+                    txtStatus.Text = $"❌ Error: {ex.Message}";
+                    await OutputWindowHelper.WriteLineAsync($"Error fetching bug: {ex}");
+                }
+            });
+        }
+
+        private void DisplayBugDetails(BugData? bug)
+        {
+            if (bug == null)
+            {
+                txtStatus.Text = "❌ Could not fetch bug details. Please check the URL/ID and your credentials.";
+                return;
             }
+
+            txtStatus.Text = $"✅ Loaded Bug #{bug.Id}";
+            txtBugTitle.Text = bug.Title;
+            txtBugId.Text = $"ID: {bug.Id} | State: {bug.State}";
+            txtBugSeverity.Text = $"Severity: {bug.Severity} | Priority: {bug.Priority}";
+            txtBugDescription.Text = bug.Description ?? "(No description provided)";
+            txtBugReproSteps.Text = bug.ReproSteps ?? "(No repro steps provided)";
+            
+            bugDetailsPanel.Visibility = Visibility.Visible;
+            bugDetailsPanel.Tag = bug;
         }
 
         private async void BtnGenerateFixPlan_Click(object sender, RoutedEventArgs e)
@@ -267,14 +317,6 @@ namespace MicyVS.ToolWindows
             {
                 txtStatus.Text = $"❌ Connection error: {ex.Message}";
             }
-        }
-
-        private string? PromptForInput(string title, string prompt)
-        {
-            // Simple input dialog
-            var dialog = new InputDialog(title, prompt);
-            var result = dialog.ShowDialog();
-            return result == true ? dialog.ResponseText : null;
         }
 
         private void OpenReviewWindow(MicyReviewWindowControl reviewControl)

@@ -14,6 +14,9 @@ namespace MicyVS
         private string _adoOrganization = string.Empty;
         private string _adoPat = string.Empty;
         private AuthMethod _authMethod = AuthMethod.MicrosoftSSO;
+        private string _azureOpenAIEndpoint = string.Empty;
+        private string _azureOpenAIKey = string.Empty;
+        private string _azureOpenAIDeployment = "gpt-4o";
 
         [Category("Azure DevOps")]
         [DisplayName("Organization URL")]
@@ -47,6 +50,35 @@ namespace MicyVS
             set => _adoPat = value;
         }
 
+        [Category("Azure OpenAI (Optional)")]
+        [DisplayName("Endpoint")]
+        [Description("Azure OpenAI endpoint URL (e.g., https://myresource.openai.azure.com). Leave empty to use pattern-based analysis only.")]
+        public string AzureOpenAIEndpoint
+        {
+            get => _azureOpenAIEndpoint;
+            set => _azureOpenAIEndpoint = value;
+        }
+
+        [Category("Azure OpenAI (Optional)")]
+        [DisplayName("API Key")]
+        [Description("Azure OpenAI API key")]
+        [PasswordPropertyText(true)]
+        public string AzureOpenAIKey
+        {
+            get => _azureOpenAIKey;
+            set => _azureOpenAIKey = value;
+        }
+
+        [Category("Azure OpenAI (Optional)")]
+        [DisplayName("Deployment Name")]
+        [Description("Azure OpenAI deployment name (e.g., gpt-4o, gpt-4-turbo)")]
+        [DefaultValue("gpt-4o")]
+        public string AzureOpenAIDeployment
+        {
+            get => _azureOpenAIDeployment;
+            set => _azureOpenAIDeployment = value;
+        }
+
         /// <summary>
         /// Check if the extension is properly configured
         /// </summary>
@@ -63,6 +95,13 @@ namespace MicyVS
                 return true;
             }
         }
+
+        /// <summary>
+        /// Check if Azure OpenAI is configured for AI-powered analysis
+        /// </summary>
+        public bool IsAIConfigured => 
+            !string.IsNullOrWhiteSpace(AzureOpenAIEndpoint) && 
+            !string.IsNullOrWhiteSpace(AzureOpenAIKey);
 
         /// <summary>
         /// Get the current options instance
