@@ -1,5 +1,6 @@
 using System;
 using System.ComponentModel.Design;
+using System.IO;
 using System.Threading.Tasks;
 using Community.VisualStudio.Toolkit;
 using Microsoft.VisualStudio.Shell;
@@ -48,50 +49,9 @@ namespace MicyVS.Commands
         {
             await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
 
-            // Show input dialog for PR URL
-            var prUrl = await VS.MessageBox.ShowPromptAsync(
-                "Review Pull Request",
-                "Enter the Azure DevOps PR URL:",
-                OLEMSGICON.OLEMSGICON_INFO);
-
-            if (string.IsNullOrWhiteSpace(prUrl))
-                return;
-
-            await OutputWindowHelper.WriteLineAsync($"Starting review of PR: {prUrl}");
-
-            try
-            {
-                // Fetch PR data
-                var prData = await AzureDevOpsService.FetchPullRequestAsync(prUrl);
-                if (prData == null)
-                {
-                    await VS.MessageBox.ShowErrorAsync("Error", "Failed to fetch PR data. Check the URL and your authentication settings.");
-                    return;
-                }
-
-                await OutputWindowHelper.WriteLineAsync($"PR #{prData.Id}: {prData.Title}");
-                await OutputWindowHelper.WriteLineAsync($"Files changed: {prData.Files.Count}");
-
-                // Run code review
-                var comments = await SemanticKernelService.ReviewCodeAsync(prData, new Progress<string>(async msg =>
-                {
-                    await OutputWindowHelper.WriteLineAsync(msg);
-                }));
-
-                await OutputWindowHelper.WriteLineAsync($"Review complete. Found {comments.Count} issues.");
-
-                // Show results in tool window
-                var window = await ReviewResultsWindow.ShowAsync();
-                if (window?.Content is ReviewResultsWindowControl control)
-                {
-                    control.LoadReviewResults(prData, comments);
-                }
-            }
-            catch (Exception ex)
-            {
-                await OutputWindowHelper.WriteLineAsync($"Error: {ex.Message}");
-                await VS.MessageBox.ShowErrorAsync("Error", $"Review failed: {ex.Message}");
-            }
+            // Open the main Micy tool window for PR review
+            await MicyToolWindow.ShowAsync();
+            await OutputWindowHelper.WriteLineAsync("Opened Micy window for PR review.");
         }
     }
 
@@ -107,7 +67,9 @@ namespace MicyVS.Commands
 
         private FixBugCommand(AsyncPackage package, OleMenuCommandService commandService)
         {
-            _package = package;
+            _package = package ?? throw new ArgumentNullException(nameof(package));
+            commandService = commandService ?? throw new ArgumentNullException(nameof(commandService));
+
             var menuCommandID = new CommandID(CommandSet, CommandId);
             var menuItem = new MenuCommand(Execute, menuCommandID);
             commandService.AddCommand(menuItem);
@@ -117,7 +79,8 @@ namespace MicyVS.Commands
 
         public static async Task InitializeAsync(AsyncPackage package)
         {
-            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(package.DisposalToken);
+
             var commandService = await package.GetServiceAsync(typeof(IMenuCommandService)) as OleMenuCommandService;
             Instance = new FixBugCommand(package, commandService!);
         }
@@ -131,45 +94,14 @@ namespace MicyVS.Commands
         {
             await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
 
-            var bugUrl = await VS.MessageBox.ShowPromptAsync(
-                "Fix Bug",
-                "Enter the Azure DevOps Bug URL or Work Item ID:",
-                OLEMSGICON.OLEMSGICON_INFO);
-
-            if (string.IsNullOrWhiteSpace(bugUrl))
-                return;
-
-            await OutputWindowHelper.WriteLineAsync($"Fetching bug: {bugUrl}");
-
-            try
-            {
-                var bugData = await AzureDevOpsService.FetchWorkItemAsync(bugUrl);
-                if (bugData == null)
-                {
-                    await VS.MessageBox.ShowErrorAsync("Error", "Failed to fetch bug details.");
-                    return;
-                }
-
-                await OutputWindowHelper.WriteLineAsync($"Bug #{bugData.Id}: {bugData.Title}");
-                await OutputWindowHelper.WriteLineAsync($"Severity: {bugData.Severity}");
-
-                // Show bug details in tool window
-                var window = await MicyToolWindow.ShowAsync();
-                if (window?.Content is MicyToolWindowControl control)
-                {
-                    control.ShowBugDetails(bugData);
-                }
-            }
-            catch (Exception ex)
-            {
-                await OutputWindowHelper.WriteLineAsync($"Error: {ex.Message}");
-                await VS.MessageBox.ShowErrorAsync("Error", ex.Message);
-            }
+            // Open the main Micy tool window for bug fixing
+            await MicyToolWindow.ShowAsync();
+            await OutputWindowHelper.WriteLineAsync("Opened Micy window for bug fixing.");
         }
     }
 
     /// <summary>
-    /// Command to review local uncommitted changes
+    /// Command to review local changes
     /// </summary>
     internal sealed class ReviewLocalCommand
     {
@@ -180,7 +112,9 @@ namespace MicyVS.Commands
 
         private ReviewLocalCommand(AsyncPackage package, OleMenuCommandService commandService)
         {
-            _package = package;
+            _package = package ?? throw new ArgumentNullException(nameof(package));
+            commandService = commandService ?? throw new ArgumentNullException(nameof(commandService));
+
             var menuCommandID = new CommandID(CommandSet, CommandId);
             var menuItem = new MenuCommand(Execute, menuCommandID);
             commandService.AddCommand(menuItem);
@@ -190,7 +124,8 @@ namespace MicyVS.Commands
 
         public static async Task InitializeAsync(AsyncPackage package)
         {
-            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(package.DisposalToken);
+
             var commandService = await package.GetServiceAsync(typeof(IMenuCommandService)) as OleMenuCommandService;
             Instance = new ReviewLocalCommand(package, commandService!);
         }
@@ -204,121 +139,77 @@ namespace MicyVS.Commands
         {
             await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
 
-            await OutputWindowHelper.WriteLineAsync("Starting local code review...");
+            await OutputWindowHelper.WriteLineAsync("Starting local changes review...");
 
             try
             {
-                // Get solution directory
-                var solution = await VS.Solutions.GetCurrentSolutionAsync();
-                if (solution == null)
+                // Get current solution directory
+                var dte = Package.GetGlobalService(typeof(EnvDTE.DTE)) as EnvDTE.DTE;
+                if (dte?.Solution?.FullName == null)
                 {
-                    await VS.MessageBox.ShowWarningAsync("Warning", "No solution is open.");
+                    await OutputWindowHelper.WriteLineAsync("❌ Please open a solution first.");
                     return;
                 }
 
-                var solutionDir = System.IO.Path.GetDirectoryName(solution.FullPath);
-                if (string.IsNullOrEmpty(solutionDir))
-                    return;
-
-                // Get git changes
-                var changes = await GetLocalGitChangesAsync(solutionDir);
-                if (changes.Count == 0)
+                var solutionDir = Path.GetDirectoryName(dte.Solution.FullName);
+                
+                // Get git diff
+                var gitDiff = await GetGitDiffAsync(solutionDir);
+                if (string.IsNullOrEmpty(gitDiff))
                 {
-                    await VS.MessageBox.ShowAsync("No Changes", "No local changes found to review.");
+                    await OutputWindowHelper.WriteLineAsync("ℹ️ No uncommitted changes found.");
                     return;
                 }
-
-                await OutputWindowHelper.WriteLineAsync($"Found {changes.Count} changed files.");
 
                 // Review changes
-                var comments = await SemanticKernelService.ReviewLocalChangesAsync(changes, new Progress<string>(async msg =>
-                {
-                    await OutputWindowHelper.WriteLineAsync(msg);
-                }));
+                var comments = await SemanticKernelService.ReviewLocalChangesAsync(gitDiff);
+                await OutputWindowHelper.WriteLineAsync($"✅ Review complete. Found {comments.Count} issues.");
 
-                await OutputWindowHelper.WriteLineAsync($"Local review complete. Found {comments.Count} issues.");
-
-                // Show results
-                var window = await ReviewResultsWindow.ShowAsync();
-                if (window?.Content is ReviewResultsWindowControl control)
-                {
-                    control.LoadLocalReviewResults(changes, comments);
-                }
+                // Open tool window
+                await MicyToolWindow.ShowAsync();
             }
             catch (Exception ex)
             {
-                await OutputWindowHelper.WriteLineAsync($"Error: {ex.Message}");
-                await VS.MessageBox.ShowErrorAsync("Error", ex.Message);
+                await OutputWindowHelper.WriteLineAsync($"❌ Error: {ex.Message}");
             }
         }
 
-        private async Task<System.Collections.Generic.List<FileChange>> GetLocalGitChangesAsync(string directory)
+        private static async Task<string?> GetGitDiffAsync(string? workingDir)
         {
-            var changes = new System.Collections.Generic.List<FileChange>();
+            if (string.IsNullOrEmpty(workingDir))
+                return null;
 
-            try
+            return await Task.Run(() =>
             {
-                var process = new System.Diagnostics.Process
+                try
                 {
-                    StartInfo = new System.Diagnostics.ProcessStartInfo
+                    var process = new System.Diagnostics.Process
                     {
-                        FileName = "git",
-                        Arguments = "diff --name-status HEAD",
-                        WorkingDirectory = directory,
-                        RedirectStandardOutput = true,
-                        UseShellExecute = false,
-                        CreateNoWindow = true
-                    }
-                };
-
-                process.Start();
-                var output = await process.StandardOutput.ReadToEndAsync();
-                process.WaitForExit();
-
-                var lines = output.Split(new[] { '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries);
-                foreach (var line in lines)
-                {
-                    var parts = line.Split('\t');
-                    if (parts.Length >= 2)
-                    {
-                        var status = parts[0] switch
+                        StartInfo = new System.Diagnostics.ProcessStartInfo
                         {
-                            "A" => "add",
-                            "M" => "edit",
-                            "D" => "delete",
-                            _ => "edit"
-                        };
-
-                        var filePath = System.IO.Path.Combine(directory, parts[1]);
-                        string? content = null;
-
-                        if (status != "delete" && System.IO.File.Exists(filePath))
-                        {
-                            content = await System.IO.File.ReadAllTextAsync(filePath);
-                            if (content.Length > 10000)
-                                content = content.Substring(0, 10000) + "\n... (truncated)";
+                            FileName = "git",
+                            Arguments = "diff --unified=5",
+                            WorkingDirectory = workingDir,
+                            UseShellExecute = false,
+                            RedirectStandardOutput = true,
+                            CreateNoWindow = true
                         }
-
-                        changes.Add(new FileChange
-                        {
-                            Path = parts[1],
-                            ChangeType = status,
-                            Content = content
-                        });
-                    }
+                    };
+                    process.Start();
+                    var output = process.StandardOutput.ReadToEnd();
+                    process.WaitForExit();
+                    return output;
                 }
-            }
-            catch (Exception ex)
-            {
-                await OutputWindowHelper.WriteLineAsync($"Git error: {ex.Message}");
-            }
-
-            return changes;
+                catch
+                {
+                    return null;
+                }
+            });
         }
     }
 
     /// <summary>
-    /// Command to analyze a repository
+    /// Command to analyze the repository
     /// </summary>
     internal sealed class AnalyzeRepoCommand
     {
@@ -329,7 +220,9 @@ namespace MicyVS.Commands
 
         private AnalyzeRepoCommand(AsyncPackage package, OleMenuCommandService commandService)
         {
-            _package = package;
+            _package = package ?? throw new ArgumentNullException(nameof(package));
+            commandService = commandService ?? throw new ArgumentNullException(nameof(commandService));
+
             var menuCommandID = new CommandID(CommandSet, CommandId);
             var menuItem = new MenuCommand(Execute, menuCommandID);
             commandService.AddCommand(menuItem);
@@ -339,7 +232,8 @@ namespace MicyVS.Commands
 
         public static async Task InitializeAsync(AsyncPackage package)
         {
-            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(package.DisposalToken);
+
             var commandService = await package.GetServiceAsync(typeof(IMenuCommandService)) as OleMenuCommandService;
             Instance = new AnalyzeRepoCommand(package, commandService!);
         }
@@ -353,24 +247,13 @@ namespace MicyVS.Commands
         {
             await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
 
-            var repoUrl = await VS.MessageBox.ShowPromptAsync(
-                "Analyze Repository",
-                "Enter the Azure DevOps repository URL:",
-                OLEMSGICON.OLEMSGICON_INFO);
-
-            if (string.IsNullOrWhiteSpace(repoUrl))
-                return;
-
-            await OutputWindowHelper.WriteLineAsync($"Analyzing repository: {repoUrl}");
-            await OutputWindowHelper.WriteLineAsync("Repository analysis is in development...");
-            
-            // TODO: Implement full repo analysis
-            await VS.MessageBox.ShowAsync("Analysis", "Repository analysis feature is coming soon!");
+            await OutputWindowHelper.WriteLineAsync("Opening Micy for repository analysis...");
+            await MicyToolWindow.ShowAsync();
         }
     }
 
     /// <summary>
-    /// Command to open the setup wizard
+    /// Command to open setup/settings
     /// </summary>
     internal sealed class SetupCommand
     {
@@ -381,7 +264,9 @@ namespace MicyVS.Commands
 
         private SetupCommand(AsyncPackage package, OleMenuCommandService commandService)
         {
-            _package = package;
+            _package = package ?? throw new ArgumentNullException(nameof(package));
+            commandService = commandService ?? throw new ArgumentNullException(nameof(commandService));
+
             var menuCommandID = new CommandID(CommandSet, CommandId);
             var menuItem = new MenuCommand(Execute, menuCommandID);
             commandService.AddCommand(menuItem);
@@ -391,24 +276,19 @@ namespace MicyVS.Commands
 
         public static async Task InitializeAsync(AsyncPackage package)
         {
-            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(package.DisposalToken);
+
             var commandService = await package.GetServiceAsync(typeof(IMenuCommandService)) as OleMenuCommandService;
             Instance = new SetupCommand(package, commandService!);
         }
 
         private void Execute(object sender, EventArgs e)
         {
-            _ = ExecuteAsync();
-        }
+            ThreadHelper.ThrowIfNotOnUIThread();
 
-        private async Task ExecuteAsync()
-        {
-            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
-
-            // Open the options page
-            await VS.Commands.ExecuteAsync("Tools.Options", "AI Engineer Micy");
-            
-            await OutputWindowHelper.WriteLineAsync("Opened Micy settings. Configure your Azure DevOps connection.");
+            // Open VS Options dialog to Micy settings page
+            var dte = Package.GetGlobalService(typeof(EnvDTE.DTE)) as EnvDTE.DTE;
+            dte?.ExecuteCommand("Tools.Options", "AI Engineer Micy");
         }
     }
 
@@ -424,7 +304,9 @@ namespace MicyVS.Commands
 
         private OpenMicyWindowCommand(AsyncPackage package, OleMenuCommandService commandService)
         {
-            _package = package;
+            _package = package ?? throw new ArgumentNullException(nameof(package));
+            commandService = commandService ?? throw new ArgumentNullException(nameof(commandService));
+
             var menuCommandID = new CommandID(CommandSet, CommandId);
             var menuItem = new MenuCommand(Execute, menuCommandID);
             commandService.AddCommand(menuItem);
@@ -434,7 +316,8 @@ namespace MicyVS.Commands
 
         public static async Task InitializeAsync(AsyncPackage package)
         {
-            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(package.DisposalToken);
+
             var commandService = await package.GetServiceAsync(typeof(IMenuCommandService)) as OleMenuCommandService;
             Instance = new OpenMicyWindowCommand(package, commandService!);
         }

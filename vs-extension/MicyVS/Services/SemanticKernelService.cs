@@ -319,6 +319,104 @@ namespace MicyVS.Services
         }
 
         /// <summary>
+        /// Analyze local file changes from a diff string
+        /// </summary>
+        public static async Task<List<ReviewComment>> ReviewLocalChangesAsync(string diffContent)
+        {
+            var comments = new List<ReviewComment>();
+            
+            if (string.IsNullOrEmpty(diffContent))
+                return comments;
+
+            await Task.Run(() =>
+            {
+                // Parse diff to extract file changes
+                var lines = diffContent.Split('\n');
+                string currentFile = "";
+                var currentContent = new StringBuilder();
+                int lineNum = 0;
+
+                foreach (var line in lines)
+                {
+                    if (line.StartsWith("diff --git"))
+                    {
+                        // Process previous file if any
+                        if (!string.IsNullOrEmpty(currentFile) && currentContent.Length > 0)
+                        {
+                            var fileChange = new FileChange { Path = currentFile, Content = currentContent.ToString() };
+                            var fileComments = RunBugsAndQualityAgentAsync(fileChange).Result;
+                            comments.AddRange(fileComments);
+                        }
+
+                        // Extract new file path
+                        var match = Regex.Match(line, @"diff --git a/(.*?) b/(.*)");
+                        if (match.Success)
+                        {
+                            currentFile = match.Groups[2].Value;
+                        }
+                        currentContent.Clear();
+                        lineNum = 0;
+                    }
+                    else if (line.StartsWith("@@"))
+                    {
+                        // Extract line number from hunk header
+                        var match = Regex.Match(line, @"@@ -\d+(?:,\d+)? \+(\d+)");
+                        if (match.Success)
+                        {
+                            int.TryParse(match.Groups[1].Value, out lineNum);
+                        }
+                    }
+                    else if (line.StartsWith("+") && !line.StartsWith("+++"))
+                    {
+                        // Added line - analyze for issues
+                        currentContent.AppendLine(line.Substring(1));
+                        
+                        // Quick checks for common issues
+                        if (line.Contains("TODO") || line.Contains("FIXME"))
+                        {
+                            comments.Add(new ReviewComment
+                            {
+                                FilePath = currentFile,
+                                Line = lineNum,
+                                Severity = "Info",
+                                Category = "Code Quality",
+                                Comment = "TODO/FIXME comment found. Consider addressing before merging."
+                            });
+                        }
+                        
+                        if (line.Contains("console.log") || line.Contains("Console.WriteLine") || line.Contains("print("))
+                        {
+                            comments.Add(new ReviewComment
+                            {
+                                FilePath = currentFile,
+                                Line = lineNum,
+                                Severity = "Warning",
+                                Category = "Code Quality",
+                                Comment = "Debug logging statement found. Consider removing before production."
+                            });
+                        }
+                        
+                        lineNum++;
+                    }
+                    else if (!line.StartsWith("-"))
+                    {
+                        lineNum++;
+                    }
+                }
+
+                // Process last file
+                if (!string.IsNullOrEmpty(currentFile) && currentContent.Length > 0)
+                {
+                    var fileChange = new FileChange { Path = currentFile, Content = currentContent.ToString() };
+                    var fileComments = RunBugsAndQualityAgentAsync(fileChange).Result;
+                    comments.AddRange(fileComments);
+                }
+            });
+
+            return comments;
+        }
+
+        /// <summary>
         /// Analyze local file changes
         /// </summary>
         public static async Task<List<ReviewComment>> ReviewLocalChangesAsync(
@@ -347,6 +445,59 @@ namespace MicyVS.Services
 
             progress?.Report($"Local review complete. Found {comments.Count} issues.");
             return comments;
+        }
+
+        /// <summary>
+        /// Analyze a bug and generate fix suggestions
+        /// </summary>
+        public static async Task<string> AnalyzeBugAsync(BugData bug)
+        {
+            var sb = new StringBuilder();
+            
+            await Task.Run(() =>
+            {
+                sb.AppendLine($"## Bug Analysis: {bug.Title}");
+                sb.AppendLine();
+                sb.AppendLine("### Summary");
+                sb.AppendLine(bug.Description ?? "No description provided.");
+                sb.AppendLine();
+                
+                sb.AppendLine("### Recommended Fix Steps");
+                sb.AppendLine();
+                sb.AppendLine("1. **Reproduce the Issue**");
+                if (!string.IsNullOrEmpty(bug.ReproSteps))
+                {
+                    sb.AppendLine($"   Follow these steps: {bug.ReproSteps}");
+                }
+                else
+                {
+                    sb.AppendLine("   - Review the bug description and try to reproduce locally");
+                }
+                sb.AppendLine();
+                
+                sb.AppendLine("2. **Identify Root Cause**");
+                sb.AppendLine("   - Check related code paths");
+                sb.AppendLine("   - Review recent changes that might have introduced the issue");
+                sb.AppendLine("   - Add debug logging if needed");
+                sb.AppendLine();
+                
+                sb.AppendLine("3. **Implement Fix**");
+                sb.AppendLine("   - Write a failing test first");
+                sb.AppendLine("   - Implement the minimal fix");
+                sb.AppendLine("   - Ensure all tests pass");
+                sb.AppendLine();
+                
+                sb.AppendLine("4. **Validate**");
+                sb.AppendLine("   - Verify the fix resolves the original issue");
+                sb.AppendLine("   - Check for regression in related functionality");
+                sb.AppendLine();
+                
+                sb.AppendLine("### Severity Assessment");
+                sb.AppendLine($"- **Severity:** {bug.Severity}");
+                sb.AppendLine($"- **Priority:** {bug.Priority}");
+            });
+
+            return sb.ToString();
         }
     }
 }

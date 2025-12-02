@@ -65,20 +65,18 @@ namespace MicyVS.Services
             {
                 await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
 
-                // Use Visual Studio's built-in Azure authentication
-                var shell = await VS.Services.GetShellAsync();
+                // For SSO, we need to use Visual Studio's built-in authentication
+                // This is a simplified implementation - in production, you'd use Azure Identity
+                // or the Visual Studio Account API
                 
-                // Try to get token from VS credential store
-                // This leverages VS's existing Azure/Microsoft login
-                var accountProvider = await VS.Services.GetServiceAsync<Microsoft.VisualStudio.Shell.Interop.SVsAccountManagementService, Microsoft.VisualStudio.Shell.Interop.IVsAccountManagementService>();
-                
-                if (accountProvider != null)
-                {
-                    // Get the Azure DevOps resource token
-                    // Resource ID for Azure DevOps: 499b84ac-1321-427f-aa17-267ca6975798
-                    _cachedToken = await GetAzureDevOpsTokenFromVSAsync();
-                }
+                // Try to get token from cached value
+                if (!string.IsNullOrEmpty(_cachedToken))
+                    return _cachedToken;
 
+                // Note: Full SSO implementation would use Azure.Identity or
+                // Microsoft.VisualStudio.Services.Client with VisualStudioCredential
+                await OutputWindowHelper.WriteLineAsync("SSO authentication: Using cached credentials or falling back to PAT");
+                
                 return _cachedToken;
             }
             catch (Exception ex)
@@ -506,6 +504,113 @@ namespace MicyVS.Services
                 return false;
             }
         }
+
+        /// <summary>
+        /// Test connection with a specific organization URL
+        /// </summary>
+        public static async Task<bool> TestConnectionAsync(string organizationUrl)
+        {
+            var authHeader = await GetAuthHeaderAsync();
+            if (authHeader == null)
+            {
+                await OutputWindowHelper.WriteLineAsync("Authentication failed.");
+                return false;
+            }
+
+            try
+            {
+                var parsed = ParseUrl(organizationUrl);
+                var org = parsed?.Organization ?? organizationUrl;
+                
+                _httpClient!.DefaultRequestHeaders.Authorization = authHeader;
+                var apiUrl = $"{org}/_apis/projects?api-version=7.0&$top=1";
+                var response = await _httpClient.GetAsync(apiUrl);
+                
+                if (response.IsSuccessStatusCode)
+                {
+                    await OutputWindowHelper.WriteLineAsync("✅ Connection successful!");
+                    return true;
+                }
+                else
+                {
+                    await OutputWindowHelper.WriteLineAsync($"❌ Connection failed: {response.StatusCode}");
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                await OutputWindowHelper.WriteLineAsync($"❌ Connection error: {ex.Message}");
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Fetch bug data from a URL
+        /// </summary>
+        public static async Task<BugData?> FetchBugAsync(string bugUrl)
+        {
+            var parsed = ParseUrl(bugUrl);
+            if (parsed == null || string.IsNullOrEmpty(parsed.WorkItemId))
+            {
+                await OutputWindowHelper.WriteLineAsync("Invalid bug URL format");
+                return null;
+            }
+
+            var workItem = await FetchWorkItemAsync(bugUrl);
+            if (workItem == null) return null;
+
+            return new BugData
+            {
+                Id = workItem.Id,
+                Title = workItem.Title,
+                Description = workItem.Description,
+                ReproSteps = workItem.ReproSteps,
+                Severity = workItem.Severity ?? "Unknown",
+                Priority = "Unknown",
+                State = "Unknown",
+                Organization = workItem.Organization,
+                Project = workItem.Project
+            };
+        }
+
+        /// <summary>
+        /// Post a summary comment to PR
+        /// </summary>
+        public static async Task<bool> PostPRCommentAsync(PullRequestData pr, string summaryContent)
+        {
+            var authHeader = await GetAuthHeaderAsync();
+            if (authHeader == null) return false;
+
+            try
+            {
+                _httpClient!.DefaultRequestHeaders.Authorization = authHeader;
+
+                var threadBody = new
+                {
+                    comments = new[]
+                    {
+                        new
+                        {
+                            parentCommentId = 0,
+                            content = summaryContent,
+                            commentType = 1
+                        }
+                    },
+                    status = 1
+                };
+
+                var content = new StringContent(JsonConvert.SerializeObject(threadBody), Encoding.UTF8, "application/json");
+                var apiUrl = $"{pr.Organization}/{pr.Project}/_apis/git/repositories/{pr.RepoId}/pullRequests/{pr.Id}/threads?api-version=7.0";
+                
+                var response = await _httpClient.PostAsync(apiUrl, content);
+                return response.IsSuccessStatusCode;
+            }
+            catch (Exception ex)
+            {
+                await OutputWindowHelper.WriteLineAsync($"Error posting comment: {ex.Message}");
+                return false;
+            }
+        }
     }
 
     #region Data Models
@@ -554,12 +659,27 @@ namespace MicyVS.Services
         public string? Project { get; set; }
     }
 
+    public class BugData
+    {
+        public string Id { get; set; } = "";
+        public string Title { get; set; } = "";
+        public string? Description { get; set; }
+        public string? ReproSteps { get; set; }
+        public string Severity { get; set; } = "Unknown";
+        public string Priority { get; set; } = "Unknown";
+        public string State { get; set; } = "Unknown";
+        public string? Organization { get; set; }
+        public string? Project { get; set; }
+    }
+
     public class ReviewComment
     {
         public string FilePath { get; set; } = "";
         public int Line { get; set; }
         public string Comment { get; set; } = "";
-        public string Severity { get; set; } = "suggestion";
+        public string Content { get => Comment; set => Comment = value; }
+        public string Severity { get; set; } = "Info";
+        public string Category { get; set; } = "General";
         public string? SuggestedCode { get; set; }
         public string? SfiPillar { get; set; }
         public string? SfiPrinciple { get; set; }

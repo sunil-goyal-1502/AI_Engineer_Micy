@@ -7,6 +7,7 @@ using Microsoft.VisualStudio;
 using Microsoft.VisualStudio.Shell;
 using Microsoft.VisualStudio.Shell.Interop;
 using MicyVS.Commands;
+using MicyVS.Services;
 using MicyVS.ToolWindows;
 using Task = System.Threading.Tasks.Task;
 
@@ -28,15 +29,22 @@ namespace MicyVS
         public const string PackageGuidString = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
 
         /// <summary>
+        /// Static instance for access from other parts
+        /// </summary>
+        public static MicyPackage? Instance { get; private set; }
+
+        /// <summary>
         /// Package initialization
         /// </summary>
         protected override async Task InitializeAsync(CancellationToken cancellationToken, IProgress<ServiceProgressData> progress)
         {
             await JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
 
+            Instance = this;
+
             // Initialize services
-            await Services.AzureDevOpsService.InitializeAsync(this);
-            await Services.SemanticKernelService.InitializeAsync(this);
+            await AzureDevOpsService.InitializeAsync(this);
+            await SemanticKernelService.InitializeAsync(this);
 
             // Register commands
             await ReviewPRCommand.InitializeAsync(this);

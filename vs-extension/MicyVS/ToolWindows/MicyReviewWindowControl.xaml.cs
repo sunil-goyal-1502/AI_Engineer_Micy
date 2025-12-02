@@ -17,32 +17,27 @@ namespace MicyVS.ToolWindows
     /// </summary>
     public partial class MicyReviewWindowControl : UserControl
     {
-        private readonly AzureDevOpsService _adoService;
         private ReviewViewModel _viewModel;
-        private PullRequestData _prData;
-        private ADOUrlParseResult _parseResult;
+        private PullRequestData? _prData;
 
         public MicyReviewWindowControl()
         {
             InitializeComponent();
-            _adoService = new AzureDevOpsService();
             _viewModel = new ReviewViewModel();
             DataContext = _viewModel;
         }
 
-        public void SetReviewData(PullRequestData pr, string reviewContent, ADOUrlParseResult parseResult)
+        public void SetReviewData(PullRequestData pr, List<ReviewComment> comments)
         {
             _prData = pr;
-            _parseResult = parseResult;
 
             // Update header
             txtPRTitle.Text = pr.Title;
-            txtPRId.Text = $"PR #{parseResult.PullRequestId}";
+            txtPRId.Text = $"PR #{pr.Id}";
             txtPRAuthor.Text = $"Author: {pr.Author}";
             txtPRDescription.Text = pr.Description ?? "(No description)";
 
-            // Parse review content into comments
-            var comments = ParseReviewComments(reviewContent);
+            // Set comments
             _viewModel.Comments = new ObservableCollection<ReviewComment>(comments);
 
             // Update stats
@@ -50,119 +45,6 @@ namespace MicyVS.ToolWindows
 
             // Bind to ItemsControl
             commentsPanel.ItemsSource = _viewModel.Comments;
-        }
-
-        private List<ReviewComment> ParseReviewComments(string reviewContent)
-        {
-            var comments = new List<ReviewComment>();
-            
-            if (string.IsNullOrEmpty(reviewContent))
-                return comments;
-
-            // Parse the AI review output
-            // Expected format:
-            // [CRITICAL] category | file:line - comment
-            // [WARNING] category | file:line - comment
-            // [INFO] category | file:line - comment
-            
-            var lines = reviewContent.Split(new[] { '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries);
-            
-            foreach (var line in lines)
-            {
-                var comment = new ReviewComment();
-                
-                // Determine severity
-                if (line.Contains("[CRITICAL]") || line.ToLower().Contains("critical:") || line.ToLower().Contains("🔴"))
-                {
-                    comment.Severity = "Critical";
-                }
-                else if (line.Contains("[WARNING]") || line.ToLower().Contains("warning:") || line.ToLower().Contains("⚠️") || line.ToLower().Contains("🟡"))
-                {
-                    comment.Severity = "Warning";
-                }
-                else if (line.Contains("[INFO]") || line.ToLower().Contains("suggestion:") || line.ToLower().Contains("info:") || line.ToLower().Contains("🔵"))
-                {
-                    comment.Severity = "Info";
-                }
-                else
-                {
-                    // Skip lines that don't look like review comments
-                    if (line.Trim().Length < 10 || line.StartsWith("#") || line.StartsWith("---"))
-                        continue;
-                    comment.Severity = "Info";
-                }
-
-                // Try to extract file path
-                var fileMatch = System.Text.RegularExpressions.Regex.Match(line, @"([a-zA-Z0-9_\-./\\]+\.[a-zA-Z0-9]+)(?::(\d+))?");
-                if (fileMatch.Success)
-                {
-                    comment.FilePath = fileMatch.Groups[1].Value;
-                    if (fileMatch.Groups[2].Success)
-                    {
-                        int.TryParse(fileMatch.Groups[2].Value, out int lineNum);
-                        comment.LineNumber = lineNum;
-                    }
-                }
-                else
-                {
-                    comment.FilePath = "(General)";
-                }
-
-                // Extract category if present
-                var categoryMatch = System.Text.RegularExpressions.Regex.Match(line, @"\[(\w+)\]");
-                if (categoryMatch.Success && categoryMatch.Groups[1].Value != "CRITICAL" && 
-                    categoryMatch.Groups[1].Value != "WARNING" && categoryMatch.Groups[1].Value != "INFO")
-                {
-                    comment.Category = categoryMatch.Groups[1].Value;
-                }
-                else
-                {
-                    comment.Category = InferCategory(line);
-                }
-
-                // Clean up the comment text
-                comment.Comment = CleanCommentText(line);
-                
-                if (!string.IsNullOrWhiteSpace(comment.Comment))
-                {
-                    comments.Add(comment);
-                }
-            }
-
-            return comments;
-        }
-
-        private string InferCategory(string line)
-        {
-            var lower = line.ToLower();
-            
-            if (lower.Contains("security") || lower.Contains("vulnerab") || lower.Contains("injection") || lower.Contains("xss"))
-                return "Security";
-            if (lower.Contains("performance") || lower.Contains("slow") || lower.Contains("optimi") || lower.Contains("cache"))
-                return "Performance";
-            if (lower.Contains("error") || lower.Contains("exception") || lower.Contains("catch") || lower.Contains("throw"))
-                return "Error Handling";
-            if (lower.Contains("test") || lower.Contains("coverage") || lower.Contains("mock") || lower.Contains("assert"))
-                return "Testing";
-            if (lower.Contains("style") || lower.Contains("naming") || lower.Contains("format") || lower.Contains("indent"))
-                return "Code Style";
-            if (lower.Contains("document") || lower.Contains("comment") || lower.Contains("readme"))
-                return "Documentation";
-            if (lower.Contains("logic") || lower.Contains("bug") || lower.Contains("incorrect") || lower.Contains("wrong"))
-                return "Logic";
-            
-            return "General";
-        }
-
-        private string CleanCommentText(string line)
-        {
-            // Remove severity tags
-            var cleaned = line;
-            cleaned = System.Text.RegularExpressions.Regex.Replace(cleaned, @"\[(CRITICAL|WARNING|INFO)\]", "");
-            cleaned = System.Text.RegularExpressions.Regex.Replace(cleaned, @"^[\s\-\*:]+", "");
-            cleaned = cleaned.Trim();
-            
-            return cleaned;
         }
 
         private void UpdateStats()
@@ -179,7 +61,7 @@ namespace MicyVS.ToolWindows
         {
             await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
             
-            if (_prData == null || _parseResult == null)
+            if (_prData == null)
             {
                 MessageBox.Show("No PR data available.", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
                 return;
@@ -193,12 +75,7 @@ namespace MicyVS.ToolWindows
                 // Combine all comments into one summary comment
                 var summary = BuildReviewSummary();
                 
-                await _adoService.PostPRCommentAsync(
-                    _parseResult.Organization,
-                    _parseResult.Project,
-                    _prData.Repository,
-                    _parseResult.PullRequestId,
-                    summary);
+                await AzureDevOpsService.PostPRCommentAsync(_prData, summary);
 
                 MessageBox.Show("Review comments posted to PR successfully!", "Success", 
                     MessageBoxButton.OK, MessageBoxImage.Information);
@@ -211,7 +88,7 @@ namespace MicyVS.ToolWindows
             {
                 MessageBox.Show($"Error posting comments: {ex.Message}", "Error", 
                     MessageBoxButton.OK, MessageBoxImage.Error);
-                OutputWindowHelper.WriteLine($"Error posting PR comments: {ex}");
+                await OutputWindowHelper.WriteLineAsync($"Error posting PR comments: {ex}");
             }
             finally
             {
@@ -243,7 +120,7 @@ namespace MicyVS.ToolWindows
                 sb.AppendLine("### 🔴 Critical Issues");
                 foreach (var c in criticals)
                 {
-                    sb.AppendLine($"- **{c.FilePath}**: {c.Comment}");
+                    sb.AppendLine($"- **{c.FilePath}**: {c.Content}");
                 }
                 sb.AppendLine();
             }
@@ -253,7 +130,7 @@ namespace MicyVS.ToolWindows
                 sb.AppendLine("### ⚠️ Warnings");
                 foreach (var c in warnings)
                 {
-                    sb.AppendLine($"- **{c.FilePath}**: {c.Comment}");
+                    sb.AppendLine($"- **{c.FilePath}**: {c.Content}");
                 }
                 sb.AppendLine();
             }
@@ -263,7 +140,7 @@ namespace MicyVS.ToolWindows
                 sb.AppendLine("### 🔵 Suggestions");
                 foreach (var c in infos)
                 {
-                    sb.AppendLine($"- **{c.FilePath}**: {c.Comment}");
+                    sb.AppendLine($"- **{c.FilePath}**: {c.Content}");
                 }
                 sb.AppendLine();
             }
@@ -301,7 +178,7 @@ namespace MicyVS.ToolWindows
         }
     }
 
-    #region View Models and Data Classes
+    #region View Models
 
     public class ReviewViewModel : INotifyPropertyChanged
     {
@@ -322,12 +199,11 @@ namespace MicyVS.ToolWindows
 
         public ReviewViewModel()
         {
-            Comments = new ObservableCollection<ReviewComment>();
+            _comments = new ObservableCollection<ReviewComment>();
             
-            PostCommentCommand = new RelayCommand<ReviewComment>(async c =>
+            PostCommentCommand = new RelayCommand<ReviewComment>(c =>
             {
-                // Post individual comment - would need async command support
-                MessageBox.Show($"Would post: {c.Comment}", "Post Comment", 
+                MessageBox.Show($"Would post: {c.Content}", "Post Comment", 
                     MessageBoxButton.OK, MessageBoxImage.Information);
             });
             
@@ -337,39 +213,30 @@ namespace MicyVS.ToolWindows
             });
         }
 
-        public event PropertyChangedEventHandler PropertyChanged;
+        public event PropertyChangedEventHandler? PropertyChanged;
 
-        protected void OnPropertyChanged([CallerMemberName] string name = null)
+        protected void OnPropertyChanged([CallerMemberName] string? name = null)
         {
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
         }
     }
 
-    public class ReviewComment
-    {
-        public string Severity { get; set; }
-        public string Category { get; set; }
-        public string FilePath { get; set; }
-        public int LineNumber { get; set; }
-        public string Comment { get; set; }
-    }
-
     public class RelayCommand<T> : ICommand
     {
         private readonly Action<T> _execute;
-        private readonly Func<T, bool> _canExecute;
+        private readonly Func<T, bool>? _canExecute;
 
-        public RelayCommand(Action<T> execute, Func<T, bool> canExecute = null)
+        public RelayCommand(Action<T> execute, Func<T, bool>? canExecute = null)
         {
             _execute = execute ?? throw new ArgumentNullException(nameof(execute));
             _canExecute = canExecute;
         }
 
-        public bool CanExecute(object parameter) => _canExecute?.Invoke((T)parameter) ?? true;
+        public bool CanExecute(object? parameter) => _canExecute?.Invoke((T)parameter!) ?? true;
 
-        public void Execute(object parameter) => _execute((T)parameter);
+        public void Execute(object? parameter) => _execute((T)parameter!);
 
-        public event EventHandler CanExecuteChanged
+        public event EventHandler? CanExecuteChanged
         {
             add => CommandManager.RequerySuggested += value;
             remove => CommandManager.RequerySuggested -= value;

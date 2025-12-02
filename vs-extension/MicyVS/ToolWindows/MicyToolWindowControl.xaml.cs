@@ -11,15 +11,9 @@ namespace MicyVS.ToolWindows
     /// </summary>
     public partial class MicyToolWindowControl : UserControl
     {
-        private readonly AzureDevOpsService _adoService;
-        private readonly SemanticKernelService _skService;
-
         public MicyToolWindowControl()
         {
             InitializeComponent();
-            
-            _adoService = new AzureDevOpsService();
-            _skService = new SemanticKernelService();
         }
 
         private async void BtnReviewPR_Click(object sender, RoutedEventArgs e)
@@ -36,19 +30,8 @@ namespace MicyVS.ToolWindows
 
             try
             {
-                // Parse the URL
-                var parseResult = _adoService.ParseADOUrl(prUrl);
-                if (parseResult == null)
-                {
-                    txtStatus.Text = "❌ Invalid ADO URL format. Please provide a valid PR URL.";
-                    return;
-                }
-
-                // Fetch PR details
-                var pr = await _adoService.FetchPullRequestAsync(
-                    parseResult.Organization, 
-                    parseResult.Project, 
-                    parseResult.PullRequestId);
+                // Fetch PR details using static service
+                var pr = await AzureDevOpsService.FetchPullRequestAsync(prUrl);
 
                 if (pr == null)
                 {
@@ -56,21 +39,14 @@ namespace MicyVS.ToolWindows
                     return;
                 }
 
-                // Get PR diff/changes
-                var changes = await _adoService.FetchPullRequestChangesAsync(
-                    parseResult.Organization,
-                    parseResult.Project,
-                    pr.Repository,
-                    parseResult.PullRequestId);
-
-                txtStatus.Text = $"✅ Loaded PR #{parseResult.PullRequestId}: {pr.Title}\n\nAnalyzing code changes...";
+                txtStatus.Text = $"✅ Loaded PR #{pr.Id}: {pr.Title}\n\nAnalyzing code changes...";
 
                 // Use SK to analyze
-                var review = await _skService.ReviewCodeAsync(pr.Title, pr.Description, changes);
+                var comments = await SemanticKernelService.ReviewCodeAsync(pr);
 
                 // Open review window with results
                 var reviewWindow = new MicyReviewWindowControl();
-                reviewWindow.SetReviewData(pr, review, parseResult);
+                reviewWindow.SetReviewData(pr, comments);
                 
                 // Show in new tool window
                 OpenReviewWindow(reviewWindow);
@@ -78,7 +54,7 @@ namespace MicyVS.ToolWindows
             catch (Exception ex)
             {
                 txtStatus.Text = $"❌ Error: {ex.Message}";
-                OutputWindowHelper.WriteLine($"Error reviewing PR: {ex}");
+                await OutputWindowHelper.WriteLineAsync($"Error reviewing PR: {ex}");
             }
         }
 
@@ -96,24 +72,14 @@ namespace MicyVS.ToolWindows
 
             try
             {
-                string organization;
-                string project;
-                int bugId;
+                BugData? bug = null;
 
                 // Check if it's a URL or just an ID
                 if (bugInput.Contains("dev.azure.com") || bugInput.Contains("visualstudio.com"))
                 {
-                    var parseResult = _adoService.ParseADOUrl(bugInput);
-                    if (parseResult == null)
-                    {
-                        txtStatus.Text = "❌ Invalid ADO URL format.";
-                        return;
-                    }
-                    organization = parseResult.Organization;
-                    project = parseResult.Project;
-                    bugId = parseResult.PullRequestId; // Reusing for work item ID
+                    bug = await AzureDevOpsService.FetchBugAsync(bugInput);
                 }
-                else if (int.TryParse(bugInput, out bugId))
+                else if (int.TryParse(bugInput, out int bugId))
                 {
                     // Need org URL from settings
                     var options = MicyOptionsPage.GetOptions();
@@ -122,16 +88,18 @@ namespace MicyVS.ToolWindows
                         txtStatus.Text = "❌ Please configure your ADO Organization URL in Settings first.";
                         return;
                     }
-                    var parsed = _adoService.ParseADOUrl(options.OrganizationUrl);
-                    organization = parsed?.Organization ?? "";
-                    project = parsed?.Project ?? "";
                     
-                    // Prompt for project if not in URL
+                    // Prompt for project
+                    var project = PromptForInput("Project Required", "Enter the project name:");
                     if (string.IsNullOrEmpty(project))
+                        return;
+                    
+                    // Construct URL and fetch
+                    var parsed = AzureDevOpsService.ParseUrl(options.OrganizationUrl);
+                    if (parsed != null)
                     {
-                        project = PromptForInput("Project Required", "Enter the project name:");
-                        if (string.IsNullOrEmpty(project))
-                            return;
+                        var bugUrl = $"{parsed.Organization}/{project}/_workitems/edit/{bugId}";
+                        bug = await AzureDevOpsService.FetchBugAsync(bugUrl);
                     }
                 }
                 else
@@ -140,9 +108,6 @@ namespace MicyVS.ToolWindows
                     return;
                 }
 
-                // Fetch bug details
-                var bug = await _adoService.FetchBugAsync(organization, project, bugId);
-
                 if (bug == null)
                 {
                     txtStatus.Text = "❌ Could not fetch bug details. Please check the URL/ID and your credentials.";
@@ -150,7 +115,7 @@ namespace MicyVS.ToolWindows
                 }
 
                 // Display bug details
-                txtStatus.Text = $"✅ Loaded Bug #{bugId}";
+                txtStatus.Text = $"✅ Loaded Bug #{bug.Id}";
                 txtBugTitle.Text = bug.Title;
                 txtBugId.Text = $"ID: {bug.Id} | State: {bug.State}";
                 txtBugSeverity.Text = $"Severity: {bug.Severity} | Priority: {bug.Priority}";
@@ -163,7 +128,7 @@ namespace MicyVS.ToolWindows
             catch (Exception ex)
             {
                 txtStatus.Text = $"❌ Error: {ex.Message}";
-                OutputWindowHelper.WriteLine($"Error fetching bug: {ex}");
+                await OutputWindowHelper.WriteLineAsync($"Error fetching bug: {ex}");
             }
         }
 
@@ -182,14 +147,14 @@ namespace MicyVS.ToolWindows
 
             try
             {
-                var fixPlan = await _skService.AnalyzeBugAsync(bug);
+                var fixPlan = await SemanticKernelService.AnalyzeBugAsync(bug);
                 
                 txtStatus.Text = $"✅ Fix plan generated!\n\n{fixPlan}";
             }
             catch (Exception ex)
             {
                 txtStatus.Text = $"❌ Error generating fix plan: {ex.Message}";
-                OutputWindowHelper.WriteLine($"Error generating fix plan: {ex}");
+                await OutputWindowHelper.WriteLineAsync($"Error generating fix plan: {ex}");
             }
         }
 
@@ -221,18 +186,20 @@ namespace MicyVS.ToolWindows
 
                 txtStatus.Text = "✅ Found local changes. Analyzing with AI...";
 
-                // Use SK to review
-                var review = await _skService.ReviewCodeAsync(
-                    "Local Changes Review",
-                    "Review of uncommitted local changes",
-                    gitDiff);
+                // Use SK to review local changes
+                var comments = await SemanticKernelService.ReviewLocalChangesAsync(gitDiff);
 
-                txtStatus.Text = $"📝 Code Review Results:\n\n{review}";
+                txtStatus.Text = $"📝 Code Review Results:\n\nFound {comments.Count} items.";
+                
+                foreach (var comment in comments)
+                {
+                    txtStatus.Text += $"\n\n[{comment.Severity}] {comment.FilePath}\n{comment.Content}";
+                }
             }
             catch (Exception ex)
             {
                 txtStatus.Text = $"❌ Error: {ex.Message}";
-                OutputWindowHelper.WriteLine($"Error reviewing local changes: {ex}");
+                await OutputWindowHelper.WriteLineAsync($"Error reviewing local changes: {ex}");
             }
         }
 
@@ -261,7 +228,7 @@ namespace MicyVS.ToolWindows
             catch (Exception ex)
             {
                 txtStatus.Text = $"❌ Error: {ex.Message}";
-                OutputWindowHelper.WriteLine($"Error analyzing repository: {ex}");
+                await OutputWindowHelper.WriteLineAsync($"Error analyzing repository: {ex}");
             }
         }
 
@@ -290,7 +257,7 @@ namespace MicyVS.ToolWindows
                     return;
                 }
 
-                var isConnected = await _adoService.TestConnectionAsync(options.OrganizationUrl);
+                var isConnected = await AzureDevOpsService.TestConnectionAsync(options.OrganizationUrl);
                 
                 txtStatus.Text = isConnected 
                     ? "✅ Successfully connected to Azure DevOps!" 
@@ -302,7 +269,7 @@ namespace MicyVS.ToolWindows
             }
         }
 
-        private string PromptForInput(string title, string prompt)
+        private string? PromptForInput(string title, string prompt)
         {
             // Simple input dialog
             var dialog = new InputDialog(title, prompt);
@@ -318,8 +285,11 @@ namespace MicyVS.ToolWindows
             contentPanel.Children.Add(reviewControl);
         }
 
-        private async System.Threading.Tasks.Task<string> GetGitDiffAsync(string workingDir)
+        private async System.Threading.Tasks.Task<string?> GetGitDiffAsync(string? workingDir)
         {
+            if (string.IsNullOrEmpty(workingDir))
+                return null;
+                
             return await System.Threading.Tasks.Task.Run(() =>
             {
                 try
@@ -348,9 +318,15 @@ namespace MicyVS.ToolWindows
             });
         }
 
-        private string GatherRepositoryInfo(string solutionDir)
+        private string GatherRepositoryInfo(string? solutionDir)
         {
             var info = new System.Text.StringBuilder();
+            
+            if (string.IsNullOrEmpty(solutionDir))
+            {
+                info.AppendLine("No solution directory found.");
+                return info.ToString();
+            }
             
             try
             {

@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Runtime.InteropServices;
 using Microsoft.VisualStudio.Shell;
 
 namespace MicyVS
@@ -6,6 +7,8 @@ namespace MicyVS
     /// <summary>
     /// Options page for AI Engineer Micy settings
     /// </summary>
+    [ComVisible(true)]
+    [Guid("a1b2c3d4-e5f6-7890-abcd-ef1234567800")]
     public class MicyOptionsPage : DialogPage
     {
         private string _adoOrganization = string.Empty;
@@ -20,6 +23,9 @@ namespace MicyVS
             get => _adoOrganization;
             set => _adoOrganization = value;
         }
+
+        // Alias for compatibility
+        public string OrganizationUrl => AdoOrganization;
 
         [Category("Azure DevOps")]
         [DisplayName("Authentication Method")]
@@ -56,6 +62,15 @@ namespace MicyVS
 
                 return true;
             }
+        }
+
+        /// <summary>
+        /// Get the current options instance
+        /// </summary>
+        public static MicyOptionsPage GetOptions()
+        {
+            var package = MicyPackage.Instance;
+            return package?.GetOptions() ?? new MicyOptionsPage();
         }
     }
 

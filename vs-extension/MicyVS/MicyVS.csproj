@@ -14,6 +14,8 @@
     <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>
     <UseWPF>true</UseWPF>
+    <!-- VSIX Output Settings -->
+    <DeployExtension>false</DeployExtension>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
@@ -26,10 +28,7 @@
 
   <ItemGroup>
     <PackageReference Include="Community.VisualStudio.Toolkit.17" Version="17.0.507" />
-    <PackageReference Include="Microsoft.VSSDK.BuildTools" Version="17.10.2179">
-      <PrivateAssets>all</PrivateAssets>
-      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
-    </PackageReference>
+    <PackageReference Include="Microsoft.VSSDK.BuildTools" Version="17.10.2179" />
     <PackageReference Include="Microsoft.VisualStudio.SDK" Version="17.10.40171" />
     <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
     <PackageReference Include="Microsoft.SemanticKernel" Version="1.0.1" />
@@ -39,28 +38,29 @@
     <None Include="source.extension.vsixmanifest">
       <SubType>Designer</SubType>
     </None>
+    <VSIXSourceManifest Include="source.extension.vsixmanifest" />
   </ItemGroup>
 
   <ItemGroup>
-    <Page Include="ToolWindows\MicyToolWindowControl.xaml">
+    <Page Update="ToolWindows\MicyToolWindowControl.xaml">
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
     </Page>
-    <Page Include="ToolWindows\MicyReviewWindowControl.xaml">
+    <Page Update="ToolWindows\MicyReviewWindowControl.xaml">
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
     </Page>
-    <Page Include="ToolWindows\InputDialog.xaml">
+    <Page Update="ToolWindows\InputDialog.xaml">
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
     </Page>
-    <Compile Include="ToolWindows\MicyToolWindowControl.xaml.cs">
+    <Compile Update="ToolWindows\MicyToolWindowControl.xaml.cs">
       <DependentUpon>MicyToolWindowControl.xaml</DependentUpon>
     </Compile>
-    <Compile Include="ToolWindows\MicyReviewWindowControl.xaml.cs">
+    <Compile Update="ToolWindows\MicyReviewWindowControl.xaml.cs">
       <DependentUpon>MicyReviewWindowControl.xaml</DependentUpon>
     </Compile>
-    <Compile Include="ToolWindows\InputDialog.xaml.cs">
+    <Compile Update="ToolWindows\InputDialog.xaml.cs">
       <DependentUpon>InputDialog.xaml</DependentUpon>
     </Compile>
   </ItemGroup>
