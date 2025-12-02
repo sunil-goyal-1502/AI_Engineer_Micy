@@ -52,9 +52,9 @@ namespace MicyVS.ToolWindows
             var comments = _viewModel.Comments;
             
             txtTotalComments.Text = comments.Count.ToString();
-            txtCritical.Text = comments.Count(c => c.Severity == "Critical").ToString();
-            txtWarnings.Text = comments.Count(c => c.Severity == "Warning").ToString();
-            txtSuggestions.Text = comments.Count(c => c.Severity == "Info").ToString();
+            txtCritical.Text = comments.Count(c => c.Severity == "critical").ToString();
+            txtWarnings.Text = comments.Count(c => c.Severity == "warning").ToString();
+            txtSuggestions.Text = comments.Count(c => c.Severity == "suggestion").ToString();
         }
 
         private async void BtnPostAll_Click(object sender, RoutedEventArgs e)
@@ -103,46 +103,54 @@ namespace MicyVS.ToolWindows
             sb.AppendLine("## 🤖 AI Code Review by Micy");
             sb.AppendLine();
             sb.AppendLine($"**Summary:** {_viewModel.Comments.Count} findings");
-            sb.AppendLine($"- 🔴 Critical: {_viewModel.Comments.Count(c => c.Severity == "Critical")}");
-            sb.AppendLine($"- ⚠️ Warnings: {_viewModel.Comments.Count(c => c.Severity == "Warning")}");
-            sb.AppendLine($"- 🔵 Info: {_viewModel.Comments.Count(c => c.Severity == "Info")}");
+            sb.AppendLine($"- 🔴 Critical: {_viewModel.Comments.Count(c => c.Severity == "critical")}");
+            sb.AppendLine($"- ⚠️ Warnings: {_viewModel.Comments.Count(c => c.Severity == "warning")}");
+            sb.AppendLine($"- 🔵 Suggestions: {_viewModel.Comments.Count(c => c.Severity == "suggestion")}");
             sb.AppendLine();
             sb.AppendLine("---");
             sb.AppendLine();
 
-            // Group by severity
-            var criticals = _viewModel.Comments.Where(c => c.Severity == "Critical");
-            var warnings = _viewModel.Comments.Where(c => c.Severity == "Warning");
-            var infos = _viewModel.Comments.Where(c => c.Severity == "Info");
-
-            if (criticals.Any())
+            // Group by category for organized output
+            var groupedComments = _viewModel.Comments.GroupBy(c => c.Category);
+            
+            foreach (var group in groupedComments)
             {
-                sb.AppendLine("### 🔴 Critical Issues");
-                foreach (var c in criticals)
-                {
-                    sb.AppendLine($"- **{c.FilePath}**: {c.Content}");
-                }
+                sb.AppendLine($"### {group.Key}");
                 sb.AppendLine();
-            }
-
-            if (warnings.Any())
-            {
-                sb.AppendLine("### ⚠️ Warnings");
-                foreach (var c in warnings)
+                
+                foreach (var c in group)
                 {
-                    sb.AppendLine($"- **{c.FilePath}**: {c.Content}");
+                    // Severity icon
+                    var severityIcon = c.Severity == "critical" ? "🔴" : c.Severity == "warning" ? "🟡" : "🔵";
+                    
+                    // File and line info
+                    sb.AppendLine($"**{severityIcon} {c.FilePath}** (Line {c.Line})");
+                    sb.AppendLine();
+                    
+                    // Comment
+                    sb.AppendLine(c.Comment);
+                    sb.AppendLine();
+                    
+                    // SFI info if present
+                    if (!string.IsNullOrEmpty(c.SfiPillar))
+                    {
+                        sb.AppendLine($"🔒 **SFI**: {c.SfiPillar} | {c.SfiPrinciple}");
+                        sb.AppendLine();
+                    }
+                    
+                    // Suggested code with proper code block formatting
+                    if (!string.IsNullOrEmpty(c.SuggestedCode))
+                    {
+                        sb.AppendLine("**💡 Suggested Fix:**");
+                        sb.AppendLine("```");
+                        sb.AppendLine(c.SuggestedCode);
+                        sb.AppendLine("```");
+                        sb.AppendLine();
+                    }
+                    
+                    sb.AppendLine("---");
+                    sb.AppendLine();
                 }
-                sb.AppendLine();
-            }
-
-            if (infos.Any())
-            {
-                sb.AppendLine("### 🔵 Suggestions");
-                foreach (var c in infos)
-                {
-                    sb.AppendLine($"- **{c.FilePath}**: {c.Content}");
-                }
-                sb.AppendLine();
             }
 
             return sb.ToString();

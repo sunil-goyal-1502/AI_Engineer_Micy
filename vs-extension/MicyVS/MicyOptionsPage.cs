@@ -1,3 +1,4 @@
+using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using Microsoft.VisualStudio.Shell;
@@ -14,9 +15,12 @@ namespace MicyVS
         private string _adoOrganization = string.Empty;
         private string _adoPat = string.Empty;
         private AuthMethod _authMethod = AuthMethod.MicrosoftSSO;
-        private string _azureOpenAIEndpoint = string.Empty;
+        private string _azureOpenAIEndpoint = "https://vscode-micy-resource.cognitiveservices.azure.com";
         private string _azureOpenAIKey = string.Empty;
         private string _azureOpenAIDeployment = "gpt-4o";
+
+        // Environment variable name for Azure OpenAI Key
+        private const string AZURE_OPENAI_KEY_ENV = "MICY_AZURE_OPENAI_KEY";
 
         [Category("Azure DevOps")]
         [DisplayName("Organization URL")]
@@ -61,11 +65,13 @@ namespace MicyVS
 
         [Category("Azure OpenAI (Optional)")]
         [DisplayName("API Key")]
-        [Description("Azure OpenAI API key")]
+        [Description("Azure OpenAI API key. If empty, reads from MICY_AZURE_OPENAI_KEY environment variable.")]
         [PasswordPropertyText(true)]
         public string AzureOpenAIKey
         {
-            get => _azureOpenAIKey;
+            get => !string.IsNullOrEmpty(_azureOpenAIKey) 
+                ? _azureOpenAIKey 
+                : Environment.GetEnvironmentVariable(AZURE_OPENAI_KEY_ENV) ?? string.Empty;
             set => _azureOpenAIKey = value;
         }
 

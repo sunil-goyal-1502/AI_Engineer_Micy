@@ -282,6 +282,35 @@ namespace MicyVS.ToolWindows
             }
         }
 
+        private async void BtnTestAI_Click(object sender, RoutedEventArgs e)
+        {
+            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+            
+            txtStatus.Text = "🧪 Testing AI Connection...\n\nCheck the Output window (View > Output > AI Engineer Micy) for details.";
+
+            try
+            {
+                var success = await SemanticKernelService.TestAIConnectionAsync();
+                
+                if (success)
+                {
+                    txtStatus.Text = "✅ AI Connection Test Successful!\n\nAzure OpenAI is properly configured and responding.";
+                }
+                else
+                {
+                    txtStatus.Text = "❌ AI Connection Test Failed!\n\nPlease check:\n" +
+                        "1. MICY_AZURE_OPENAI_KEY environment variable is set\n" +
+                        "2. Restart Visual Studio after setting the variable\n" +
+                        "3. Check the Output window for detailed error messages";
+                }
+            }
+            catch (Exception ex)
+            {
+                txtStatus.Text = $"❌ AI Test Error: {ex.Message}\n\nCheck Output window for details.";
+                await OutputWindowHelper.WriteLineAsync($"Error testing AI: {ex}");
+            }
+        }
+
         private void BtnSettings_Click(object sender, RoutedEventArgs e)
         {
             ThreadHelper.ThrowIfNotOnUIThread();

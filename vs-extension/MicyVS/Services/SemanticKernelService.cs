@@ -45,36 +45,261 @@ namespace MicyVS.Services
         private static MicyPackage? _package;
         private static Kernel? _kernel;
         private static IChatCompletionService? _chatService;
+        private static bool _isInitialized = false;
+
+        private const string AZURE_OPENAI_KEY_ENV = "MICY_AZURE_OPENAI_KEY";
+
+        // Common REVIEW_DATA format instruction - MUST match VS Code extension format exactly
+        private const string REVIEW_DATA_FORMAT = @"
+## OUTPUT FORMAT REQUIREMENTS
+
+Present your findings in a readable format with:
+1. **Brief Summary** - Overall assessment
+2. **Detailed Findings** - For EACH issue, provide:
+   - The file and line number
+   - Severity (🔴 Critical, 🟡 Warning, or 🔵 Suggestion)
+   - Clear explanation of the issue
+   - **Suggested code fix** shown in a code block
+
+At the END of your response, append the data block below. Do NOT add any headers like ""Machine-Readable Data"" or ""Structured Data Section"" - just include the HTML comment block directly.
+
+USE THIS EXACT FORMAT (copy precisely, no extra headers):
+
+<!-- REVIEW_DATA
+[ISSUE]
+FILE: path/to/file.ts
+LINE: 42
+SEVERITY: critical
+SFI_PILLAR: Protect Identities and Secrets
+SFI_PRINCIPLE: Secure by Default
+COMMENT: Description of the issue found
+SUGGESTED_CODE: 
+private readonly IConfiguration _config;
+public MyClass(IConfiguration config) {
+    _config = config;
+}
+var value = _config[""SecretKey""];
+[/ISSUE]
+[ISSUE]
+FILE: another/file.cs
+LINE: 100
+SEVERITY: warning
+SFI_PILLAR: NONE
+SFI_PRINCIPLE: NONE
+COMMENT: Another issue description
+SUGGESTED_CODE:
+public async Task<Result> ProcessAsync() {
+    try {
+        return await _service.ExecuteAsync();
+    } catch (Exception ex) {
+        _logger.LogError(ex, ""Processing failed"");
+        throw;
+    }
+}
+[/ISSUE]
+REVIEW_DATA -->
+
+CRITICAL REQUIREMENTS:
+- Start with <!-- REVIEW_DATA (exactly as shown)
+- End with REVIEW_DATA --> (exactly as shown)  
+- Each issue wrapped in [ISSUE] and [/ISSUE] tags
+- Use EXACT file paths from the code shown above
+- Use ACTUAL line numbers (the numbers before colons in the code)
+- ALL fields are required: FILE, LINE, SEVERITY, SFI_PILLAR, SFI_PRINCIPLE, COMMENT, SUGGESTED_CODE
+- Use NONE for SFI_PILLAR/SFI_PRINCIPLE if not security-related
+- **ALWAYS provide actual working code in SUGGESTED_CODE** - do not just describe what to do
+- SUGGESTED_CODE must contain the COMPLETE fixed code snippet, not instructions
+- Only use NONE for SUGGESTED_CODE if it's purely a documentation/comment issue with no code change
+";
+
+        // SFI reference for security agents - comprehensive mapping
+        private const string SFI_REFERENCE = @"
+**Microsoft Secure Future Initiative (SFI) Mapping:**
+
+For security-related issues, you MUST include the relevant SFI pillar and principle:
+
+SFI Pillars:
+- **Protect Identities and Secrets**: Hardcoded credentials, weak auth, token exposure, secret management
+- **Protect Tenants and Isolate Production Systems**: Tenant isolation, prod/dev separation, access controls
+- **Protect Networks**: Network security, firewall rules, TLS/SSL, exposed endpoints
+- **Protect Engineering Systems**: Supply chain, dependencies, build pipeline security
+- **Monitor and Detect Threats**: Logging, monitoring, audit trails, threat detection
+- **Accelerate Response and Remediation**: Incident response, vulnerability patching
+
+SFI Engineering Principles:
+- **Secure by Default**: Default configurations should be secure (e.g., HTTPS by default)
+- **Secure by Design**: Architecture decisions that prevent vulnerabilities (e.g., parameterized queries)
+- **Secure Operations**: Runtime security practices (e.g., least privilege, monitoring)
+
+For EVERY security finding, map it to the appropriate SFI Pillar AND SFI Principle.
+";
+
+        // Duplicate code detection format - matches VS Code extension EXACTLY
+        private const string DUPLICATE_CODE_FORMAT = @"
+For duplicate code findings, use this EXACT format:
+
+<!-- REVIEW_DATA
+[ISSUE]
+FILE: <path to first file with duplicate>
+LINE: <starting line of duplicate>
+SEVERITY: warning
+SFI_PILLAR: NONE
+SFI_PRINCIPLE: NONE
+COMMENT: 🔄 DUPLICATE CODE DETECTED: This code block (~X lines) is duplicated in [list other locations with file:line]. This violates the DRY principle and increases maintenance burden. Here's a refactored solution to eliminate the duplication.
+SUGGESTED_CODE:
+// Shared utility: <suggested utility file name>
+<complete refactored code that eliminates duplication>
+
+// Usage in <file1>:
+import { sharedFunction } from './shared';
+<how to use the shared code>
+
+// Usage in <file2>:
+import { sharedFunction } from './shared';
+<how to use the shared code>
+[/ISSUE]
+REVIEW_DATA -->
+
+IMPORTANT for duplicates:
+- Identify ALL locations where the duplicate exists (file paths and line numbers)
+- Calculate approximate duplication (e.g., ""~15 lines duplicated"")
+- ALWAYS provide a COMPLETE refactored solution:
+  - Extract to a shared utility function/method
+  - Show the complete shared code
+  - Show how to import and use it in each location
+- NEVER just say ""remove duplicates"" - provide the actual refactored code
+";
+
+        // Unit test generation format - matches VS Code extension EXACTLY
+        private const string UNIT_TEST_FORMAT = @"
+For unit test suggestions, use this EXACT format:
+
+<!-- REVIEW_DATA
+[ISSUE]
+FILE: <path to the file that needs tests>
+LINE: 1
+SEVERITY: suggestion
+SFI_PILLAR: NONE
+SFI_PRINCIPLE: NONE
+COMMENT: Missing unit tests for this file. Here are comprehensive tests that should be added.
+SUGGESTED_CODE:
+// Test file: <suggested test file name, e.g., myFile.test.ts>
+import { describe, it, expect, jest } from '@jest/globals';
+// ... complete runnable test code with multiple test cases ...
+[/ISSUE]
+REVIEW_DATA -->
+
+IMPORTANT for tests:
+- Write COMPLETE, RUNNABLE unit test code (not just suggestions)
+- Use the appropriate testing framework:
+  - TypeScript/JavaScript: Jest or Mocha
+  - Python: pytest or unittest
+  - C#: xUnit or NUnit
+  - Java: JUnit
+- Include multiple test cases covering:
+  - ✅ Happy path scenarios
+  - ⚠️ Edge cases (null, empty, boundary values)
+  - ❌ Error scenarios
+- Provide the FULL test file content that can be directly used
+- NEVER just say ""add unit tests"" - write the actual test code
+";
+
+        private const string DEFAULT_ENDPOINT = "https://vscode-micy-resource.cognitiveservices.azure.com";
+        private const string DEFAULT_DEPLOYMENT = "gpt-4o";
 
         public static async Task InitializeAsync(MicyPackage package)
         {
             await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
             _package = package;
 
-            // Initialize kernel with Azure OpenAI if configured
+            await OutputWindowHelper.WriteLineAsync("=== Initializing Semantic Kernel Service ===");
+
+            // Get options from DialogPage
             var options = package.GetOptions();
-            if (!string.IsNullOrEmpty(options?.AzureOpenAIEndpoint) && !string.IsNullOrEmpty(options?.AzureOpenAIKey))
+            
+            // Read directly from environment variable as primary source (more reliable)
+            var envKey = Environment.GetEnvironmentVariable(AZURE_OPENAI_KEY_ENV);
+            
+            await OutputWindowHelper.WriteLineAsync($"  Direct ENV check ({AZURE_OPENAI_KEY_ENV}): {(string.IsNullOrEmpty(envKey) ? "NOT SET" : $"SET ({envKey.Length} chars)")}");
+            
+            // Use direct env var first, then fall back to options
+            var endpoint = !string.IsNullOrEmpty(options?.AzureOpenAIEndpoint) ? options.AzureOpenAIEndpoint : DEFAULT_ENDPOINT;
+            var apiKey = !string.IsNullOrEmpty(envKey) ? envKey : (options?.AzureOpenAIKey ?? "");
+            var deployment = !string.IsNullOrEmpty(options?.AzureOpenAIDeployment) ? options.AzureOpenAIDeployment : DEFAULT_DEPLOYMENT;
+            
+            await OutputWindowHelper.WriteLineAsync($"  Endpoint: {(string.IsNullOrEmpty(endpoint) ? "NOT SET" : endpoint)}");
+            await OutputWindowHelper.WriteLineAsync($"  API Key: {(string.IsNullOrEmpty(apiKey) ? "NOT SET" : $"SET ({apiKey.Length} chars)")}");
+            await OutputWindowHelper.WriteLineAsync($"  Deployment: {deployment}");
+
+            if (!string.IsNullOrEmpty(endpoint) && !string.IsNullOrEmpty(apiKey))
             {
                 try
                 {
+                    await OutputWindowHelper.WriteLineAsync("  Creating Semantic Kernel builder...");
+                    
                     var builder = Kernel.CreateBuilder();
                     builder.AddAzureOpenAIChatCompletion(
-                        deploymentName: options.AzureOpenAIDeployment ?? "gpt-4o",
-                        endpoint: options.AzureOpenAIEndpoint,
-                        apiKey: options.AzureOpenAIKey
+                        deploymentName: deployment,
+                        endpoint: endpoint,
+                        apiKey: apiKey
                     );
                     _kernel = builder.Build();
                     _chatService = _kernel.GetRequiredService<IChatCompletionService>();
-                    await OutputWindowHelper.WriteLineAsync("Semantic Kernel initialized with Azure OpenAI.");
+                    _isInitialized = true;
+                    
+                    await OutputWindowHelper.WriteLineAsync("✅ Semantic Kernel initialized with Azure OpenAI successfully!");
+                    await OutputWindowHelper.WriteLineAsync("  AI-powered code review is now available.");
                 }
                 catch (Exception ex)
                 {
-                    await OutputWindowHelper.WriteLineAsync($"Failed to initialize Azure OpenAI: {ex.Message}");
+                    await OutputWindowHelper.WriteLineAsync($"❌ Failed to initialize Azure OpenAI: {ex.Message}");
+                    await OutputWindowHelper.WriteLineAsync($"  Stack: {ex.StackTrace?.Split('\n').FirstOrDefault()}");
+                    _isInitialized = false;
                 }
             }
             else
             {
-                await OutputWindowHelper.WriteLineAsync("Semantic Kernel service initialized (AI features require Azure OpenAI configuration in settings).");
+                await OutputWindowHelper.WriteLineAsync("⚠️ Azure OpenAI not configured - using pattern-based analysis only.");
+                await OutputWindowHelper.WriteLineAsync("  To enable AI features, set MICY_AZURE_OPENAI_KEY environment variable");
+                await OutputWindowHelper.WriteLineAsync("  or configure in Tools > Options > AI Engineer Micy.");
+                _isInitialized = false;
+            }
+            
+            await OutputWindowHelper.WriteLineAsync("=== Initialization Complete ===");
+        }
+        
+        /// <summary>
+        /// Check if AI is properly configured and initialized
+        /// </summary>
+        public static bool IsAIAvailable => _isInitialized && _chatService != null;
+
+        /// <summary>
+        /// Test the AI connection with a simple prompt
+        /// </summary>
+        public static async Task<bool> TestAIConnectionAsync()
+        {
+            await OutputWindowHelper.WriteLineAsync("=== Testing AI Connection ===");
+            
+            if (_chatService == null)
+            {
+                await OutputWindowHelper.WriteLineAsync("❌ AI not available - _chatService is null");
+                await OutputWindowHelper.WriteLineAsync($"  _isInitialized = {_isInitialized}");
+                return false;
+            }
+
+            try
+            {
+                await OutputWindowHelper.WriteLineAsync("Sending test prompt to Azure OpenAI...");
+                var result = await _chatService.GetChatMessageContentAsync("Say 'Hello from Micy!' in exactly those words.");
+                var response = result.Content ?? "";
+                await OutputWindowHelper.WriteLineAsync($"✅ AI Response: {response}");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                await OutputWindowHelper.WriteLineAsync($"❌ AI Test Failed: {ex.Message}");
+                await OutputWindowHelper.WriteLineAsync($"  Full error: {ex}");
+                return false;
             }
         }
 
@@ -89,23 +314,44 @@ namespace MicyVS.Services
             var comments = new List<ReviewComment>();
 
             progress?.Report("🔍 Starting multi-agent code review...");
-            await OutputWindowHelper.WriteLineAsync($"Starting review of PR #{pr.Id}: {pr.Title}");
+            await OutputWindowHelper.WriteLineAsync($"");
+            await OutputWindowHelper.WriteLineAsync($"╔══════════════════════════════════════════════════════════════╗");
+            await OutputWindowHelper.WriteLineAsync($"║           AI ENGINEER MICY - CODE REVIEW                     ║");
+            await OutputWindowHelper.WriteLineAsync($"╚══════════════════════════════════════════════════════════════╝");
+            await OutputWindowHelper.WriteLineAsync($"");
+            await OutputWindowHelper.WriteLineAsync($"PR #{pr.Id}: {pr.Title}");
+            await OutputWindowHelper.WriteLineAsync($"Files to review: {pr.Files?.Count ?? 0}");
+            await OutputWindowHelper.WriteLineAsync($"");
+            
+            // Show AI status
+            if (IsAIAvailable)
+            {
+                await OutputWindowHelper.WriteLineAsync($"🤖 AI Status: ENABLED - Using Azure OpenAI for intelligent analysis");
+            }
+            else
+            {
+                await OutputWindowHelper.WriteLineAsync($"⚠️ AI Status: DISABLED - Using pattern-based analysis only");
+                await OutputWindowHelper.WriteLineAsync($"   To enable AI, configure Azure OpenAI in Tools > Options > AI Engineer Micy");
+            }
+            await OutputWindowHelper.WriteLineAsync($"");
 
             // Step 1: PR Score Card
             progress?.Report("📊 Step 1/5: Analyzing PR quality metrics...");
-            await OutputWindowHelper.WriteLineAsync("Step 1/5: Generating PR Score Card...");
+            await OutputWindowHelper.WriteLineAsync("━━━ Step 1/5: Generating PR Score Card ━━━");
             var scoreCard = await GeneratePRScoreCardAsync(pr);
             await OutputWindowHelper.WriteLineAsync(scoreCard);
 
             // Step 2: PR Summary
             progress?.Report("📝 Step 2/5: Understanding PR intent...");
-            await OutputWindowHelper.WriteLineAsync("Step 2/5: Generating PR Summary...");
+            await OutputWindowHelper.WriteLineAsync("━━━ Step 2/5: Generating PR Summary ━━━");
             var summary = await GeneratePRSummaryAsync(pr);
             await OutputWindowHelper.WriteLineAsync(summary);
 
-            // Step 3: Call Flow Diagram (optional, log only)
-            progress?.Report("📈 Step 3/5: Analyzing code interactions...");
-            await OutputWindowHelper.WriteLineAsync("Step 3/5: Analyzing code flow...");
+            // Step 3: Call Flow Diagram
+            progress?.Report("📈 Step 3/5: Generating call flow diagram...");
+            await OutputWindowHelper.WriteLineAsync("━━━ Step 3/5: Generating Call Flow Diagram ━━━");
+            var callFlow = await GenerateCallFlowDiagramAsync(pr);
+            await OutputWindowHelper.WriteLineAsync(callFlow);
 
             // Step 4: Multi-Agent Code Review
             progress?.Report("🤖 Step 4/5: Running SK multi-agent code analysis...");
@@ -185,6 +431,7 @@ namespace MicyVS.Services
 
         /// <summary>
         /// Generate PR Summary explaining what the PR is trying to achieve
+        /// Uses AI for intelligent summary generation
         /// </summary>
         private static async Task<string> GeneratePRSummaryAsync(PullRequestData pr)
         {
@@ -207,26 +454,45 @@ namespace MicyVS.Services
 
             sb.AppendLine();
 
-            // Try to use AI for summary if available
+            // Try to use AI for intelligent summary
             if (_chatService != null && pr.Files?.Any() == true)
             {
                 try
                 {
-                    var prompt = $@"Analyze this PR and provide a brief summary of what it's trying to achieve.
+                    await OutputWindowHelper.WriteLineAsync("  🤖 Generating AI summary...");
+                    
+                    var filesContext = string.Join("\n\n", pr.Files.Take(5).Select(f => 
+                        $"### {f.Path} ({f.ChangeType})\n```\n{f.Content?.Substring(0, Math.Min(1000, f.Content?.Length ?? 0))}\n```"));
 
-PR Title: {pr.Title}
+                    var prompt = $@"You are an experienced software engineer reviewing a Pull Request.
 
-Files Changed:
-{string.Join("\n", pr.Files.Take(5).Select(f => $"- {f.Path}: {f.Content?.Substring(0, Math.Min(500, f.Content?.Length ?? 0))}"))}
+## PR Title: {pr.Title}
+## Files Changed: {pr.Files?.Count ?? 0}
 
-Provide a 2-3 sentence summary of the PR's purpose.";
+### Sample Code Changes:
+{filesContext}
+
+## YOUR TASK:
+Provide a comprehensive yet concise summary covering:
+
+1. **What this PR does** (2-3 sentences explaining the main purpose)
+2. **Key Changes** (bullet list of 3-5 main changes)
+3. **Impact Assessment** (what parts of the system are affected)
+4. **Potential Risks** (if any obvious risks or concerns)
+
+Format your response in clear markdown.";
 
                     var result = await _chatService.GetChatMessageContentAsync(prompt);
-                    sb.AppendLine("**AI Summary:**");
+                    sb.AppendLine("### 🤖 AI-Generated Summary");
+                    sb.AppendLine();
                     sb.AppendLine(result.Content);
+                    sb.AppendLine();
+                    
+                    await OutputWindowHelper.WriteLineAsync("  ✅ AI summary generated");
                 }
-                catch
+                catch (Exception ex)
                 {
+                    await OutputWindowHelper.WriteLineAsync($"  ⚠️ AI summary failed: {ex.Message}");
                     sb.AppendLine("*AI summary not available*");
                 }
             }
@@ -235,54 +501,155 @@ Provide a 2-3 sentence summary of the PR's purpose.";
         }
 
         /// <summary>
+        /// Generate Call Flow Diagram in ASCII and Mermaid format
+        /// Shows how components interact in this PR
+        /// </summary>
+        private static async Task<string> GenerateCallFlowDiagramAsync(PullRequestData pr)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("## 📈 Call Flow Diagram");
+            sb.AppendLine();
+
+            if (_chatService == null || pr.Files?.Any() != true)
+            {
+                sb.AppendLine("*Call flow diagram requires AI to be enabled.*");
+                return sb.ToString();
+            }
+
+            try
+            {
+                await OutputWindowHelper.WriteLineAsync("  🤖 Generating call flow diagram...");
+
+                var filesContext = string.Join("\n\n", pr.Files.Take(5).Select(f =>
+                    $"### {f.Path}\n```\n{f.Content?.Substring(0, Math.Min(2000, f.Content?.Length ?? 0))}\n```"));
+
+                var prompt = $@"You are a software architect analyzing code to understand the call flow.
+
+## PR Title: {pr.Title}
+
+### Code Changes:
+{filesContext}
+
+## YOUR TASK:
+Create a call flow diagram showing how components interact in this PR.
+
+Provide TWO formats:
+
+### 1. ASCII Art Diagram
+Create a simple ASCII diagram showing the main call flow:
+```
+┌──────────┐     ┌──────────┐     ┌──────────┐
+│ Caller   │────>│ Service  │────>│ Database │
+└──────────┘     └──────────┘     └──────────┘
+```
+
+### 2. Mermaid Diagram
+Create a Mermaid sequence diagram:
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as Service
+    participant D as Database
+    C->>S: Request
+    S->>D: Query
+    D-->>S: Result
+    S-->>C: Response
+```
+
+Focus on:
+- Entry points (API endpoints, event handlers)
+- Service layer interactions
+- Data access patterns
+- External service calls
+
+Keep diagrams focused on the key flows introduced/modified by this PR.";
+
+                var result = await _chatService.GetChatMessageContentAsync(prompt);
+                sb.AppendLine(result.Content);
+                sb.AppendLine();
+
+                await OutputWindowHelper.WriteLineAsync("  ✅ Call flow diagram generated");
+            }
+            catch (Exception ex)
+            {
+                await OutputWindowHelper.WriteLineAsync($"  ⚠️ Call flow generation failed: {ex.Message}");
+                sb.AppendLine("*Call flow diagram generation failed*");
+            }
+
+            return sb.ToString();
+        }
+
+        /// <summary>
         /// Bugs & Quality Agent - Find logic errors, code quality issues
-        /// Uses AI if available, falls back to pattern matching
+        /// Uses AI with comprehensive prompts matching VS Code extension EXACTLY
         /// </summary>
         private static async Task<List<ReviewComment>> RunBugsAndQualityAgentAsync(FileChange file, string prTitle)
         {
             var comments = new List<ReviewComment>();
+
+            // Add line numbers to code for reference
+            var numberedContent = string.Join("\n", 
+                (file.Content ?? "").Split('\n')
+                    .Select((line, i) => $"{i + 1}: {line}"));
 
             // Try AI-powered analysis first
             if (_chatService != null)
             {
                 try
                 {
-                    var prompt = $@"You are a senior code reviewer. Analyze this code for bugs and quality issues.
+                    await OutputWindowHelper.WriteLineAsync($"    🤖 AI analyzing {file.Path} for bugs...");
+                    
+                    var prompt = $@"You are an expert code reviewer focusing on BUGS and CODE QUALITY issues.
 
-File: {file.Path}
-PR Title: {prTitle}
+Your SPECIFIC responsibilities:
+1. **🐛 Bugs & Issues**: Logic errors, potential runtime issues, null/undefined handling, type mismatches
+2. **📝 Code Quality**: Naming conventions, readability, SOLID principles, clean code
+3. **⚡ Performance**: N+1 queries, unnecessary loops, memory leaks, inefficient algorithms
+4. **✅ Best Practices**: Error handling, logging, type safety, defensive coding
 
-Code:
+{REVIEW_DATA_FORMAT}
+
+CRITICAL: Include exact file paths and line numbers. Every issue MUST have a [ISSUE]...[/ISSUE] block.
+
+## File to Review: {file.Path}
+## PR Title: {prTitle}
+
+### Code (with line numbers):
 ```
-{file.Content?.Substring(0, Math.Min(3000, file.Content?.Length ?? 0))}
+{numberedContent.Substring(0, Math.Min(8000, numberedContent.Length))}
 ```
 
-Find:
-1. Logic errors and bugs
-2. Null reference issues
-3. Error handling problems
-4. Code quality issues
+Find all bugs, logic errors, code quality issues, and performance problems.
 
-For each issue, respond in this exact JSON format:
-[
-  {{
-    ""line"": 10,
-    ""severity"": ""warning"",
-    ""comment"": ""Description of the issue"",
-    ""suggestedCode"": ""Fixed code snippet""
-  }}
-]
+IMPORTANT - For EVERY issue you find:
+1. Explain the problem clearly
+2. Show the exact file and line number  
+3. **ALWAYS provide the ACTUAL FIXED CODE in SUGGESTED_CODE** - not just a description!
+   - Show the complete corrected code snippet
+   - Include enough context (surrounding lines) for the fix to be clear
+   - The code should be copy-paste ready
 
-Only output the JSON array. If no issues found, output: []";
+Do NOT just say ""consider doing X"" or ""should add Y"" - write the actual code!
+
+Remember: Include REVIEW_DATA section with [ISSUE] blocks for EACH finding.";
 
                     var result = await _chatService.GetChatMessageContentAsync(prompt);
-                    var aiComments = ParseAIReviewResponse(result.Content ?? "", file.Path);
+                    var responseContent = result.Content ?? "";
+                    
+                    await OutputWindowHelper.WriteLineAsync($"    ✅ AI response received ({responseContent.Length} chars)");
+                    
+                    var aiComments = ParseAIReviewResponse(responseContent, file.Path, "Bugs & Quality");
+                    if (aiComments.Any())
+                    {
+                        await OutputWindowHelper.WriteLineAsync($"    Found {aiComments.Count} issues via AI");
+                    }
                     comments.AddRange(aiComments);
                     return comments;
                 }
                 catch (Exception ex)
                 {
-                    await OutputWindowHelper.WriteLineAsync($"AI analysis failed, using pattern matching: {ex.Message}");
+                    await OutputWindowHelper.WriteLineAsync($"    ⚠️ AI analysis failed: {ex.Message}");
+                    await OutputWindowHelper.WriteLineAsync($"    Falling back to pattern matching...");
                 }
             }
 
@@ -373,52 +740,84 @@ Only output the JSON array. If no issues found, output: []";
 
         /// <summary>
         /// Security Agent - Find security vulnerabilities with SFI mapping
+        /// Uses AI with comprehensive prompts matching VS Code extension
         /// </summary>
         private static async Task<List<ReviewComment>> RunSecurityAgentAsync(FileChange file, string prTitle)
         {
             var comments = new List<ReviewComment>();
+
+            // Add line numbers to code for reference
+            var numberedContent = string.Join("\n", 
+                (file.Content ?? "").Split('\n')
+                    .Select((line, i) => $"{i + 1}: {line}"));
 
             // Try AI-powered security analysis
             if (_chatService != null)
             {
                 try
                 {
-                    var prompt = $@"You are a security expert. Analyze this code for security vulnerabilities.
-Map findings to Microsoft Secure Future Initiative (SFI) pillars:
-- Protect Identities and Secrets
-- Protect Networks  
-- Protect Engineering Systems
-- Monitor and Detect Threats
+                    await OutputWindowHelper.WriteLineAsync($"    🔒 AI security scan on {file.Path}...");
+                    
+                    var prompt = $@"You are a SECURITY EXPERT reviewing code for vulnerabilities with Microsoft SFI mapping.
 
-File: {file.Path}
+Your SPECIFIC responsibilities - Security Review with SFI Mapping:
+1. **🔒 SQL Injection** - Unsanitized inputs in database queries
+2. **🔒 XSS (Cross-Site Scripting)** - Unescaped user input in HTML/JS
+3. **🔒 Hardcoded Secrets** - API keys, passwords, tokens in code
+4. **🔒 Authentication Issues** - Weak auth, missing validation, token exposure
+5. **🔒 Authorization Flaws** - Missing access controls, privilege escalation
+6. **🔒 Insecure Dependencies** - Known vulnerable packages
+7. **🔒 Data Exposure** - Sensitive data in logs, responses, or errors
 
-Code:
+{SFI_REFERENCE}
+
+For EVERY security issue, you MUST:
+1. Identify the exact file and line number
+2. Map to the appropriate SFI Pillar
+3. Map to the appropriate SFI Principle  
+4. Provide the secure code fix
+
+{REVIEW_DATA_FORMAT}
+
+For security issues, ALWAYS fill in SFI_PILLAR and SFI_PRINCIPLE (never use NONE for security findings).
+
+## File to Review: {file.Path}
+## PR Title: {prTitle}
+
+### Code (with line numbers):
 ```
-{file.Content?.Substring(0, Math.Min(3000, file.Content?.Length ?? 0))}
+{numberedContent.Substring(0, Math.Min(8000, numberedContent.Length))}
 ```
 
-For each vulnerability, respond in JSON:
-[
-  {{
-    ""line"": 10,
-    ""severity"": ""critical"",
-    ""comment"": ""Security issue description"",
-    ""sfiPillar"": ""Protect Identities and Secrets"",
-    ""sfiPrinciple"": ""Secure by Default"",
-    ""suggestedCode"": ""Fixed code""
-  }}
-]
+Find all security vulnerabilities and map them to Microsoft SFI pillars/principles.
 
-Only output the JSON array. If no issues found, output: []";
+IMPORTANT - For EVERY security issue you find:
+1. Explain the vulnerability clearly
+2. Map to the correct SFI_PILLAR and SFI_PRINCIPLE  
+3. **ALWAYS provide the ACTUAL SECURE CODE in SUGGESTED_CODE** - not just a description!
+   - Show the complete corrected code snippet
+   - Include enough context for the fix to be clear
+   - The code should be copy-paste ready
+
+Remember: Include REVIEW_DATA section with [ISSUE] blocks for EACH security finding.";
 
                     var result = await _chatService.GetChatMessageContentAsync(prompt);
-                    var aiComments = ParseAIReviewResponse(result.Content ?? "", file.Path, "Security");
+                    var responseContent = result.Content ?? "";
+                    
+                    await OutputWindowHelper.WriteLineAsync($"    ✅ Security scan complete ({responseContent.Length} chars)");
+                    
+                    var aiComments = ParseAIReviewResponse(responseContent, file.Path, "Security");
+                    if (aiComments.Any())
+                    {
+                        await OutputWindowHelper.WriteLineAsync($"    Found {aiComments.Count} security issues via AI");
+                    }
                     comments.AddRange(aiComments);
                     return comments;
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // Fall through to pattern matching
+                    await OutputWindowHelper.WriteLineAsync($"    ⚠️ AI security scan failed: {ex.Message}");
+                    await OutputWindowHelper.WriteLineAsync($"    Falling back to pattern matching...");
                 }
             }
 
@@ -535,11 +934,104 @@ Only output the JSON array. If no issues found, output: []";
 
         /// <summary>
         /// DRY Agent - Find code duplication with refactoring suggestions
+        /// Uses AI with comprehensive prompts matching VS Code extension
         /// </summary>
         private static async Task<List<ReviewComment>> RunDRYAgentAsync(FileChange file, string prTitle)
         {
             var comments = new List<ReviewComment>();
 
+            // Add line numbers to code for reference
+            var numberedContent = string.Join("\n", 
+                (file.Content ?? "").Split('\n')
+                    .Select((line, i) => $"{i + 1}: {line}"));
+
+            // Try AI-powered duplicate detection first
+            if (_chatService != null)
+            {
+                try
+                {
+                    await OutputWindowHelper.WriteLineAsync($"    🔄 AI analyzing {file.Path} for duplicates...");
+                    
+                    var prompt = $@"You are a CODE DUPLICATION EXPERT. Your job is to find duplicate code and provide refactored solutions.
+
+Your SPECIFIC responsibilities - Duplicate Code Detection:
+1. **Within-File Duplicates**: Repeated code blocks in the same file
+2. **Cross-File Duplicates**: Similar code across different files
+3. **Near Duplicates**: Almost identical code with minor variations (different variable names, slight logic changes)
+
+For EACH duplicate found:
+1. Identify ALL locations (file paths and line numbers)
+2. Calculate approximate lines duplicated
+3. Provide a COMPLETE refactored solution:
+   - Extract to shared utility function/method
+   - Create base class or mixin if appropriate
+   - Show the new shared code
+   - Show how to use it in each location
+
+IMPORTANT: Don't just say ""remove duplicates"" - provide the actual refactored code!
+
+{REVIEW_DATA_FORMAT}
+
+For duplicate code, use this format:
+FILE: <path to first file with duplicate>
+LINE: <starting line of duplicate>
+SEVERITY: warning
+COMMENT: 🔄 DUPLICATE CODE DETECTED: This code block (~X lines) is duplicated in [list locations]. Violates DRY principle.
+SUGGESTED_CODE:
+// Shared utility: <suggested utility file name>
+<complete refactored shared code>
+
+// Usage in <file1>:
+<how to use the shared code>
+
+// Usage in <file2>:
+<how to use the shared code>
+
+## File to Review: {file.Path}
+## PR Title: {prTitle}
+
+### Code (with line numbers):
+```
+{numberedContent.Substring(0, Math.Min(8000, numberedContent.Length))}
+```
+
+Find ALL code duplications:
+1. Within-file duplicates
+2. Cross-file duplicates  
+3. Near-duplicates (similar with minor variations)
+
+IMPORTANT - For EVERY duplicate you find:
+1. Identify all line numbers where duplicate exists
+2. Calculate approximate lines duplicated
+3. **ALWAYS provide the ACTUAL REFACTORED CODE in SUGGESTED_CODE** - not just a description!
+   - Extract to shared utility function/method
+   - Show the complete new shared code
+   - Show how to use it in each location
+   - The code should be copy-paste ready
+
+Remember: Include REVIEW_DATA section with [ISSUE] blocks for EACH duplicate pattern.";
+
+                    var result = await _chatService.GetChatMessageContentAsync(prompt);
+                    var responseContent = result.Content ?? "";
+                    
+                    await OutputWindowHelper.WriteLineAsync($"    ✅ DRY analysis complete ({responseContent.Length} chars)");
+                    
+                    var aiComments = ParseAIReviewResponse(responseContent, file.Path, "DRY (Don't Repeat Yourself)");
+                    if (aiComments.Any())
+                    {
+                        await OutputWindowHelper.WriteLineAsync($"    Found {aiComments.Count} duplicate issues via AI");
+                    }
+                    comments.AddRange(aiComments);
+                    return comments;
+                }
+                catch (Exception ex)
+                {
+                    await OutputWindowHelper.WriteLineAsync($"    ⚠️ AI DRY analysis failed: {ex.Message}");
+                    await OutputWindowHelper.WriteLineAsync($"    Falling back to pattern matching...");
+                }
+            }
+
+            // Fallback: Pattern-based duplicate detection
             await Task.Run(() =>
             {
                 var lines = file.Content?.Split('\n') ?? Array.Empty<string>();
@@ -625,6 +1117,7 @@ private void ExtractedMethod()
 
         /// <summary>
         /// Testing Agent - Suggest unit tests with runnable code
+        /// Uses AI with comprehensive prompts matching VS Code extension
         /// </summary>
         private static async Task<List<ReviewComment>> RunTestingAgentAsync(FileChange file, string prTitle)
         {
@@ -637,41 +1130,89 @@ private void ExtractedMethod()
                 return comments;
             }
 
+            // Add line numbers to code for reference
+            var numberedContent = string.Join("\n", 
+                (file.Content ?? "").Split('\n')
+                    .Select((line, i) => $"{i + 1}: {line}"));
+
+            // Detect language for test framework selection
+            var isTypeScript = file.Path.EndsWith(".ts") || file.Path.EndsWith(".tsx");
+            var isCSharp = file.Path.EndsWith(".cs");
+            var isPython = file.Path.EndsWith(".py");
+            var isJava = file.Path.EndsWith(".java");
+
+            var testFramework = isCSharp ? "xUnit or MSTest" : 
+                               isTypeScript ? "Jest" : 
+                               isPython ? "pytest" : 
+                               isJava ? "JUnit" : "appropriate framework";
+
             // Try AI-powered test generation
             if (_chatService != null)
             {
                 try
                 {
-                    var prompt = $@"Generate unit test suggestions for this code.
+                    await OutputWindowHelper.WriteLineAsync($"    🧪 AI generating tests for {file.Path}...");
+                    
+                    var prompt = $@"You are a TESTING EXPERT. Your job is to write COMPLETE, RUNNABLE unit tests.
 
-File: {file.Path}
+Your SPECIFIC responsibilities - Generate Unit Tests:
+1. Identify functions/methods that lack test coverage
+2. Write COMPLETE test files (not just suggestions)
+3. Use the appropriate testing framework: {testFramework}
+4. Include multiple test cases:
+   - ✅ Happy path scenarios
+   - ⚠️ Edge cases (null, empty, boundary values)
+   - ❌ Error scenarios
+   - 🔄 Async handling if applicable
+5. Include proper mocking for dependencies
+6. Follow testing best practices (Arrange-Act-Assert)
 
-Code:
+IMPORTANT: Write ACTUAL test code, not just ""add tests for X"".
+
+{REVIEW_DATA_FORMAT}
+
+For test suggestions, use this format:
+FILE: <path to the file that needs tests>
+LINE: 1
+SEVERITY: suggestion
+COMMENT: Missing unit tests for [function/class]. Here are comprehensive tests.
+SUGGESTED_CODE: 
+// Test file: <filename>.test.ts (or .spec.ts, _test.py, etc.)
+<complete runnable test code>
+
+## File to Test: {file.Path}
+## PR Title: {prTitle}
+
+### Code (with line numbers):
 ```
-{file.Content?.Substring(0, Math.Min(2000, file.Content?.Length ?? 0))}
+{numberedContent.Substring(0, Math.Min(6000, numberedContent.Length))}
 ```
 
-For each testable method, provide a complete runnable test.
-Respond in JSON format:
-[
-  {{
-    ""line"": 10,
-    ""methodName"": ""MethodName"",
-    ""suggestedCode"": ""[TestMethod]\\npublic async Task MethodName_Should_WhenCondition()\\n{{...}}""
-  }}
-]
+For each testable function/method/class:
+1. Identify testable functions/methods/classes
+2. Write COMPLETE, RUNNABLE test code
+3. Include happy path, edge cases, and error scenarios
 
-Only output JSON array. Limit to 3 most important tests.";
+DO NOT just say ""add tests"" - write the actual test code!
+Include REVIEW_DATA section with [ISSUE] blocks containing full test code in SUGGESTED_CODE.";
 
                     var result = await _chatService.GetChatMessageContentAsync(prompt);
-                    // Parse and add AI-generated tests
-                    var aiTests = ParseAITestSuggestions(result.Content ?? "", file.Path);
+                    var responseContent = result.Content ?? "";
+                    
+                    await OutputWindowHelper.WriteLineAsync($"    ✅ Test generation complete ({responseContent.Length} chars)");
+                    
+                    var aiTests = ParseAITestSuggestions(responseContent, file.Path);
+                    if (aiTests.Any())
+                    {
+                        await OutputWindowHelper.WriteLineAsync($"    Generated {aiTests.Count} test suggestions via AI");
+                    }
                     comments.AddRange(aiTests);
                     return comments;
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // Fall through to pattern matching
+                    await OutputWindowHelper.WriteLineAsync($"    ⚠️ AI test generation failed: {ex.Message}");
+                    await OutputWindowHelper.WriteLineAsync($"    Falling back to pattern matching...");
                 }
             }
 
@@ -797,7 +1338,7 @@ def test_{methodName}_raises_exception_on_invalid_input():
         }
 
         /// <summary>
-        /// Parse AI review response from JSON format
+        /// Parse AI review response - supports both JSON format and [ISSUE] block format (matching VS Code)
         /// </summary>
         private static List<ReviewComment> ParseAIReviewResponse(string response, string filePath, string category = "Bugs & Quality")
         {
@@ -805,7 +1346,14 @@ def test_{methodName}_raises_exception_on_invalid_input():
 
             try
             {
-                // Extract JSON array from response
+                // First try to parse [ISSUE] blocks (VS Code format)
+                var issueComments = ParseReviewDataBlocks(response, filePath, category);
+                if (issueComments.Any())
+                {
+                    return issueComments;
+                }
+
+                // Fallback: Try to parse JSON array format (legacy)
                 var jsonMatch = Regex.Match(response, @"\[[\s\S]*\]");
                 if (jsonMatch.Success)
                 {
@@ -838,7 +1386,87 @@ def test_{methodName}_raises_exception_on_invalid_input():
         }
 
         /// <summary>
-        /// Parse AI test suggestions from JSON format
+        /// Parse [ISSUE]...[/ISSUE] blocks from AI response (VS Code format)
+        /// </summary>
+        private static List<ReviewComment> ParseReviewDataBlocks(string response, string filePath, string category)
+        {
+            var comments = new List<ReviewComment>();
+
+            try
+            {
+                // Find all [ISSUE]...[/ISSUE] blocks
+                var issuePattern = new Regex(@"\[ISSUE\]([\s\S]*?)\[/ISSUE\]", RegexOptions.Multiline);
+                var matches = issuePattern.Matches(response);
+
+                foreach (Match match in matches)
+                {
+                    var issueContent = match.Groups[1].Value;
+                    
+                    // Parse fields from the issue block
+                    var file = ExtractField(issueContent, "FILE");
+                    var lineStr = ExtractField(issueContent, "LINE");
+                    var severity = ExtractField(issueContent, "SEVERITY");
+                    var sfiPillar = ExtractField(issueContent, "SFI_PILLAR");
+                    var sfiPrinciple = ExtractField(issueContent, "SFI_PRINCIPLE");
+                    var comment = ExtractField(issueContent, "COMMENT");
+                    var suggestedCode = ExtractField(issueContent, "SUGGESTED_CODE");
+
+                    // Parse line number
+                    int.TryParse(lineStr, out int line);
+                    if (line == 0) line = 1;
+
+                    // Use extracted file or fall back to provided filePath
+                    var resolvedFilePath = !string.IsNullOrEmpty(file) ? file : filePath;
+
+                    // Normalize severity
+                    severity = severity?.ToLowerInvariant() switch
+                    {
+                        "critical" or "error" => "critical",
+                        "warning" or "medium" => "warning",
+                        _ => "suggestion"
+                    };
+
+                    if (!string.IsNullOrEmpty(comment))
+                    {
+                        comments.Add(new ReviewComment
+                        {
+                            FilePath = resolvedFilePath,
+                            Line = line,
+                            Severity = severity,
+                            Category = category,
+                            Comment = comment.Trim(),
+                            SuggestedCode = suggestedCode?.Trim() ?? "",
+                            SfiPillar = sfiPillar?.Trim() ?? "",
+                            SfiPrinciple = sfiPrinciple?.Trim() ?? ""
+                        });
+                    }
+                }
+            }
+            catch
+            {
+                // If parsing fails, return empty list
+            }
+
+            return comments;
+        }
+
+        /// <summary>
+        /// Extract a field value from an issue block
+        /// </summary>
+        private static string ExtractField(string content, string fieldName)
+        {
+            // Pattern: FIELD_NAME: value (until next field or end)
+            var pattern = new Regex($@"{fieldName}:\s*([\s\S]*?)(?=(?:FILE|LINE|SEVERITY|SFI_PILLAR|SFI_PRINCIPLE|COMMENT|SUGGESTED_CODE):|\[/ISSUE\]|$)", RegexOptions.IgnoreCase);
+            var match = pattern.Match(content);
+            if (match.Success)
+            {
+                return match.Groups[1].Value.Trim();
+            }
+            return "";
+        }
+
+        /// <summary>
+        /// Parse AI test suggestions - supports both JSON format and [ISSUE] block format
         /// </summary>
         private static List<ReviewComment> ParseAITestSuggestions(string response, string filePath)
         {
@@ -846,6 +1474,14 @@ def test_{methodName}_raises_exception_on_invalid_input():
 
             try
             {
+                // First try to parse [ISSUE] blocks (VS Code format)
+                var issueComments = ParseReviewDataBlocks(response, filePath, "Testing");
+                if (issueComments.Any())
+                {
+                    return issueComments;
+                }
+
+                // Fallback: Try to parse JSON array format (legacy)
                 var jsonMatch = Regex.Match(response, @"\[[\s\S]*\]");
                 if (jsonMatch.Success)
                 {

@@ -43,6 +43,11 @@
             <Button x:Name="btnAnalyze" Content="📊 Analyze Repository" 
                     Padding="10,8" Margin="0,0,0,5" HorizontalAlignment="Stretch"
                     Click="BtnAnalyze_Click"/>
+            
+            <Button x:Name="btnTestAI" Content="🧪 Test AI Connection" 
+                    Padding="10,8" Margin="0,0,0,5" HorizontalAlignment="Stretch"
+                    Click="BtnTestAI_Click"
+                    ToolTip="Test connection to Azure OpenAI"/>
         </StackPanel>
 
         <!-- Inline Input Panel (hidden by default) -->

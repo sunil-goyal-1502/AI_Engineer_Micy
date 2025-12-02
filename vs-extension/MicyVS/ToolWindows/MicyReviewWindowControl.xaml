@@ -74,6 +74,8 @@
                                     <RowDefinition Height="Auto"/>
                                     <RowDefinition Height="Auto"/>
                                     <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
                                 </Grid.RowDefinitions>
 
                                 <!-- Header with severity -->
@@ -81,14 +83,15 @@
                                     <Border x:Name="severityBadge" CornerRadius="3" Padding="8,2">
                                         <Border.Style>
                                             <Style TargetType="Border">
+                                                <Setter Property="Background" Value="#2196F3"/>
                                                 <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding Severity}" Value="Critical">
+                                                    <DataTrigger Binding="{Binding Severity}" Value="critical">
                                                         <Setter Property="Background" Value="#F44336"/>
                                                     </DataTrigger>
-                                                    <DataTrigger Binding="{Binding Severity}" Value="Warning">
+                                                    <DataTrigger Binding="{Binding Severity}" Value="warning">
                                                         <Setter Property="Background" Value="#FF9800"/>
                                                     </DataTrigger>
-                                                    <DataTrigger Binding="{Binding Severity}" Value="Info">
+                                                    <DataTrigger Binding="{Binding Severity}" Value="suggestion">
                                                         <Setter Property="Background" Value="#2196F3"/>
                                                     </DataTrigger>
                                                 </Style.Triggers>
@@ -99,15 +102,61 @@
                                     <TextBlock Text="{Binding Category}" Margin="10,0,0,0" VerticalAlignment="Center" Opacity="0.7"/>
                                 </StackPanel>
 
-                                <!-- File path -->
-                                <TextBlock Grid.Row="1" Text="{Binding FilePath}" FontFamily="Consolas" FontSize="11" 
-                                           Opacity="0.6" Margin="0,0,0,5"/>
+                                <!-- File path and line number -->
+                                <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,5">
+                                    <TextBlock Text="📄 " FontSize="11"/>
+                                    <TextBlock Text="{Binding FilePath}" FontFamily="Consolas" FontSize="11" Opacity="0.8"/>
+                                    <TextBlock Text=" : Line " FontSize="11" Opacity="0.6" Margin="5,0,0,0"/>
+                                    <TextBlock Text="{Binding Line}" FontFamily="Consolas" FontSize="11" Opacity="0.8"/>
+                                </StackPanel>
+
+                                <!-- SFI Info (if present) -->
+                                <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,0,0,8">
+                                    <StackPanel.Style>
+                                        <Style TargetType="StackPanel">
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding SfiPillar}" Value="{x:Null}">
+                                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding SfiPillar}" Value="">
+                                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </StackPanel.Style>
+                                    <TextBlock Text="🔒 SFI: " FontSize="11" FontWeight="SemiBold" Foreground="#2196F3"/>
+                                    <TextBlock Text="{Binding SfiPillar}" FontSize="11" Opacity="0.8"/>
+                                    <TextBlock Text=" | " FontSize="11" Opacity="0.5"/>
+                                    <TextBlock Text="{Binding SfiPrinciple}" FontSize="11" Opacity="0.8"/>
+                                </StackPanel>
 
                                 <!-- Comment content -->
-                                <TextBlock Grid.Row="2" Text="{Binding Comment}" TextWrapping="Wrap" Margin="0,0,0,10"/>
+                                <TextBlock Grid.Row="3" Text="{Binding Comment}" TextWrapping="Wrap" Margin="0,0,0,10"/>
+
+                                <!-- Suggested Code Block -->
+                                <Border Grid.Row="4" CornerRadius="4" Padding="10" Margin="0,0,0,10"
+                                        Background="#1E1E1E">
+                                    <Border.Style>
+                                        <Style TargetType="Border">
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding SuggestedCode}" Value="{x:Null}">
+                                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding SuggestedCode}" Value="">
+                                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Border.Style>
+                                    <StackPanel>
+                                        <TextBlock Text="💡 Suggested Fix:" FontWeight="SemiBold" Foreground="#4EC9B0" Margin="0,0,0,8"/>
+                                        <TextBlock Text="{Binding SuggestedCode}" FontFamily="Consolas" FontSize="12" 
+                                                   Foreground="#D4D4D4" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </Border>
 
                                 <!-- Actions -->
-                                <StackPanel Grid.Row="3" Orientation="Horizontal">
+                                <StackPanel Grid.Row="5" Orientation="Horizontal">
                                     <Button Content="✓ Post to PR" Padding="8,4" Margin="0,0,5,0"
                                             Command="{Binding DataContext.PostCommentCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
                                             CommandParameter="{Binding}"/>

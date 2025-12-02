@@ -271,6 +271,10 @@ namespace MicyVS.Services
         {
             var files = new System.Collections.Generic.List<FileChange>();
 
+            await OutputWindowHelper.WriteLineAsync($"[FetchPRFiles] ===== STARTING =====");
+            await OutputWindowHelper.WriteLineAsync($"[FetchPRFiles] Repo ID: {repoId}");
+            await OutputWindowHelper.WriteLineAsync($"[FetchPRFiles] PR ID: {parsed.PullRequestId}");
+            
             try
             {
                 var authHeader = await GetAuthHeaderAsync();
@@ -278,52 +282,121 @@ namespace MicyVS.Services
 
                 // Get iterations
                 var iterUrl = $"{parsed.Organization}/{parsed.Project}/_apis/git/repositories/{repoId}/pullrequests/{parsed.PullRequestId}/iterations?api-version=7.0";
+                await OutputWindowHelper.WriteLineAsync($"[FetchPRFiles] Fetching iterations from: {iterUrl}");
+                
                 var iterResponse = await _httpClient.GetStringAsync(iterUrl);
+                await OutputWindowHelper.WriteLineAsync($"[FetchPRFiles] Got iteration response ({iterResponse.Length} chars)");
+                
                 var iterJson = JObject.Parse(iterResponse);
                 var iterations = iterJson["value"] as JArray;
 
                 if (iterations == null || iterations.Count == 0)
+                {
+                    await OutputWindowHelper.WriteLineAsync($"[FetchPRFiles] No iterations found");
                     return files;
+                }
 
+                await OutputWindowHelper.WriteLineAsync($"[FetchPRFiles] Found {iterations.Count} iterations");
                 var latestIteration = iterations[iterations.Count - 1]["id"]?.ToString();
+                await OutputWindowHelper.WriteLineAsync($"[FetchPRFiles] Latest iteration ID: {latestIteration}");
 
                 // Get changes
                 var changesUrl = $"{parsed.Organization}/{parsed.Project}/_apis/git/repositories/{repoId}/pullrequests/{parsed.PullRequestId}/iterations/{latestIteration}/changes?api-version=7.0";
+                await OutputWindowHelper.WriteLineAsync($"[FetchPRFiles] Fetching changes from: {changesUrl}");
+                
                 var changesResponse = await _httpClient.GetStringAsync(changesUrl);
+                await OutputWindowHelper.WriteLineAsync($"[FetchPRFiles] Got changes response ({changesResponse.Length} chars)");
+                
                 var changesJson = JObject.Parse(changesResponse);
                 var changeEntries = changesJson["changeEntries"] as JArray;
 
                 if (changeEntries == null)
+                {
+                    await OutputWindowHelper.WriteLineAsync($"[FetchPRFiles] No changeEntries found in response");
                     return files;
+                }
+                
+                await OutputWindowHelper.WriteLineAsync($"[FetchPRFiles] Found {changeEntries.Count} change entries");
 
+                int entryIndex = 0;
                 foreach (var change in changeEntries)
                 {
-                    var file = new FileChange
+                    try
                     {
-                        Path = change["item"]?["path"]?.ToString() ?? "",
-                        ChangeType = GetChangeTypeLabel(change["changeType"]?.Value<int>() ?? 2),
-                        ObjectId = change["item"]?["objectId"]?.ToString()
-                    };
-
-                    // Fetch content for non-deleted files (limit to first 8)
-                    if (files.Count < 8 && file.ChangeType != "delete" && !string.IsNullOrEmpty(file.ObjectId))
-                    {
-                        try
+                        await OutputWindowHelper.WriteLineAsync($"[FetchPRFiles] Processing entry {entryIndex}: {change.ToString().Substring(0, Math.Min(200, change.ToString().Length))}...");
+                        
+                        // Handle changeType - it can be int or string depending on API version
+                        var changeTypeValue = change["changeType"];
+                        int changeTypeInt = 2; // default to "edit"
+                        if (changeTypeValue != null)
                         {
-                            var contentUrl = $"{parsed.Organization}/{parsed.Project}/_apis/git/repositories/{repoId}/blobs/{file.ObjectId}?api-version=7.0&$format=text";
-                            file.Content = await _httpClient.GetStringAsync(contentUrl);
-                            if (file.Content.Length > 5000)
-                                file.Content = file.Content.Substring(0, 5000) + "\n... (truncated)";
+                            await OutputWindowHelper.WriteLineAsync($"[FetchPRFiles] changeType value: {changeTypeValue}, type: {changeTypeValue.Type}");
+                            
+                            if (changeTypeValue.Type == Newtonsoft.Json.Linq.JTokenType.Integer)
+                            {
+                                changeTypeInt = changeTypeValue.Value<int>();
+                            }
+                            else if (changeTypeValue.Type == Newtonsoft.Json.Linq.JTokenType.String)
+                            {
+                                // Map string values to int
+                                var changeTypeStr = changeTypeValue.Value<string>()?.ToLower() ?? "";
+                                changeTypeInt = changeTypeStr switch
+                                {
+                                    "add" => 1,
+                                    "edit" => 2,
+                                    "delete" => 16,
+                                    "rename" => 4,
+                                    _ => 2
+                                };
+                            }
+                            else
+                            {
+                                // Try to parse as string first
+                                await OutputWindowHelper.WriteLineAsync($"[FetchPRFiles] Unknown changeType format, using default");
+                            }
                         }
-                        catch { }
-                    }
 
-                    files.Add(file);
+                        var file = new FileChange
+                        {
+                            Path = change["item"]?["path"]?.ToString() ?? "",
+                            ChangeType = GetChangeTypeLabel(changeTypeInt),
+                            ObjectId = change["item"]?["objectId"]?.ToString()
+                        };
+                        
+                        await OutputWindowHelper.WriteLineAsync($"[FetchPRFiles] Created file: {file.Path} ({file.ChangeType})");
+
+                        // Fetch content for non-deleted files (limit to first 8)
+                        if (files.Count < 8 && file.ChangeType != "delete" && !string.IsNullOrEmpty(file.ObjectId))
+                        {
+                            try
+                            {
+                                var contentUrl = $"{parsed.Organization}/{parsed.Project}/_apis/git/repositories/{repoId}/blobs/{file.ObjectId}?api-version=7.0&$format=text";
+                                file.Content = await _httpClient.GetStringAsync(contentUrl);
+                                if (file.Content.Length > 5000)
+                                    file.Content = file.Content.Substring(0, 5000) + "\n... (truncated)";
+                            }
+                            catch (Exception contentEx)
+                            {
+                                await OutputWindowHelper.WriteLineAsync($"[FetchPRFiles] Error fetching content: {contentEx.Message}");
+                            }
+                        }
+
+                        files.Add(file);
+                        entryIndex++;
+                    }
+                    catch (Exception entryEx)
+                    {
+                        await OutputWindowHelper.WriteLineAsync($"[FetchPRFiles] Error processing entry {entryIndex}: {entryEx.Message}");
+                        await OutputWindowHelper.WriteLineAsync($"[FetchPRFiles] Entry content: {change}");
+                        entryIndex++;
+                    }
                 }
             }
             catch (Exception ex)
             {
-                await OutputWindowHelper.WriteLineAsync($"Error fetching PR files: {ex.Message}");
+                await OutputWindowHelper.WriteLineAsync($"[v2] Error fetching PR files: {ex.Message}");
+                await OutputWindowHelper.WriteLineAsync($"[v2] Stack trace: {ex.StackTrace}");
+                await OutputWindowHelper.WriteLineAsync($"[v2] Full exception: {ex}");
             }
 
             return files;
