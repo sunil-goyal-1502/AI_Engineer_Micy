@@ -1,0 +1,1131 @@
+package com.micy.toolwindow
+
+import com.intellij.ide.BrowserUtil
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.DialogWrapper
+import com.intellij.ui.jcef.JBCefApp
+import com.intellij.ui.jcef.JBCefBrowser
+import com.intellij.util.ui.JBUI
+import java.awt.*
+import java.io.File
+import javax.swing.*
+
+/**
+ * Markdown viewer using JCEF (Chromium Embedded Framework)
+ * with popup window support and proper HTML rendering.
+ * 
+ * Features:
+ * - Uses JCEF (Chromium) for perfect HTML/CSS rendering
+ * - "New Window" button to open in resizable dialog
+ * - "Browser" button to open in system browser
+ * - No JEditorPane fallback (which has bugs)
+ */
+class MarkdownViewer(private val project: Project? = null) {
+    
+    private val mainPanel = JPanel(BorderLayout())
+    private var browser: JBCefBrowser? = null
+    private val contentBuilder = StringBuilder()
+    private var progressMessage: String? = null
+    private var lastRenderedHtml: String = ""
+    private var isJcefAvailable = false
+    private var isInitialLoadComplete = false
+    
+    // Track open popup dialogs for live updates
+    private val openPopupDialogs = mutableListOf<ReviewPopupDialog>()
+    
+    val component: JComponent
+        get() = mainPanel
+    
+    init {
+        mainPanel.background = Color(30, 30, 30)
+        mainPanel.minimumSize = Dimension(300, 200)
+        mainPanel.preferredSize = Dimension(800, 600)
+        
+        setupBrowser()
+    }
+    
+    private fun setupBrowser() {
+        try {
+            if (JBCefApp.isSupported()) {
+                browser = JBCefBrowser().apply {
+                    component.background = Color(30, 30, 30)
+                }
+                mainPanel.add(browser!!.component, BorderLayout.CENTER)
+                isJcefAvailable = true
+                
+                // Add toolbar with action buttons
+                val toolbar = createToolbar()
+                mainPanel.add(toolbar, BorderLayout.NORTH)
+                
+                renderContent()
+            } else {
+                showJcefNotAvailableMessage()
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+            showJcefNotAvailableMessage()
+        }
+    }
+    
+    private fun createToolbar(): JPanel {
+        val toolbar = JPanel(FlowLayout(FlowLayout.RIGHT, 4, 2))
+        toolbar.background = Color(37, 37, 38)
+        toolbar.border = BorderFactory.createMatteBorder(0, 0, 1, 0, Color(60, 60, 60))
+        
+        val openInWindowButton = JButton("⧉ New Window").apply {
+            font = Font("Segoe UI", Font.PLAIN, 11)
+            foreground = Color(200, 200, 200)
+            background = Color(50, 50, 50)
+            border = BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(Color(80, 80, 80)),
+                BorderFactory.createEmptyBorder(2, 8, 2, 8)
+            )
+            isFocusPainted = false
+            cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+            toolTipText = "Open review in a new resizable window"
+            addActionListener { openInNewWindow() }
+        }
+        
+        val openInBrowserButton = JButton("🌐 Browser").apply {
+            font = Font("Segoe UI", Font.PLAIN, 11)
+            foreground = Color(200, 200, 200)
+            background = Color(50, 50, 50)
+            border = BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(Color(80, 80, 80)),
+                BorderFactory.createEmptyBorder(2, 8, 2, 8)
+            )
+            isFocusPainted = false
+            cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+            toolTipText = "Open in system browser"
+            addActionListener { openInBrowser() }
+        }
+        
+        toolbar.add(openInWindowButton)
+        toolbar.add(openInBrowserButton)
+        
+        return toolbar
+    }
+    
+    private fun showJcefNotAvailableMessage() {
+        isJcefAvailable = false
+        
+        val messagePanel = JPanel(BorderLayout())
+        messagePanel.background = Color(30, 30, 30)
+        messagePanel.border = JBUI.Borders.empty(20)
+        
+        val label = JLabel("""
+            <html>
+            <body style='color:#d4d4d4;font-family:Segoe UI;text-align:center;'>
+                <h2 style='color:#569cd6;'>JCEF Not Available</h2>
+                <p>The embedded browser (JCEF) is not available in this IDE.</p>
+                <p>Click the button below to view reviews in your system browser:</p>
+            </body>
+            </html>
+        """.trimIndent())
+        label.horizontalAlignment = SwingConstants.CENTER
+        
+        val buttonPanel = JPanel(FlowLayout(FlowLayout.CENTER, 10, 10))
+        buttonPanel.background = Color(30, 30, 30)
+        
+        val browserButton = JButton("🌐 Open in System Browser").apply {
+            font = Font("Segoe UI", Font.PLAIN, 12)
+            addActionListener { openInBrowser() }
+        }
+        
+        buttonPanel.add(browserButton)
+        
+        messagePanel.add(label, BorderLayout.CENTER)
+        messagePanel.add(buttonPanel, BorderLayout.SOUTH)
+        
+        mainPanel.add(messagePanel, BorderLayout.CENTER)
+    }
+    
+    /**
+     * Open the current content in a new detached dialog window
+     * The dialog will receive live updates as content streams in
+     */
+    fun openInNewWindow() {
+        ApplicationManager.getApplication().invokeLater {
+            val dialog = ReviewPopupDialog(project, lastRenderedHtml, "Micy Code Review")
+            openPopupDialogs.add(dialog)
+            dialog.show()
+        }
+    }
+    
+    /**
+     * Open the current content in the system browser
+     */
+    fun openInBrowser() {
+        try {
+            val tempFile = File.createTempFile("micy_review_", ".html")
+            tempFile.deleteOnExit()
+            tempFile.writeText(lastRenderedHtml)
+            BrowserUtil.browse(tempFile.toURI())
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+    
+    fun setContent(markdown: String) {
+        contentBuilder.clear()
+        contentBuilder.append(markdown)
+        isInitialLoadComplete = false  // Reset for fresh content
+        renderContent()
+    }
+    
+    fun appendMarkdown(markdown: String) {
+        contentBuilder.append(markdown)
+        renderContent()
+    }
+    
+    fun appendLine(text: String = "") {
+        contentBuilder.appendLine(text)
+        renderContent()
+    }
+    
+    fun appendHeading(text: String, level: Int = 1) {
+        contentBuilder.appendLine()
+        contentBuilder.appendLine("#".repeat(level) + " $text")
+        contentBuilder.appendLine()
+        renderContent()
+    }
+    
+    fun appendHorizontalRule() {
+        contentBuilder.appendLine()
+        contentBuilder.appendLine("---")
+        contentBuilder.appendLine()
+        renderContent()
+    }
+    
+    fun showProgress(message: String, icon: String = "⏳") {
+        progressMessage = "$icon $message"
+        renderContent()
+    }
+    
+    fun hideProgress() {
+        progressMessage = null
+        renderContent()
+    }
+    
+    fun clear() {
+        contentBuilder.clear()
+        progressMessage = null
+        isInitialLoadComplete = false  // Reset so next render does full load
+        renderContent()
+    }
+    
+    private fun renderContent() {
+        val progressHtml = if (progressMessage != null) {
+            """<div class="progress">$progressMessage</div>"""
+        } else ""
+        
+        val markdown = contentBuilder.toString()
+        val htmlContent = if (markdown.isBlank()) {
+            "<p class='muted'>No content yet.</p>"
+        } else {
+            convertMarkdownToHtml(markdown)
+        }
+        
+        // Build the full HTML for external use (popup, browser export)
+        lastRenderedHtml = buildFullHtml(progressHtml, htmlContent)
+        
+        if (isJcefAvailable && browser != null) {
+            SwingUtilities.invokeLater {
+                try {
+                    if (!isInitialLoadComplete) {
+                        // First load - load the full HTML with the shell structure
+                        browser?.loadHTML(lastRenderedHtml)
+                        isInitialLoadComplete = true
+                    } else {
+                        // Subsequent updates - use JavaScript to update content in-place
+                        // This preserves scroll position
+                        updateContentViaJavaScript(progressHtml, htmlContent)
+                    }
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+            }
+        }
+        
+        // Notify all open popup dialogs of content update
+        notifyPopupDialogs()
+    }
+    
+    /**
+     * Update content via JavaScript without reloading the page
+     * This preserves scroll position and provides smooth updates
+     */
+    private fun updateContentViaJavaScript(progressHtml: String, htmlContent: String) {
+        // Escape content for JavaScript string
+        val escapedProgress = escapeForJavaScript(progressHtml)
+        val escapedContent = escapeForJavaScript(htmlContent)
+        
+        val script = """
+            (function() {
+                // Get current scroll position
+                var scrollY = window.scrollY;
+                var isAtBottom = (window.innerHeight + window.scrollY) >= (document.body.scrollHeight - 50);
+                
+                // Update progress section
+                var progressEl = document.getElementById('progress-container');
+                if (progressEl) {
+                    progressEl.innerHTML = '$escapedProgress';
+                }
+                
+                // Update main content
+                var contentEl = document.getElementById('content-container');
+                if (contentEl) {
+                    contentEl.innerHTML = '$escapedContent';
+                }
+                
+                // Re-render mermaid diagrams
+                if (typeof mermaid !== 'undefined') {
+                    try {
+                        var mermaidEls = document.querySelectorAll('.mermaid:not([data-processed="true"])');
+                        if (mermaidEls.length > 0) {
+                            mermaid.init(undefined, mermaidEls);
+                        }
+                    } catch (e) {
+                        console.log('Mermaid render error:', e);
+                    }
+                }
+                
+                // If user was at/near bottom, scroll to bottom to show new content
+                // Otherwise, maintain their scroll position
+                if (isAtBottom) {
+                    setTimeout(function() {
+                        window.scrollTo(0, document.body.scrollHeight);
+                    }, 50);
+                } else {
+                    window.scrollTo(0, scrollY);
+                }
+            })();
+        """.trimIndent()
+        
+        browser?.cefBrowser?.executeJavaScript(script, "", 0)
+    }
+    
+    /**
+     * Escape string for use in JavaScript
+     */
+    private fun escapeForJavaScript(str: String): String {
+        return str
+            .replace("\\", "\\\\")
+            .replace("'", "\\'")
+            .replace("\"", "\\\"")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+            .replace("\t", "\\t")
+    }
+    
+    /**
+     * Scroll the browser to the bottom to show latest content
+     * Also triggers mermaid rendering for any new diagrams
+     */
+    private fun scrollToBottom() {
+        browser?.cefBrowser?.executeJavaScript(
+            """
+            // Render any new mermaid diagrams
+            if (typeof mermaid !== 'undefined') {
+                try {
+                    mermaid.init(undefined, document.querySelectorAll('.mermaid:not([data-processed="true"])'));
+                } catch (e) {}
+            }
+            // Scroll to bottom
+            window.scrollTo(0, document.body.scrollHeight);
+            """.trimIndent(),
+            "",
+            0
+        )
+    }
+    
+    /**
+     * Notify all open popup dialogs to update their content
+     */
+    private fun notifyPopupDialogs() {
+        // Remove closed dialogs and update open ones
+        openPopupDialogs.removeAll { !it.isVisible }
+        openPopupDialogs.forEach { dialog ->
+            dialog.updateContent(lastRenderedHtml)
+        }
+    }
+    
+    private fun buildFullHtml(progressHtml: String, htmlContent: String): String {
+        return """
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <style>
+        * {
+            box-sizing: border-box;
+        }
+        
+        body {
+            font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
+            font-size: 14px;
+            line-height: 1.6;
+            color: #d4d4d4;
+            background-color: #1e1e1e;
+            padding: 20px;
+            margin: 0;
+            word-wrap: break-word;
+            overflow-wrap: break-word;
+        }
+        
+        h1, h2, h3, h4, h5, h6 {
+            color: #569cd6;
+            margin-top: 24px;
+            margin-bottom: 12px;
+            font-weight: 600;
+        }
+        
+        h1 { 
+            font-size: 24px; 
+            border-bottom: 1px solid #3c3c3c; 
+            padding-bottom: 10px; 
+        }
+        h2 { font-size: 20px; }
+        h3 { font-size: 17px; }
+        h4 { font-size: 15px; }
+        
+        p { margin: 10px 0; }
+        
+        .muted { color: #808080; }
+        
+        .progress {
+            background: linear-gradient(135deg, #264f78 0%, #1e3a5f 100%);
+            padding: 12px 18px;
+            margin-bottom: 20px;
+            border-radius: 6px;
+            color: #ffffff;
+            font-weight: 500;
+        }
+        
+        a { 
+            color: #4ec9b0; 
+            text-decoration: none; 
+        }
+        a:hover { 
+            text-decoration: underline; 
+        }
+        
+        code {
+            background-color: #2d2d2d;
+            padding: 2px 6px;
+            border-radius: 3px;
+            font-family: 'Cascadia Code', 'Fira Code', Consolas, Monaco, monospace;
+            font-size: 13px;
+            color: #ce9178;
+            white-space: nowrap;
+        }
+        
+        pre {
+            background-color: #1a1a1a;
+            padding: 16px;
+            border: 1px solid #3c3c3c;
+            border-radius: 6px;
+            margin: 16px 0;
+            overflow-x: auto;
+            overflow-y: hidden;
+            font-family: 'Cascadia Code', 'Fira Code', Consolas, Monaco, monospace;
+            font-size: 13px;
+            line-height: 1.5;
+            max-width: 100%;
+            white-space: pre;
+            -webkit-overflow-scrolling: touch;
+        }
+        
+        /* Custom scrollbar for code blocks */
+        pre::-webkit-scrollbar {
+            height: 8px;
+        }
+        
+        pre::-webkit-scrollbar-track {
+            background: #1a1a1a;
+            border-radius: 4px;
+        }
+        
+        pre::-webkit-scrollbar-thumb {
+            background: #4a4a4a;
+            border-radius: 4px;
+        }
+        
+        pre::-webkit-scrollbar-thumb:hover {
+            background: #5a5a5a;
+        }
+        
+        pre code {
+            background: none;
+            padding: 0;
+            color: #d4d4d4;
+            border-radius: 0;
+            white-space: pre;
+            display: block;
+        }
+        
+        table {
+            border-collapse: collapse;
+            width: 100%;
+            margin: 16px 0;
+            border-radius: 6px;
+            overflow: hidden;
+        }
+        
+        th, td {
+            border: 1px solid #3c3c3c;
+            padding: 10px 14px;
+            text-align: left;
+        }
+        
+        th {
+            background-color: #2d2d2d;
+            font-weight: 600;
+            color: #ffffff;
+        }
+        
+        tr:nth-child(even) {
+            background-color: #252525;
+        }
+        
+        hr {
+            border: none;
+            border-top: 1px solid #3c3c3c;
+            margin: 24px 0;
+        }
+        
+        ul, ol {
+            padding-left: 28px;
+            margin: 10px 0;
+        }
+        
+        li { 
+            margin: 6px 0; 
+        }
+        
+        blockquote {
+            border-left: 4px solid #569cd6;
+            margin: 16px 0;
+            padding: 12px 16px;
+            background-color: #252525;
+            border-radius: 0 6px 6px 0;
+            color: #b0b0b0;
+        }
+        
+        strong, b { 
+            color: #ffffff; 
+            font-weight: 600; 
+        }
+        
+        em, i { 
+            font-style: italic; 
+        }
+        
+        /* Severity indicators */
+        .severity-critical {
+            color: #f14c4c;
+            font-weight: bold;
+        }
+        
+        .severity-warning {
+            color: #cca700;
+            font-weight: bold;
+        }
+        
+        .severity-suggestion {
+            color: #3794ff;
+        }
+        
+        .severity-success {
+            color: #89d185;
+        }
+        
+        /* Score card styling */
+        .score-card {
+            background: linear-gradient(135deg, #2d2d2d 0%, #252525 100%);
+            border: 1px solid #3c3c3c;
+            border-radius: 8px;
+            padding: 16px;
+            margin: 16px 0;
+        }
+        
+        .score-item {
+            display: flex;
+            justify-content: space-between;
+            padding: 8px 0;
+            border-bottom: 1px solid #3c3c3c;
+        }
+        
+        .score-item:last-child {
+            border-bottom: none;
+        }
+        
+        /* Issue cards */
+        .issue-card {
+            background-color: #252525;
+            border: 1px solid #3c3c3c;
+            border-left: 4px solid #3794ff;
+            border-radius: 0 6px 6px 0;
+            padding: 12px 16px;
+            margin: 12px 0;
+        }
+        
+        .issue-card.critical {
+            border-left-color: #f14c4c;
+        }
+        
+        .issue-card.warning {
+            border-left-color: #cca700;
+        }
+        
+        /* Mermaid diagram styling */
+        .mermaid {
+            background-color: #1e1e1e;
+            padding: 20px;
+            border-radius: 8px;
+            margin: 16px 0;
+            text-align: center;
+            overflow-x: auto;
+        }
+        
+        .mermaid svg {
+            max-width: 100%;
+            height: auto;
+        }
+        
+        /* Mermaid dark theme overrides */
+        .mermaid .node rect,
+        .mermaid .node circle,
+        .mermaid .node ellipse,
+        .mermaid .node polygon {
+            fill: #2d2d2d;
+            stroke: #569cd6;
+        }
+        
+        .mermaid .edgeLabel {
+            background-color: #1e1e1e;
+            color: #d4d4d4;
+        }
+        
+        .mermaid .label {
+            color: #d4d4d4;
+        }
+    </style>
+    <!-- Mermaid.js for diagram rendering -->
+    <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+    <script>
+        // Initialize Mermaid with dark theme
+        mermaid.initialize({
+            startOnLoad: true,
+            theme: 'dark',
+            themeVariables: {
+                primaryColor: '#2d5a7b',
+                primaryTextColor: '#d4d4d4',
+                primaryBorderColor: '#569cd6',
+                lineColor: '#808080',
+                secondaryColor: '#264f78',
+                tertiaryColor: '#1e1e1e',
+                background: '#1e1e1e',
+                mainBkg: '#2d2d2d',
+                secondBkg: '#252525',
+                border1: '#3c3c3c',
+                border2: '#569cd6',
+                arrowheadColor: '#d4d4d4',
+                fontFamily: 'Segoe UI, -apple-system, BlinkMacSystemFont, sans-serif',
+                fontSize: '14px',
+                textColor: '#d4d4d4',
+                nodeTextColor: '#d4d4d4',
+                // Flowchart specific
+                nodeBorder: '#569cd6',
+                clusterBkg: '#252525',
+                clusterBorder: '#3c3c3c',
+                defaultLinkColor: '#808080',
+                titleColor: '#569cd6',
+                edgeLabelBackground: '#1e1e1e',
+                // Sequence diagram specific
+                actorBorder: '#569cd6',
+                actorBkg: '#2d2d2d',
+                actorTextColor: '#d4d4d4',
+                actorLineColor: '#808080',
+                signalColor: '#d4d4d4',
+                signalTextColor: '#d4d4d4',
+                labelBoxBkgColor: '#2d2d2d',
+                labelBoxBorderColor: '#569cd6',
+                labelTextColor: '#d4d4d4',
+                loopTextColor: '#d4d4d4',
+                noteBorderColor: '#569cd6',
+                noteBkgColor: '#264f78',
+                noteTextColor: '#d4d4d4',
+                activationBorderColor: '#569cd6',
+                activationBkgColor: '#2d5a7b',
+                sequenceNumberColor: '#1e1e1e'
+            },
+            flowchart: {
+                useMaxWidth: true,
+                htmlLabels: true,
+                curve: 'basis'
+            },
+            sequence: {
+                useMaxWidth: true,
+                diagramMarginX: 50,
+                diagramMarginY: 10,
+                actorMargin: 50,
+                width: 150,
+                height: 65,
+                boxMargin: 10,
+                boxTextMargin: 5,
+                noteMargin: 10,
+                messageMargin: 35
+            },
+            securityLevel: 'loose'
+        });
+        
+        // Re-render mermaid diagrams after content update with error handling
+        function renderMermaid() {
+            var mermaidEls = document.querySelectorAll('.mermaid:not([data-processed])');
+            mermaidEls.forEach(function(el, index) {
+                try {
+                    var code = el.textContent.trim();
+                    if (code) {
+                        mermaid.render('mermaid-svg-' + Date.now() + '-' + index, code).then(function(result) {
+                            el.innerHTML = result.svg;
+                            el.setAttribute('data-processed', 'true');
+                        }).catch(function(err) {
+                            console.log('Mermaid render error:', err);
+                            // Show fallback with the raw diagram code
+                            el.innerHTML = '<div style=\"color:#cca700;padding:10px;border:1px solid #3c3c3c;border-radius:4px;\">' +
+                                '<strong>⚠️ Diagram Preview</strong><br><pre style=\"color:#d4d4d4;font-size:12px;white-space:pre-wrap;margin-top:8px;\">' + 
+                                code.replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</pre></div>';
+                            el.setAttribute('data-processed', 'true');
+                        });
+                    }
+                } catch (e) {
+                    console.log('Mermaid init error:', e);
+                }
+            });
+        }
+        
+        // Observe for new mermaid elements
+        const observer = new MutationObserver(function(mutations) {
+            renderMermaid();
+        });
+        
+        document.addEventListener('DOMContentLoaded', function() {
+            observer.observe(document.body, { childList: true, subtree: true });
+            renderMermaid();
+        });
+    </script>
+</head>
+<body>
+    <div id="progress-container">$progressHtml</div>
+    <div id="content-container">$htmlContent</div>
+</body>
+</html>
+        """.trimIndent()
+    }
+    
+    private fun convertMarkdownToHtml(markdown: String): String {
+        if (markdown.isBlank()) return ""
+        
+        var html = markdown
+        
+        // First, extract and preserve mermaid blocks before escaping HTML
+        // We need to handle mermaid specially because it needs the raw content
+        val mermaidBlocks = mutableListOf<String>()
+        html = html.replace(Regex("```mermaid\\s*\\n([\\s\\S]*?)\\n```", RegexOption.IGNORE_CASE)) { match ->
+            val mermaidContent = match.groupValues[1].trim()
+            // Sanitize mermaid content to prevent syntax errors
+            val sanitizedMermaid = sanitizeMermaidContent(mermaidContent)
+            mermaidBlocks.add(sanitizedMermaid)
+            "%%MERMAID_PLACEHOLDER_${mermaidBlocks.size - 1}%%"
+        }
+        
+        // Escape HTML to prevent XSS
+        html = html.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+        
+        // Restore mermaid blocks as proper mermaid divs (not escaped)
+        for ((index, mermaidContent) in mermaidBlocks.withIndex()) {
+            html = html.replace(
+                "%%MERMAID_PLACEHOLDER_$index%%",
+                "<div class=\"mermaid\">\n$mermaidContent\n</div>"
+            )
+        }
+        
+        // Code blocks with language (but not mermaid, already handled)
+        html = html.replace(Regex("```(\\w*)\\s*\\n([\\s\\S]*?)\\n```")) { match ->
+            val code = match.groupValues[2]
+            "<pre><code>$code</code></pre>"
+        }
+        
+        // Code blocks without language
+        html = html.replace(Regex("```\\s*\\n([\\s\\S]*?)\\n```")) { match ->
+            "<pre><code>${match.groupValues[1]}</code></pre>"
+        }
+        
+        // Inline code
+        html = html.replace(Regex("`([^`]+)`"), "<code>$1</code>")
+        
+        // Headers
+        html = html.replace(Regex("^#### (.+)$", RegexOption.MULTILINE), "<h4>$1</h4>")
+        html = html.replace(Regex("^### (.+)$", RegexOption.MULTILINE), "<h3>$1</h3>")
+        html = html.replace(Regex("^## (.+)$", RegexOption.MULTILINE), "<h2>$1</h2>")
+        html = html.replace(Regex("^# (.+)$", RegexOption.MULTILINE), "<h1>$1</h1>")
+        
+        // Bold
+        html = html.replace(Regex("\\*\\*(.+?)\\*\\*"), "<strong>$1</strong>")
+        html = html.replace(Regex("__(.+?)__"), "<strong>$1</strong>")
+        
+        // Italic
+        html = html.replace(Regex("(?<!\\*)\\*([^*]+)\\*(?!\\*)"), "<em>$1</em>")
+        html = html.replace(Regex("(?<!_)_([^_]+)_(?!_)"), "<em>$1</em>")
+        
+        // Links
+        html = html.replace(Regex("\\[(.+?)\\]\\((.+?)\\)"), "<a href=\"$2\" target=\"_blank\">$1</a>")
+        
+        // Horizontal rules
+        html = html.replace(Regex("^-{3,}$", RegexOption.MULTILINE), "<hr>")
+        html = html.replace(Regex("^\\*{3,}$", RegexOption.MULTILINE), "<hr>")
+        
+        // Tables
+        html = convertTablesToHtml(html)
+        
+        // Lists
+        html = convertListsToHtml(html)
+        
+        // Blockquotes
+        html = html.replace(Regex("^&gt; (.+)$", RegexOption.MULTILINE)) { 
+            "<blockquote>${it.groupValues[1]}</blockquote>"
+        }
+        
+        // Paragraphs
+        html = html.replace(Regex("\n\n+"), "</p><p>")
+        html = "<p>$html</p>"
+        
+        // Clean up empty paragraphs and fix block elements
+        html = html.replace("<p></p>", "")
+        html = html.replace(Regex("<p>\\s*<(h[1-6]|hr|pre|ul|ol|table|blockquote)"), "<$1")
+        html = html.replace(Regex("</(h[1-6]|hr|pre|ul|ol|table|blockquote)>\\s*</p>"), "</$1>")
+        
+        // Emoji styling
+        html = html.replace("🔴", "<span class='severity-critical'>🔴</span>")
+        html = html.replace("🟡", "<span class='severity-warning'>🟡</span>")
+        html = html.replace("🔵", "<span class='severity-suggestion'>🔵</span>")
+        html = html.replace("🟢", "<span class='severity-success'>🟢</span>")
+        html = html.replace("⚠️", "<span class='severity-warning'>⚠️</span>")
+        html = html.replace("❌", "<span class='severity-critical'>❌</span>")
+        html = html.replace("✅", "<span class='severity-success'>✅</span>")
+        
+        return html
+    }
+    
+    private fun convertListsToHtml(markdown: String): String {
+        val lines = markdown.lines()
+        val result = StringBuilder()
+        var inUnorderedList = false
+        var inOrderedList = false
+        
+        for (line in lines) {
+            val unorderedMatch = Regex("^\\s*[-*+]\\s+(.+)$").find(line)
+            val orderedMatch = Regex("^\\s*\\d+\\.\\s+(.+)$").find(line)
+            
+            when {
+                unorderedMatch != null -> {
+                    if (inOrderedList) { result.append("</ol>"); inOrderedList = false }
+                    if (!inUnorderedList) { result.append("<ul>"); inUnorderedList = true }
+                    result.append("<li>${unorderedMatch.groupValues[1]}</li>")
+                }
+                orderedMatch != null -> {
+                    if (inUnorderedList) { result.append("</ul>"); inUnorderedList = false }
+                    if (!inOrderedList) { result.append("<ol>"); inOrderedList = true }
+                    result.append("<li>${orderedMatch.groupValues[1]}</li>")
+                }
+                else -> {
+                    if (inUnorderedList) { result.append("</ul>"); inUnorderedList = false }
+                    if (inOrderedList) { result.append("</ol>"); inOrderedList = false }
+                    result.appendLine(line)
+                }
+            }
+        }
+        
+        if (inUnorderedList) result.append("</ul>")
+        if (inOrderedList) result.append("</ol>")
+        
+        return result.toString()
+    }
+    
+    private fun convertTablesToHtml(markdown: String): String {
+        val lines = markdown.lines()
+        val result = StringBuilder()
+        var inTable = false
+        var headerProcessed = false
+        
+        for (line in lines) {
+            if (line.trim().startsWith("|") && line.trim().endsWith("|")) {
+                val cells = line.trim().split("|").filter { it.isNotEmpty() }
+                
+                if (cells.all { it.trim().matches(Regex("-+")) }) continue
+                
+                if (!inTable) {
+                    result.append("<table>")
+                    inTable = true
+                    headerProcessed = false
+                }
+                
+                if (!headerProcessed) {
+                    result.append("<tr>")
+                    cells.forEach { result.append("<th>${it.trim()}</th>") }
+                    result.append("</tr>")
+                    headerProcessed = true
+                } else {
+                    result.append("<tr>")
+                    cells.forEach { result.append("<td>${it.trim()}</td>") }
+                    result.append("</tr>")
+                }
+            } else {
+                if (inTable) {
+                    result.append("</table>")
+                    inTable = false
+                }
+                result.appendLine(line)
+            }
+        }
+        
+        if (inTable) result.append("</table>")
+        
+        return result.toString()
+    }
+    
+    /**
+     * Sanitize Mermaid diagram content to prevent syntax errors.
+     * Common issues:
+     * - Special characters that break parsing (parentheses, quotes, brackets in labels)
+     * - Invalid node/edge syntax
+     * - Missing or incorrect diagram type declarations
+     */
+    private fun sanitizeMermaidContent(content: String): String {
+        var sanitized = content.trim()
+        
+        // Remove any markdown code block markers that may have leaked in
+        sanitized = sanitized.replace(Regex("^```\\w*\\s*"), "")
+        sanitized = sanitized.replace(Regex("```\\s*$"), "")
+        
+        // Ensure diagram starts with a valid type declaration
+        val validDiagramTypes = listOf(
+            "graph", "flowchart", "sequenceDiagram", "classDiagram", 
+            "stateDiagram", "erDiagram", "pie", "gantt", "journey", 
+            "gitGraph", "mindmap", "timeline", "quadrantChart"
+        )
+        val startsWithValidType = validDiagramTypes.any { 
+            sanitized.startsWith(it, ignoreCase = true) 
+        }
+        
+        // If no valid diagram type, try to detect and add one
+        if (!startsWithValidType) {
+            // Check if it looks like a flowchart/graph
+            if (sanitized.contains("-->") || sanitized.contains("---") || 
+                sanitized.contains("==>") || sanitized.contains("-.-")) {
+                sanitized = "graph TD\n$sanitized"
+            } else if (sanitized.contains("->") && (sanitized.contains("participant") || 
+                       sanitized.contains("Note") || sanitized.contains("activate"))) {
+                sanitized = "sequenceDiagram\n$sanitized"
+            } else {
+                // Default to flowchart if unclear
+                sanitized = "graph TD\n$sanitized"
+            }
+        }
+        
+        // Fix common syntax issues in node labels
+        // Replace problematic characters in node labels with safe alternatives
+        sanitized = sanitized.lines().map { line ->
+            var fixedLine = line
+            
+            // Fix labels with parentheses - wrap in quotes if not already
+            // Match patterns like A[Label (with parens)] and fix them
+            fixedLine = fixedLine.replace(Regex("\\[([^\\]]*\\([^)]*\\)[^\\]]*)\\]")) { match ->
+                val label = match.groupValues[1]
+                    .replace("(", "&#40;")
+                    .replace(")", "&#41;")
+                "[$label]"
+            }
+            
+            // Fix labels with curly braces inside square brackets
+            fixedLine = fixedLine.replace(Regex("\\[([^\\]]*\\{[^}]*\\}[^\\]]*)\\]")) { match ->
+                val label = match.groupValues[1]
+                    .replace("{", "&#123;")
+                    .replace("}", "&#125;")
+                "[$label]"
+            }
+            
+            // Fix labels with quotes - escape them
+            fixedLine = fixedLine.replace(Regex("\\[([^\\]]*\"[^\\]]*)\\]")) { match ->
+                val label = match.groupValues[1].replace("\"", "&quot;")
+                "[$label]"
+            }
+            
+            // Fix double colons that aren't part of valid syntax
+            if (!fixedLine.contains(":::") && fixedLine.contains("::") && 
+                !fixedLine.trim().startsWith("note") && !fixedLine.trim().startsWith("Note")) {
+                fixedLine = fixedLine.replace("::", ": ")
+            }
+            
+            fixedLine
+        }.joinToString("\n")
+        
+        // Remove any empty lines at the start (after diagram type)
+        val lines = sanitized.lines()
+        if (lines.size > 1) {
+            val firstLine = lines[0]
+            val restLines = lines.drop(1).dropWhile { it.isBlank() }
+            sanitized = (listOf(firstLine) + restLines).joinToString("\n")
+        }
+        
+        return sanitized
+    }
+}
+
+/**
+ * Dialog for displaying review content in a new resizable window.
+ * This dialog is non-modal, allowing users to work with the IDE while viewing.
+ * Supports live updates as content streams in.
+ */
+class ReviewPopupDialog(
+    project: Project?,
+    private var htmlContent: String,
+    title: String
+) : DialogWrapper(project, true) {
+    
+    private var browser: JBCefBrowser? = null
+    private var isInitialLoadComplete = false
+    
+    init {
+        this.title = title
+        isModal = false  // Non-modal so user can work with IDE while viewing
+        init()
+    }
+    
+    /**
+     * Update the dialog content with new HTML (for live streaming updates)
+     * Uses JavaScript to update content in-place, preserving scroll position
+     */
+    fun updateContent(newHtmlContent: String) {
+        htmlContent = newHtmlContent
+        SwingUtilities.invokeLater {
+            try {
+                if (!isInitialLoadComplete) {
+                    browser?.loadHTML(htmlContent)
+                    isInitialLoadComplete = true
+                } else {
+                    // Extract the content from the full HTML
+                    // Look for content between the container divs
+                    val progressMatch = Regex("<div id=\"progress-container\">(.*?)</div>", RegexOption.DOT_MATCHES_ALL)
+                        .find(htmlContent)
+                    val contentMatch = Regex("<div id=\"content-container\">(.*?)</div>\\s*</body>", RegexOption.DOT_MATCHES_ALL)
+                        .find(htmlContent)
+                    
+                    val progressHtml = progressMatch?.groupValues?.get(1) ?: ""
+                    val contentHtml = contentMatch?.groupValues?.get(1) ?: ""
+                    
+                    val escapedProgress = escapeForJavaScript(progressHtml)
+                    val escapedContent = escapeForJavaScript(contentHtml)
+                    
+                    val script = """
+                        (function() {
+                            var scrollY = window.scrollY;
+                            var isAtBottom = (window.innerHeight + window.scrollY) >= (document.body.scrollHeight - 50);
+                            
+                            var progressEl = document.getElementById('progress-container');
+                            if (progressEl) progressEl.innerHTML = '$escapedProgress';
+                            
+                            var contentEl = document.getElementById('content-container');
+                            if (contentEl) contentEl.innerHTML = '$escapedContent';
+                            
+                            if (typeof mermaid !== 'undefined') {
+                                try {
+                                    var mermaidEls = document.querySelectorAll('.mermaid:not([data-processed="true"])');
+                                    if (mermaidEls.length > 0) mermaid.init(undefined, mermaidEls);
+                                } catch (e) {}
+                            }
+                            
+                            if (isAtBottom) {
+                                setTimeout(function() { window.scrollTo(0, document.body.scrollHeight); }, 50);
+                            } else {
+                                window.scrollTo(0, scrollY);
+                            }
+                        })();
+                    """.trimIndent()
+                    
+                    browser?.cefBrowser?.executeJavaScript(script, "", 0)
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        }
+    }
+    
+    private fun escapeForJavaScript(str: String): String {
+        return str
+            .replace("\\", "\\\\")
+            .replace("'", "\\'")
+            .replace("\"", "\\\"")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+            .replace("\t", "\\t")
+    }
+    
+    override fun createCenterPanel(): JComponent {
+        val panel = JPanel(BorderLayout())
+        panel.preferredSize = Dimension(1000, 700)
+        panel.minimumSize = Dimension(600, 400)
+        panel.background = Color(30, 30, 30)
+        
+        try {
+            if (JBCefApp.isSupported()) {
+                browser = JBCefBrowser()
+                browser?.loadHTML(htmlContent)
+                panel.add(browser!!.component, BorderLayout.CENTER)
+            } else {
+                val label = JLabel("""
+                    <html><body style='color:white;padding:20px;text-align:center;'>
+                        <h3>JCEF not available</h3>
+                        <p>Click 'Open in Browser' to view the content.</p>
+                    </body></html>
+                """.trimIndent())
+                label.horizontalAlignment = SwingConstants.CENTER
+                panel.add(label, BorderLayout.CENTER)
+            }
+        } catch (e: Exception) {
+            val label = JLabel("<html><body style='color:white;padding:20px;'>Error: ${e.message}</body></html>")
+            panel.add(label, BorderLayout.CENTER)
+        }
+        
+        return panel
+    }
+    
+    override fun createActions(): Array<Action> {
+        return arrayOf(
+            object : DialogWrapperAction("Open in Browser") {
+                override fun doAction(e: java.awt.event.ActionEvent?) {
+                    try {
+                        val tempFile = File.createTempFile("micy_review_", ".html")
+                        tempFile.deleteOnExit()
+                        tempFile.writeText(htmlContent)
+                        BrowserUtil.browse(tempFile.toURI())
+                    } catch (ex: Exception) {
+                        ex.printStackTrace()
+                    }
+                }
+            },
+            okAction
+        )
+    }
+    
+    override fun getPreferredFocusedComponent(): JComponent? = browser?.component as? JComponent
+    
+    override fun dispose() {
+        browser?.dispose()
+        super.dispose()
+    }
+}

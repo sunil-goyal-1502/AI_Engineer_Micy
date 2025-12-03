@@ -1,0 +1,116 @@
+<idea-plugin>
+    <id>com.micy.ai-engineer</id>
+    <name>AI Engineer Micy</name>
+    <version>0.1.1</version>
+    <vendor email="support@micy.ai" url="https://github.com/your-org/ai-engineer-micy">AI Engineer Team</vendor>
+
+    <description><![CDATA[
+    <h2>🤖 AI Engineer Micy - Multi-Agent Code Review Assistant</h2>
+    <p>AI-powered engineering assistant with multi-agent orchestration for:</p>
+    <ul>
+        <li><b>Code Review</b> - Comprehensive PR analysis with 4 specialized agents</li>
+        <li><b>Bug Fixing</b> - Intelligent bug analysis from Azure DevOps</li>
+        <li><b>Security Scanning</b> - SFI-mapped vulnerability detection</li>
+        <li><b>Best Practices</b> - DRY analysis and testing recommendations</li>
+    </ul>
+    
+    <h3>Features</h3>
+    <ul>
+        <li>🐛 <b>Bugs & Quality Agent</b> - Logic errors, null handling, performance</li>
+        <li>🔒 <b>Security Agent</b> - Vulnerabilities with Microsoft SFI mapping</li>
+        <li>🔄 <b>DRY Agent</b> - Code duplication detection</li>
+        <li>🧪 <b>Testing Agent</b> - Test coverage recommendations</li>
+    </ul>
+    
+    <h3>Azure DevOps Integration</h3>
+    <ul>
+        <li>Fetch PR details and file contents</li>
+        <li>Post review comments directly to PRs</li>
+        <li>Fetch bug/work item details</li>
+    </ul>
+    ]]></description>
+
+    <change-notes><![CDATA[
+    <h3>0.1.1</h3>
+    <ul>
+        <li>Initial release</li>
+        <li>Multi-agent code review</li>
+        <li>Azure DevOps integration</li>
+        <li>Streaming markdown output</li>
+    </ul>
+    ]]></change-notes>
+
+    <!-- Compatibility -->
+    <idea-version since-build="233" until-build="243.*"/>
+    
+    <!-- Dependencies -->
+    <depends>com.intellij.modules.platform</depends>
+    <depends>Git4Idea</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <!-- Tool Window -->
+        <toolWindow id="AI Engineer Micy" 
+                    anchor="right" 
+                    factoryClass="com.micy.toolwindow.MicyToolWindowFactory"
+                    icon="/icons/micy.svg"/>
+        
+        <!-- Application Settings -->
+        <applicationConfigurable 
+            parentId="tools"
+            instance="com.micy.settings.MicyConfigurable"
+            id="com.micy.settings.MicyConfigurable"
+            displayName="AI Engineer Micy"/>
+        
+        <!-- Application Services -->
+        <applicationService 
+            serviceImplementation="com.micy.settings.MicySettings"/>
+        <applicationService 
+            serviceImplementation="com.micy.services.AzureDevOpsService"/>
+        <applicationService 
+            serviceImplementation="com.micy.services.SemanticKernelService"/>
+        
+        <!-- Notification Group -->
+        <notificationGroup id="AI Engineer Micy" 
+                          displayType="BALLOON" 
+                          isLogByDefault="true"/>
+    </extensions>
+
+    <actions>
+        <!-- Main Menu Group -->
+        <group id="Micy.MainMenu" text="AI Micy" description="AI Engineer Micy Actions" popup="true">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+            
+            <action id="Micy.ReviewPR" 
+                    class="com.micy.actions.ReviewPRAction"
+                    text="📝 Review Pull Request"
+                    description="Review a Pull Request from Azure DevOps"/>
+            
+            <action id="Micy.FixBug" 
+                    class="com.micy.actions.FixBugAction"
+                    text="🐛 Fix Bug from ADO"
+                    description="Analyze and fix a bug from Azure DevOps"/>
+            
+            <action id="Micy.ReviewLocal" 
+                    class="com.micy.actions.ReviewLocalAction"
+                    text="🔍 Review Local Changes"
+                    description="Review uncommitted local changes"/>
+            
+            <separator/>
+            
+            <action id="Micy.TestConnection" 
+                    class="com.micy.actions.TestConnectionAction"
+                    text="🔧 Test ADO Connection"
+                    description="Test Azure DevOps connection"/>
+            
+            <action id="Micy.TestAI" 
+                    class="com.micy.actions.TestAIAction"
+                    text="🧪 Test AI Connection"
+                    description="Test Azure OpenAI connection"/>
+            
+            <action id="Micy.OpenSettings" 
+                    class="com.micy.actions.OpenSettingsAction"
+                    text="⚙️ Settings"
+                    description="Open AI Engineer Micy settings"/>
+        </group>
+    </actions>
+</idea-plugin>
