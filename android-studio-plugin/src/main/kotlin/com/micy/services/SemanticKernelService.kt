@@ -968,23 +968,19 @@ Now analyze the PR files and generate both diagrams with proper highlighting of 
     }
     
     /**
-     * Generate PR Summary with streaming - streams character by character like VS Code
+     * Generate PR Summary - NON-STREAMING for reliable output
      */
     private fun generatePRSummaryStreaming(pr: PullRequestData, onStreamMarkdown: ((String) -> Unit)?) {
         onStreamMarkdown?.invoke("## 📝 PR Summary\n\n")
         onStreamMarkdown?.invoke("**Title:** ${pr.title}\n\n")
         onStreamMarkdown?.invoke("**Files Changed:**\n")
         
-        for (file in pr.files.take(10)) {
+        for (file in pr.files) {
             onStreamMarkdown?.invoke("- `${file.path}` (${file.changeType})\n")
-        }
-        
-        if (pr.files.size > 10) {
-            onStreamMarkdown?.invoke("- ... and ${pr.files.size - 10} more files\n")
         }
         onStreamMarkdown?.invoke("\n")
         
-        // AI summary with streaming
+        // AI summary - NON-STREAMING
         if (isAIAvailable() && pr.files.isNotEmpty()) {
             try {
                 val filesContext = pr.files.take(5).joinToString("\n\n") { file ->
@@ -1012,18 +1008,18 @@ Format your response in clear markdown.
                 """.trimIndent()
                 
                 onStreamMarkdown?.invoke("### 🤖 AI-Generated Summary\n\n")
+                onStreamMarkdown?.invoke("*Generating summary...*\n\n")
                 
-                // Use streaming API for character-by-character output
-                callChatCompletionStreaming(
-                    "You are an experienced code reviewer.",
-                    prompt
-                ) { chunk ->
-                    onStreamMarkdown?.invoke(chunk)
+                // NON-STREAMING: Get complete response
+                val result = callChatCompletion("You are an experienced code reviewer.", prompt)
+                
+                if (!result.isNullOrEmpty()) {
+                    onStreamMarkdown?.invoke(result)
                 }
                 
                 onStreamMarkdown?.invoke("\n\n")
             } catch (e: Exception) {
-                logger.warn("AI summary streaming failed: ${e.message}")
+                logger.warn("AI summary failed: ${e.message}")
             }
         }
     }
@@ -1560,6 +1556,7 @@ $numberedContent
     /**
      * Bugs & Quality Agent - Reviews ALL files in ONE call (matches VS Code)
      * This prevents duplicate comments and provides cross-file context
+     * NON-STREAMING: Waits for complete response before rendering
      */
     private fun runBugsAndQualityAgentAllFiles(
         files: List<FileChange>, 
@@ -1575,19 +1572,26 @@ $numberedContent
                 val systemPrompt = AgentPrompts.getBugsAndQualitySystemPrompt()
                 val userPrompt = AgentPrompts.getBugsAndQualityUserPrompt(prTitle, filesContext)
                 
-                // Stream filtered content (hides REVIEW_DATA) while collecting full response
-                val fullResponse = callChatCompletionStreamingFiltered(systemPrompt, userPrompt) { chunk ->
-                    onStreamMarkdown?.invoke(chunk)
-                }
+                onStreamMarkdown?.invoke("*Analyzing code for bugs and quality issues...*\n\n")
                 
-                // Parse the full response for structured comments
+                // NON-STREAMING: Get complete response first
+                val fullResponse = callChatCompletion(systemPrompt, userPrompt)
+                
                 if (!fullResponse.isNullOrEmpty()) {
+                    // Display the readable part (filter out REVIEW_DATA)
+                    val displayContent = fullResponse.replace(Regex("<!-- REVIEW_DATA[\\s\\S]*?REVIEW_DATA -->"), "").trim()
+                    if (displayContent.isNotEmpty()) {
+                        onStreamMarkdown?.invoke(displayContent)
+                        onStreamMarkdown?.invoke("\n\n")
+                    }
+                    
+                    // Parse for structured comments
                     for (file in files) {
                         comments.addAll(parseAIReviewResponse(fullResponse, file.path, "Bugs & Quality"))
                     }
                 }
             } catch (e: Exception) {
-                logger.warn("Bugs agent streaming failed: ${e.message}")
+                logger.warn("Bugs agent failed: ${e.message}")
                 onStreamMarkdown?.invoke("*Analysis failed: ${e.message}*\n\n")
             }
         } else {
@@ -1603,6 +1607,7 @@ $numberedContent
     
     /**
      * Security Agent - Reviews ALL files in ONE call (matches VS Code)
+     * NON-STREAMING: Waits for complete response before rendering
      */
     private fun runSecurityAgentAllFiles(
         files: List<FileChange>, 
@@ -1618,19 +1623,26 @@ $numberedContent
                 val systemPrompt = AgentPrompts.getSecuritySystemPrompt()
                 val userPrompt = AgentPrompts.getSecurityUserPrompt(prTitle, filesContext)
                 
-                // Stream filtered content (hides REVIEW_DATA) while collecting full response
-                val fullResponse = callChatCompletionStreamingFiltered(systemPrompt, userPrompt) { chunk ->
-                    onStreamMarkdown?.invoke(chunk)
-                }
+                onStreamMarkdown?.invoke("*Analyzing code for security vulnerabilities...*\n\n")
                 
-                // Parse the full response for structured comments
+                // NON-STREAMING: Get complete response first
+                val fullResponse = callChatCompletion(systemPrompt, userPrompt)
+                
                 if (!fullResponse.isNullOrEmpty()) {
+                    // Display the readable part (filter out REVIEW_DATA)
+                    val displayContent = fullResponse.replace(Regex("<!-- REVIEW_DATA[\\s\\S]*?REVIEW_DATA -->"), "").trim()
+                    if (displayContent.isNotEmpty()) {
+                        onStreamMarkdown?.invoke(displayContent)
+                        onStreamMarkdown?.invoke("\n\n")
+                    }
+                    
+                    // Parse for structured comments
                     for (file in files) {
                         comments.addAll(parseAIReviewResponse(fullResponse, file.path, "Security"))
                     }
                 }
             } catch (e: Exception) {
-                logger.warn("Security agent streaming failed: ${e.message}")
+                logger.warn("Security agent failed: ${e.message}")
                 onStreamMarkdown?.invoke("*Analysis failed: ${e.message}*\n\n")
             }
         } else {
@@ -1646,6 +1658,7 @@ $numberedContent
     
     /**
      * DRY Agent - Reviews ALL files in ONE call (critical for cross-file duplicates)
+     * NON-STREAMING: Waits for complete response before rendering
      */
     private fun runDRYAgentAllFiles(
         files: List<FileChange>, 
@@ -1661,19 +1674,26 @@ $numberedContent
                 val systemPrompt = AgentPrompts.getDRYSystemPrompt()
                 val userPrompt = AgentPrompts.getDRYUserPrompt(prTitle, filesContext)
                 
-                // Stream filtered content (hides REVIEW_DATA) while collecting full response
-                val fullResponse = callChatCompletionStreamingFiltered(systemPrompt, userPrompt) { chunk ->
-                    onStreamMarkdown?.invoke(chunk)
-                }
+                onStreamMarkdown?.invoke("*Analyzing code for duplicates...*\n\n")
                 
-                // Parse the full response for structured comments
+                // NON-STREAMING: Get complete response first
+                val fullResponse = callChatCompletion(systemPrompt, userPrompt)
+                
                 if (!fullResponse.isNullOrEmpty()) {
+                    // Display the readable part (filter out REVIEW_DATA)
+                    val displayContent = fullResponse.replace(Regex("<!-- REVIEW_DATA[\\s\\S]*?REVIEW_DATA -->"), "").trim()
+                    if (displayContent.isNotEmpty()) {
+                        onStreamMarkdown?.invoke(displayContent)
+                        onStreamMarkdown?.invoke("\n\n")
+                    }
+                    
+                    // Parse for structured comments
                     for (file in files) {
                         comments.addAll(parseAIReviewResponse(fullResponse, file.path, "DRY Analysis"))
                     }
                 }
             } catch (e: Exception) {
-                logger.warn("DRY agent streaming failed: ${e.message}")
+                logger.warn("DRY agent failed: ${e.message}")
                 onStreamMarkdown?.invoke("*Analysis failed: ${e.message}*\n\n")
             }
         }
@@ -1683,6 +1703,7 @@ $numberedContent
     
     /**
      * Testing Agent - Reviews ALL files in ONE call
+     * NON-STREAMING: Waits for complete response before rendering
      */
     private fun runTestingAgentAllFiles(
         files: List<FileChange>, 
@@ -1711,19 +1732,26 @@ $numberedContent
                 val systemPrompt = AgentPrompts.getTestingSystemPrompt(framework)
                 val userPrompt = AgentPrompts.getTestingUserPrompt(prTitle, filesContext)
                 
-                // Stream filtered content (hides REVIEW_DATA) while collecting full response
-                val fullResponse = callChatCompletionStreamingFiltered(systemPrompt, userPrompt) { chunk ->
-                    onStreamMarkdown?.invoke(chunk)
-                }
+                onStreamMarkdown?.invoke("*Generating unit test suggestions...*\n\n")
                 
-                // Parse the full response for structured comments
+                // NON-STREAMING: Get complete response first
+                val fullResponse = callChatCompletion(systemPrompt, userPrompt)
+                
                 if (!fullResponse.isNullOrEmpty()) {
+                    // Display the readable part (filter out REVIEW_DATA)
+                    val displayContent = fullResponse.replace(Regex("<!-- REVIEW_DATA[\\s\\S]*?REVIEW_DATA -->"), "").trim()
+                    if (displayContent.isNotEmpty()) {
+                        onStreamMarkdown?.invoke(displayContent)
+                        onStreamMarkdown?.invoke("\n\n")
+                    }
+                    
+                    // Parse for structured comments
                     for (file in files) {
                         comments.addAll(parseAIReviewResponse(fullResponse, file.path, "Testing"))
                     }
                 }
             } catch (e: Exception) {
-                logger.warn("Testing agent streaming failed: ${e.message}")
+                logger.warn("Testing agent failed: ${e.message}")
                 onStreamMarkdown?.invoke("*Analysis failed: ${e.message}*\n\n")
             }
         }
