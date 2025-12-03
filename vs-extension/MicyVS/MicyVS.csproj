@@ -14,6 +14,8 @@
     <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>
     <UseWPF>true</UseWPF>
+    <!-- Create VSIX package on build -->
+    <CreateVsixContainer>true</CreateVsixContainer>
     <!-- VSIX Debug Settings -->
     <StartAction>Program</StartAction>
     <StartProgram Condition="'$(DevEnvDir)' != ''">$(DevEnvDir)devenv.exe</StartProgram>
