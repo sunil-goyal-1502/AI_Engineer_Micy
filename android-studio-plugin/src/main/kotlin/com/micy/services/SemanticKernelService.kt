@@ -386,25 +386,30 @@ class SemanticKernelService {
         onStreamMarkdown?.invoke("## 🤖 SK Multi-Agent Code Review\n\n")
         onStreamMarkdown?.invoke("*Orchestrating specialized agents for comprehensive PR analysis*\n\n")
         
-        // Step 4: Bugs & Code Quality Agent (runs on ALL files with streaming)
+        // Step 4: Bugs & Code Quality Agent (ALL files in ONE call - matches VS Code)
         if (settings.enableBugsAgent) {
             onProgress?.invoke("🐛 Step 4/6: Analyzing bugs and code quality...")
             onStreamMarkdown?.invoke("---\n\n")
             onStreamMarkdown?.invoke("## 🐛 Step 1/4: Bugs & Code Quality Review\n\n")
             onStreamMarkdown?.invoke("> **Agent:** Bugs & Quality Reviewer\n\n")
             
+            // Show files being reviewed
+            onStreamMarkdown?.invoke("**Files under review:**\n")
             for (file in filesToReview) {
-                onStreamMarkdown?.invoke("### 📄 `${file.path}`\n\n")
-                val bugsComments = runBugsAndQualityAgentStreaming(file, pr.title, onStreamMarkdown)
-                comments.addAll(bugsComments)
+                onStreamMarkdown?.invoke("- 📄 `${file.path}`\n")
             }
+            onStreamMarkdown?.invoke("\n")
+            
+            // Run agent on ALL files together (not per-file loop)
+            val bugsComments = runBugsAndQualityAgentAllFiles(filesToReview, pr.title, onStreamMarkdown)
+            comments.addAll(bugsComments)
             
             if (comments.none { it.category.contains("Bug") || it.category.contains("Quality") }) {
-                onStreamMarkdown?.invoke("✅ No bugs or quality issues found.\n\n")
+                onStreamMarkdown?.invoke("\n✅ No bugs or quality issues found.\n\n")
             }
         }
         
-        // Step 5: Security Agent with SFI mapping (runs on ALL files with streaming)
+        // Step 5: Security Agent with SFI mapping (ALL files in ONE call)
         val securityStartCount = comments.size
         if (settings.enableSecurityAgent) {
             onProgress?.invoke("🔒 Step 5/6: Security review with SFI mapping...")
@@ -412,18 +417,23 @@ class SemanticKernelService {
             onStreamMarkdown?.invoke("## 🔒 Step 2/4: Security Review (SFI Mapped)\n\n")
             onStreamMarkdown?.invoke("> **Agent:** Security Reviewer\n\n")
             
+            // Show files being reviewed
+            onStreamMarkdown?.invoke("**Files under review:**\n")
             for (file in filesToReview) {
-                onStreamMarkdown?.invoke("### 📄 `${file.path}`\n\n")
-                val securityComments = runSecurityAgentStreaming(file, pr.title, onStreamMarkdown)
-                comments.addAll(securityComments)
+                onStreamMarkdown?.invoke("- 📄 `${file.path}`\n")
             }
+            onStreamMarkdown?.invoke("\n")
+            
+            // Run agent on ALL files together
+            val securityComments = runSecurityAgentAllFiles(filesToReview, pr.title, onStreamMarkdown)
+            comments.addAll(securityComments)
             
             if (comments.size == securityStartCount) {
-                onStreamMarkdown?.invoke("✅ No security issues found.\n\n")
+                onStreamMarkdown?.invoke("\n✅ No security issues found.\n\n")
             }
         }
         
-        // Step 6: DRY Agent (runs on ALL files with streaming)
+        // Step 6: DRY Agent (ALL files in ONE call - important for cross-file duplicates)
         val dryStartCount = comments.size
         if (settings.enableDRYAgent) {
             onProgress?.invoke("🔄 Step 6/6: Detecting code duplicates...")
@@ -431,18 +441,23 @@ class SemanticKernelService {
             onStreamMarkdown?.invoke("## 🔄 Step 3/4: Duplicate Code Detection\n\n")
             onStreamMarkdown?.invoke("> **Agent:** DRY Analyzer\n\n")
             
+            // Show files being reviewed
+            onStreamMarkdown?.invoke("**Files under review:**\n")
             for (file in filesToReview) {
-                onStreamMarkdown?.invoke("### 📄 `${file.path}`\n\n")
-                val dryComments = runDRYAgentStreaming(file, pr.title, onStreamMarkdown)
-                comments.addAll(dryComments)
+                onStreamMarkdown?.invoke("- 📄 `${file.path}`\n")
             }
+            onStreamMarkdown?.invoke("\n")
+            
+            // Run agent on ALL files together
+            val dryComments = runDRYAgentAllFiles(filesToReview, pr.title, onStreamMarkdown)
+            comments.addAll(dryComments)
             
             if (comments.size == dryStartCount) {
-                onStreamMarkdown?.invoke("✅ No duplicates found.\n\n")
+                onStreamMarkdown?.invoke("\n✅ No duplicates found.\n\n")
             }
         }
         
-        // Step 7: Testing Agent (runs on non-test files only with streaming)
+        // Step 7: Testing Agent (non-test files only)
         val testStartCount = comments.size
         if (settings.enableTestingAgent) {
             onProgress?.invoke("🧪 Generating unit test suggestions...")
@@ -460,14 +475,19 @@ class SemanticKernelService {
             }.take(3)
             
             if (nonTestFiles.isNotEmpty()) {
+                // Show files being reviewed
+                onStreamMarkdown?.invoke("**Files under review:**\n")
                 for (file in nonTestFiles) {
-                    onStreamMarkdown?.invoke("### 📄 `${file.path}`\n\n")
-                    val testComments = runTestingAgentStreaming(file, pr.title, onStreamMarkdown)
-                    comments.addAll(testComments)
+                    onStreamMarkdown?.invoke("- 📄 `${file.path}`\n")
                 }
+                onStreamMarkdown?.invoke("\n")
+                
+                // Run agent on ALL files together
+                val testComments = runTestingAgentAllFiles(nonTestFiles, pr.title, onStreamMarkdown)
+                comments.addAll(testComments)
                 
                 if (comments.size == testStartCount) {
-                    onStreamMarkdown?.invoke("✅ No test suggestions.\n\n")
+                    onStreamMarkdown?.invoke("\n✅ No test suggestions.\n\n")
                 }
             } else {
                 onStreamMarkdown?.invoke("*All files are test files - no additional tests needed*\n\n")
@@ -1050,7 +1070,8 @@ Format your response in clear markdown.
     }
     
     /**
-     * Generate Call Flow Diagram with streaming - streams character by character like VS Code
+     * Generate Call Flow Diagram - non-streaming to render only when complete
+     * Diagrams (ASCII and Mermaid) should render all at once, not character by character
      */
     private fun generateCallFlowDiagramStreaming(pr: PullRequestData, onStreamMarkdown: ((String) -> Unit)?) {
         onStreamMarkdown?.invoke("## 📈 Call Flow Diagram\n\n")
@@ -1069,43 +1090,64 @@ Format your response in clear markdown.
         }
         
         try {
-            // Build context with change type information
+            // Build context with change type information and highlight changed lines
             var filesContext = ""
-            for (file in filesWithContent.take(8)) {
-                val truncatedContent = file.content?.take(2000) ?: ""
+            for (file in filesWithContent.take(10)) {
+                val changedLinesSet = file.changedLines?.toSet() ?: emptySet()
+                val hasChangedLines = changedLinesSet.isNotEmpty()
+                
+                // Build content with line numbers and highlight changed lines
+                val lines = file.content?.lines() ?: emptyList()
+                val numberedContent = lines.mapIndexed { i, line ->
+                    val lineNum = i + 1
+                    if (hasChangedLines) {
+                        val marker = if (lineNum in changedLinesSet) ">>>" else "   "
+                        "$marker${lineNum.toString().padStart(4)}: $line"
+                    } else {
+                        "${lineNum.toString().padStart(5)}: $line"
+                    }
+                }.take(80).joinToString("\n")  // Limit lines for context
+                
                 val changeMarker = when (file.changeType.uppercase()) {
                     "ADD", "ADDED", "NEW" -> "[NEW FILE]"
-                    "EDIT", "MODIFIED", "CHANGE" -> "[MODIFIED]"
+                    "EDIT", "MODIFIED", "CHANGE" -> "[MODIFIED - ${changedLinesSet.size} lines changed]"
                     else -> ""
                 }
-                filesContext += "\n### File: ${file.path} $changeMarker (${file.changeType})\n```\n$truncatedContent\n```\n"
+                
+                val changedLinesSummary = if (hasChangedLines && changedLinesSet.size <= 20) {
+                    "\nChanged lines: ${changedLinesSet.sorted().joinToString(", ")}"
+                } else if (hasChangedLines) {
+                    "\nChanged lines: ${changedLinesSet.sorted().take(20).joinToString(", ")}... and ${changedLinesSet.size - 20} more"
+                } else ""
+                
+                filesContext += "\n### File: ${file.path} $changeMarker$changedLinesSummary\n```\n$numberedContent\n```\n"
             }
             
-            val flowPrompt = buildCallFlowPrompt(filesContext)
+            val flowPrompt = buildCallFlowPromptWithChanges(filesContext)
             
             logger.info("Generating call flow diagram for ${filesWithContent.size} files...")
-            onStreamMarkdown?.invoke("*Analyzing ${filesWithContent.size} files for call flow...*\n\n")
+            onStreamMarkdown?.invoke("*Generating call flow diagram for ${filesWithContent.size} files...*\n\n")
             
-            var hasOutput = false
-            
-            // Use streaming API for character-by-character output
-            val result = callChatCompletionStreaming(
+            // Use NON-streaming API - render diagrams only when complete
+            val result = callChatCompletion(
                 "You are a software architect analyzing code structure.",
                 flowPrompt
-            ) { chunk ->
-                hasOutput = true
-                onStreamMarkdown?.invoke(chunk)
-            }
+            )
             
-            if (result == null || !hasOutput) {
+            if (result.isNullOrEmpty()) {
                 logger.warn("Call flow diagram: No response from AI")
-                onStreamMarkdown?.invoke("\n*AI did not return a response for call flow diagram.*\n")
+                onStreamMarkdown?.invoke("*AI did not return a response for call flow diagram.*\n")
+            } else if (result.contains("NO_FLOW_DIAGRAM")) {
+                onStreamMarkdown?.invoke("*${result}*\n")
+                logger.info("  ℹ️ No meaningful call flow detected")
             } else {
+                // Output the complete diagram at once
+                onStreamMarkdown?.invoke(result)
                 onStreamMarkdown?.invoke("\n\n")
-                logger.info("  ✅ Call flow diagram streamed successfully")
+                logger.info("  ✅ Call flow diagram generated successfully")
             }
         } catch (e: Exception) {
-            logger.warn("Call flow streaming failed: ${e.message}", e)
+            logger.warn("Call flow generation failed: ${e.message}", e)
             onStreamMarkdown?.invoke("*Call flow diagram generation failed: ${e.message}*\n")
         }
     }
@@ -1114,8 +1156,21 @@ Format your response in clear markdown.
      * Build the call flow prompt - same as used in non-streaming version
      */
     private fun buildCallFlowPrompt(filesContext: String): String {
+        return buildCallFlowPromptWithChanges(filesContext)
+    }
+    
+    /**
+     * Build call flow prompt with change highlighting instructions
+     */
+    private fun buildCallFlowPromptWithChanges(filesContext: String): String {
         return """
-Analyze the following code files and create TWO diagrams showing how they interact:
+Analyze the following code files and create TWO diagrams showing how they interact.
+
+IMPORTANT CONTEXT:
+- Lines marked with ">>>" are CHANGED LINES in this PR - these are the modifications being reviewed
+- Files marked [NEW FILE] are newly added
+- Files marked [MODIFIED] have been edited
+- Use this context to understand what changed and how it affects the call flow
 
 $filesContext
 
@@ -1127,18 +1182,47 @@ Otherwise, generate BOTH diagrams below:
 ### ASCII DIAGRAM:
 Use ONLY basic ASCII characters: + - | --> <-- v ^
 Maximum width of 70 characters
-HIGHLIGHT NEW/MODIFIED FILES with [NEW] or [MOD] labels
+Rules:
+- Mark NEW files with [NEW] label
+- Mark MODIFIED files with [MOD] label  
+- Mark CHANGED methods/functions with an asterisk (*)
+- Show which calls were added/modified with "(new)" or "(mod)" annotations
 
-### MERMAID DIAGRAM:
-```mermaid
-flowchart TD
-    [Your diagram nodes and edges]
-    
-    style newNodeId fill:#2ecc71,stroke:#27ae60,stroke-width:3px
-    style modifiedNodeId fill:#f39c12,stroke:#e67e22,stroke-width:3px
+Example:
+```
++------------------+           +------------------+
+|  FileA.ts [MOD]  |           |  FileB.ts [NEW]  |
++------------------+           +------------------+
+| + init()*        |---(new)-->| + process()      |
+| - validate()     |           | + transform()    |
++------------------+           +------------------+
 ```
 
-Use green (#2ecc71) for NEW files, orange (#f39c12) for MODIFIED files.
+### MERMAID DIAGRAM:
+Generate a Mermaid flowchart showing the call flow.
+
+```mermaid
+flowchart TD
+    subgraph ModifiedFiles["Modified Files"]
+        A["FileName.ts\n*changedMethod()"]
+    end
+    subgraph NewFiles["New Files"]
+        B["NewFile.ts"]
+    end
+    A -->|"new call"| B
+    
+    classDef newFile fill:#2ecc71,stroke:#27ae60,stroke-width:3px
+    classDef modFile fill:#f39c12,stroke:#e67e22,stroke-width:3px
+    classDef changedMethod stroke:#ff6b6b,stroke-width:2px,stroke-dasharray: 5 5
+    class B newFile
+    class A modFile
+```
+
+Use:
+- Green (#2ecc71) for NEW files
+- Orange (#f39c12) for MODIFIED files  
+- Dashed red border for changed methods
+- Label edges with "new call" or "modified" for changed relationships
         """.trimIndent()
     }
     
@@ -1431,7 +1515,240 @@ Use green (#2ecc71) for NEW files, orange (#f39c12) for MODIFIED files.
     }
     
     /**
+     * Build combined context for ALL files - matches VS Code approach
+     * Sends all files in one AI call for better context and fewer duplicates
+     * Includes diff information to highlight which lines changed when available
+     */
+    private fun buildAllFilesContext(files: List<FileChange>): String {
+        return files.mapNotNull { file ->
+            if (file.content.isNullOrEmpty()) return@mapNotNull null
+            
+            val changedLinesSet = file.changedLines?.toSet() ?: emptySet()
+            val hasChangedLines = changedLinesSet.isNotEmpty()
+            
+            // Build content with line numbers
+            // If we have diff info, mark changed lines with '+', otherwise just show line numbers
+            val numberedContent = file.content!!.lines().mapIndexed { i, line -> 
+                val lineNum = i + 1
+                if (hasChangedLines) {
+                    // We have diff info - mark changed lines
+                    val marker = if (lineNum in changedLinesSet) "+" else " "
+                    "$marker${lineNum.toString().padStart(4)}: $line"
+                } else {
+                    // No diff info available - just show line numbers (review entire file)
+                    "${lineNum.toString().padStart(5)}: $line"
+                }
+            }.joinToString("\n")
+            
+            // Add header with change summary
+            val changeInfo = when {
+                file.changeType == "add" -> "NEW FILE - review all lines"
+                file.changeType == "delete" -> "DELETED FILE"
+                hasChangedLines -> "MODIFIED - ${changedLinesSet.size} lines changed (marked with +)"
+                else -> "MODIFIED - review all changes in this file"
+            }
+            
+            // Only add diff-focused instructions if we actually have diff info
+            val reviewInstructions = if (hasChangedLines && file.changeType == "edit") {
+                """
+**Changed Lines**: ${changedLinesSet.sorted().take(20).joinToString(", ")}${if (changedLinesSet.size > 20) " ... and ${changedLinesSet.size - 20} more" else ""}
+
+**IMPORTANT**: Focus your review on the lines marked with '+' (changed lines). These are the modifications in this PR.
+The unmarked lines provide context but are not part of this change."""
+            } else {
+                // No diff info - review entire file content
+                ""
+            }
+            
+            """
+### File: ${file.path} (${file.changeType})
+**Change Summary**: $changeInfo
+$reviewInstructions
+
+```
+$numberedContent
+```
+""".trimIndent() + "\n"
+        }.joinToString("\n")
+    }
+    
+    /**
+     * Bugs & Quality Agent - Reviews ALL files in ONE call (matches VS Code)
+     * This prevents duplicate comments and provides cross-file context
+     */
+    private fun runBugsAndQualityAgentAllFiles(
+        files: List<FileChange>, 
+        prTitle: String,
+        onStreamMarkdown: ((String) -> Unit)?
+    ): List<ReviewComment> {
+        val comments = mutableListOf<ReviewComment>()
+        
+        val filesContext = buildAllFilesContext(files)
+        
+        if (isAIAvailable()) {
+            try {
+                val systemPrompt = AgentPrompts.getBugsAndQualitySystemPrompt()
+                val userPrompt = AgentPrompts.getBugsAndQualityUserPrompt(prTitle, filesContext)
+                
+                // Stream filtered content (hides REVIEW_DATA) while collecting full response
+                val fullResponse = callChatCompletionStreamingFiltered(systemPrompt, userPrompt) { chunk ->
+                    onStreamMarkdown?.invoke(chunk)
+                }
+                
+                // Parse the full response for structured comments
+                if (!fullResponse.isNullOrEmpty()) {
+                    for (file in files) {
+                        comments.addAll(parseAIReviewResponse(fullResponse, file.path, "Bugs & Quality"))
+                    }
+                }
+            } catch (e: Exception) {
+                logger.warn("Bugs agent streaming failed: ${e.message}")
+                onStreamMarkdown?.invoke("*Analysis failed: ${e.message}*\n\n")
+            }
+        } else {
+            // Fallback to pattern matching
+            for (file in files) {
+                val patternComments = patternBasedBugsAnalysis(file)
+                comments.addAll(patternComments)
+            }
+        }
+        
+        return comments
+    }
+    
+    /**
+     * Security Agent - Reviews ALL files in ONE call (matches VS Code)
+     */
+    private fun runSecurityAgentAllFiles(
+        files: List<FileChange>, 
+        prTitle: String,
+        onStreamMarkdown: ((String) -> Unit)?
+    ): List<ReviewComment> {
+        val comments = mutableListOf<ReviewComment>()
+        
+        val filesContext = buildAllFilesContext(files)
+        
+        if (isAIAvailable()) {
+            try {
+                val systemPrompt = AgentPrompts.getSecuritySystemPrompt()
+                val userPrompt = AgentPrompts.getSecurityUserPrompt(prTitle, filesContext)
+                
+                // Stream filtered content (hides REVIEW_DATA) while collecting full response
+                val fullResponse = callChatCompletionStreamingFiltered(systemPrompt, userPrompt) { chunk ->
+                    onStreamMarkdown?.invoke(chunk)
+                }
+                
+                // Parse the full response for structured comments
+                if (!fullResponse.isNullOrEmpty()) {
+                    for (file in files) {
+                        comments.addAll(parseAIReviewResponse(fullResponse, file.path, "Security"))
+                    }
+                }
+            } catch (e: Exception) {
+                logger.warn("Security agent streaming failed: ${e.message}")
+                onStreamMarkdown?.invoke("*Analysis failed: ${e.message}*\n\n")
+            }
+        } else {
+            // Fallback to pattern matching
+            for (file in files) {
+                val patternComments = patternBasedSecurityAnalysis(file)
+                comments.addAll(patternComments)
+            }
+        }
+        
+        return comments
+    }
+    
+    /**
+     * DRY Agent - Reviews ALL files in ONE call (critical for cross-file duplicates)
+     */
+    private fun runDRYAgentAllFiles(
+        files: List<FileChange>, 
+        prTitle: String,
+        onStreamMarkdown: ((String) -> Unit)?
+    ): List<ReviewComment> {
+        val comments = mutableListOf<ReviewComment>()
+        
+        val filesContext = buildAllFilesContext(files)
+        
+        if (isAIAvailable()) {
+            try {
+                val systemPrompt = AgentPrompts.getDRYSystemPrompt()
+                val userPrompt = AgentPrompts.getDRYUserPrompt(prTitle, filesContext)
+                
+                // Stream filtered content (hides REVIEW_DATA) while collecting full response
+                val fullResponse = callChatCompletionStreamingFiltered(systemPrompt, userPrompt) { chunk ->
+                    onStreamMarkdown?.invoke(chunk)
+                }
+                
+                // Parse the full response for structured comments
+                if (!fullResponse.isNullOrEmpty()) {
+                    for (file in files) {
+                        comments.addAll(parseAIReviewResponse(fullResponse, file.path, "DRY Analysis"))
+                    }
+                }
+            } catch (e: Exception) {
+                logger.warn("DRY agent streaming failed: ${e.message}")
+                onStreamMarkdown?.invoke("*Analysis failed: ${e.message}*\n\n")
+            }
+        }
+        
+        return comments
+    }
+    
+    /**
+     * Testing Agent - Reviews ALL files in ONE call
+     */
+    private fun runTestingAgentAllFiles(
+        files: List<FileChange>, 
+        prTitle: String,
+        onStreamMarkdown: ((String) -> Unit)?
+    ): List<ReviewComment> {
+        val comments = mutableListOf<ReviewComment>()
+        
+        val filesContext = buildAllFilesContext(files)
+        
+        // Detect framework from first file
+        val framework = files.firstOrNull()?.let { file ->
+            when {
+                file.path.endsWith(".ts") || file.path.endsWith(".tsx") -> "Jest (TypeScript)"
+                file.path.endsWith(".js") || file.path.endsWith(".jsx") -> "Jest (JavaScript)"
+                file.path.endsWith(".py") -> "pytest (Python)"
+                file.path.endsWith(".cs") -> "xUnit (C#)"
+                file.path.endsWith(".java") -> "JUnit (Java)"
+                file.path.endsWith(".kt") -> "JUnit or Kotest (Kotlin)"
+                else -> "Jest"
+            }
+        } ?: "Jest"
+        
+        if (isAIAvailable()) {
+            try {
+                val systemPrompt = AgentPrompts.getTestingSystemPrompt(framework)
+                val userPrompt = AgentPrompts.getTestingUserPrompt(prTitle, filesContext)
+                
+                // Stream filtered content (hides REVIEW_DATA) while collecting full response
+                val fullResponse = callChatCompletionStreamingFiltered(systemPrompt, userPrompt) { chunk ->
+                    onStreamMarkdown?.invoke(chunk)
+                }
+                
+                // Parse the full response for structured comments
+                if (!fullResponse.isNullOrEmpty()) {
+                    for (file in files) {
+                        comments.addAll(parseAIReviewResponse(fullResponse, file.path, "Testing"))
+                    }
+                }
+            } catch (e: Exception) {
+                logger.warn("Testing agent streaming failed: ${e.message}")
+                onStreamMarkdown?.invoke("*Analysis failed: ${e.message}*\n\n")
+            }
+        }
+        
+        return comments
+    }
+    
+    /**
      * Bugs & Quality Agent with streaming - streams progress, then shows formatted output
+     * @deprecated Use runBugsAndQualityAgentAllFiles instead
      */
     private fun runBugsAndQualityAgentStreaming(
         file: FileChange, 

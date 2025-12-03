@@ -321,16 +321,32 @@ class MarkdownViewer(private val project: Project? = null) {
                     contentEl.innerHTML = '$escapedContent';
                 }
                 
-                // Re-render mermaid diagrams
-                if (typeof mermaid !== 'undefined') {
+                // Re-render mermaid diagrams using Mermaid v10 API - silent error handling with validation
+                if (typeof mermaid !== 'undefined' && typeof isMermaidCode === 'function') {
                     try {
-                        var mermaidEls = document.querySelectorAll('.mermaid:not([data-processed="true"])');
+                        var mermaidEls = document.querySelectorAll('.mermaid:not([data-processed])');
                         if (mermaidEls.length > 0) {
-                            mermaid.init(undefined, mermaidEls);
+                            mermaidEls.forEach(function(el, index) {
+                                var code = el.textContent.trim();
+                                if (code && isMermaidCode(code)) {
+                                    mermaid.render('mermaid-js-' + Date.now() + '-' + index, code).then(function(result) {
+                                        el.innerHTML = result.svg;
+                                        el.setAttribute('data-processed', 'true');
+                                    }).catch(function(err) {
+                                        el.innerHTML = '<pre style="color:#d4d4d4;background:#252525;padding:10px;border-radius:4px;white-space:pre-wrap;font-size:12px;">' + 
+                                            code.replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</pre>';
+                                        el.setAttribute('data-processed', 'true');
+                                    });
+                                } else {
+                                    if (code) {
+                                        el.innerHTML = '<pre style="color:#d4d4d4;background:#252525;padding:10px;border-radius:4px;white-space:pre-wrap;font-size:12px;">' + 
+                                            code.replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</pre>';
+                                    }
+                                    el.setAttribute('data-processed', 'true');
+                                }
+                            });
                         }
-                    } catch (e) {
-                        console.log('Mermaid render error:', e);
-                    }
+                    } catch (e) {}
                 }
                 
                 // If user was at/near bottom, scroll to bottom to show new content
@@ -368,10 +384,29 @@ class MarkdownViewer(private val project: Project? = null) {
     private fun scrollToBottom() {
         browser?.cefBrowser?.executeJavaScript(
             """
-            // Render any new mermaid diagrams
-            if (typeof mermaid !== 'undefined') {
+            // Render any new mermaid diagrams using Mermaid v10 API - silent error handling with validation
+            if (typeof mermaid !== 'undefined' && typeof isMermaidCode === 'function') {
                 try {
-                    mermaid.init(undefined, document.querySelectorAll('.mermaid:not([data-processed="true"])'));
+                    var mermaidEls = document.querySelectorAll('.mermaid:not([data-processed])');
+                    mermaidEls.forEach(function(el, index) {
+                        var code = el.textContent.trim();
+                        if (code && isMermaidCode(code)) {
+                            mermaid.render('mermaid-scroll-' + Date.now() + '-' + index, code).then(function(result) {
+                                el.innerHTML = result.svg;
+                                el.setAttribute('data-processed', 'true');
+                            }).catch(function(err) {
+                                el.innerHTML = '<pre style="color:#d4d4d4;background:#252525;padding:10px;border-radius:4px;white-space:pre-wrap;font-size:12px;">' + 
+                                    code.replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</pre>';
+                                el.setAttribute('data-processed', 'true');
+                            });
+                        } else {
+                            if (code) {
+                                el.innerHTML = '<pre style="color:#d4d4d4;background:#252525;padding:10px;border-radius:4px;white-space:pre-wrap;font-size:12px;">' + 
+                                    code.replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</pre>';
+                            }
+                            el.setAttribute('data-processed', 'true');
+                        }
+                    });
                 } catch (e) {}
             }
             // Scroll to bottom
@@ -657,9 +692,40 @@ class MarkdownViewer(private val project: Project? = null) {
     <!-- Mermaid.js for diagram rendering -->
     <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
     <script>
-        // Initialize Mermaid with dark theme
+        // Suppress all mermaid console errors and warnings
+        (function() {
+            var originalConsoleError = console.error;
+            var originalConsoleWarn = console.warn;
+            var originalConsoleLog = console.log;
+            console.error = function() {
+                var args = Array.from(arguments).join(' ');
+                if (args.indexOf('mermaid') !== -1 || args.indexOf('Syntax error') !== -1 || args.indexOf('Parse error') !== -1) {
+                    return; // Silently ignore mermaid errors
+                }
+                originalConsoleError.apply(console, arguments);
+            };
+            console.warn = function() {
+                var args = Array.from(arguments).join(' ');
+                if (args.indexOf('mermaid') !== -1 || args.indexOf('Syntax error') !== -1) {
+                    return; // Silently ignore mermaid warnings
+                }
+                originalConsoleWarn.apply(console, arguments);
+            };
+            console.log = function() {
+                var args = Array.from(arguments).join(' ');
+                if (args.indexOf('Syntax error in text') !== -1 || args.indexOf('mermaid') !== -1) {
+                    return; // Silently ignore mermaid logs
+                }
+                originalConsoleLog.apply(console, arguments);
+            };
+        })();
+        
+        // Initialize Mermaid with dark theme - startOnLoad disabled for manual control
         mermaid.initialize({
-            startOnLoad: true,
+            startOnLoad: false,
+            suppressErrorRendering: true,
+            logLevel: 'fatal',
+            securityLevel: 'loose',
             theme: 'dark',
             themeVariables: {
                 primaryColor: '#2d5a7b',
@@ -719,31 +785,49 @@ class MarkdownViewer(private val project: Project? = null) {
                 boxTextMargin: 5,
                 noteMargin: 10,
                 messageMargin: 35
-            },
-            securityLevel: 'loose'
+            }
         });
         
-        // Re-render mermaid diagrams after content update with error handling
+        // Validate mermaid syntax before rendering
+        function isMermaidCode(code) {
+            if (!code || code.length < 10) return false;
+            var validStarts = ['flowchart', 'graph', 'sequenceDiagram', 'classDiagram', 'stateDiagram', 'erDiagram', 'gantt', 'pie', 'gitGraph', 'journey', 'mindmap', 'timeline', 'C4Context', 'sankey', 'block'];
+            var trimmed = code.trim().toLowerCase();
+            for (var i = 0; i < validStarts.length; i++) {
+                if (trimmed.startsWith(validStarts[i].toLowerCase())) return true;
+            }
+            // Also check for subgraph or class definitions that might come first
+            if (trimmed.startsWith('subgraph') || trimmed.startsWith('%%')) return true;
+            return false;
+        }
+        
+        // Re-render mermaid diagrams after content update with error handling - silent mode
         function renderMermaid() {
             var mermaidEls = document.querySelectorAll('.mermaid:not([data-processed])');
             mermaidEls.forEach(function(el, index) {
                 try {
                     var code = el.textContent.trim();
-                    if (code) {
+                    // Only render if it looks like valid mermaid syntax
+                    if (code && isMermaidCode(code)) {
                         mermaid.render('mermaid-svg-' + Date.now() + '-' + index, code).then(function(result) {
                             el.innerHTML = result.svg;
                             el.setAttribute('data-processed', 'true');
                         }).catch(function(err) {
-                            console.log('Mermaid render error:', err);
-                            // Show fallback with the raw diagram code
-                            el.innerHTML = '<div style=\"color:#cca700;padding:10px;border:1px solid #3c3c3c;border-radius:4px;\">' +
-                                '<strong>⚠️ Diagram Preview</strong><br><pre style=\"color:#d4d4d4;font-size:12px;white-space:pre-wrap;margin-top:8px;\">' + 
-                                code.replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</pre></div>';
+                            // Silently fail - just mark as processed and show code as-is in a pre block
+                            el.innerHTML = '<pre style="color:#d4d4d4;background:#252525;padding:10px;border-radius:4px;white-space:pre-wrap;font-size:12px;">' + 
+                                code.replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</pre>';
                             el.setAttribute('data-processed', 'true');
                         });
+                    } else {
+                        // Not valid mermaid - show as pre block
+                        if (code) {
+                            el.innerHTML = '<pre style="color:#d4d4d4;background:#252525;padding:10px;border-radius:4px;white-space:pre-wrap;font-size:12px;">' + 
+                                code.replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</pre>';
+                        }
+                        el.setAttribute('data-processed', 'true');
                     }
                 } catch (e) {
-                    console.log('Mermaid init error:', e);
+                    el.setAttribute('data-processed', 'true'); // Silently mark as processed
                 }
             });
         }
@@ -772,18 +856,34 @@ class MarkdownViewer(private val project: Project? = null) {
         
         var html = markdown
         
-        // First, extract and preserve mermaid blocks before escaping HTML
-        // We need to handle mermaid specially because it needs the raw content
+        // First, extract and preserve ALL code blocks before any processing
+        val codeBlocks = mutableListOf<Pair<String, String>>() // language, content
         val mermaidBlocks = mutableListOf<String>()
-        html = html.replace(Regex("```mermaid\\s*\\n([\\s\\S]*?)\\n```", RegexOption.IGNORE_CASE)) { match ->
+        
+        // Extract mermaid blocks first (flexible whitespace handling)
+        html = html.replace(Regex("```mermaid\\s*([\\s\\S]*?)```", RegexOption.IGNORE_CASE)) { match ->
             val mermaidContent = match.groupValues[1].trim()
-            // Sanitize mermaid content to prevent syntax errors
             val sanitizedMermaid = sanitizeMermaidContent(mermaidContent)
             mermaidBlocks.add(sanitizedMermaid)
             "%%MERMAID_PLACEHOLDER_${mermaidBlocks.size - 1}%%"
         }
         
-        // Escape HTML to prevent XSS
+        // Extract code blocks with language (flexible - handles with or without newlines)
+        html = html.replace(Regex("```(\\w+)\\s*([\\s\\S]*?)```")) { match ->
+            val lang = match.groupValues[1]
+            val code = match.groupValues[2].trimStart('\n', '\r').trimEnd('\n', '\r')
+            codeBlocks.add(Pair(lang, code))
+            "%%CODE_PLACEHOLDER_${codeBlocks.size - 1}%%"
+        }
+        
+        // Extract code blocks without language (including ASCII art) - flexible whitespace
+        html = html.replace(Regex("```\\s*([\\s\\S]*?)```")) { match ->
+            val code = match.groupValues[1].trimStart('\n', '\r').trimEnd('\n', '\r')
+            codeBlocks.add(Pair("", code))
+            "%%CODE_PLACEHOLDER_${codeBlocks.size - 1}%%"
+        }
+        
+        // Now escape HTML to prevent XSS (code blocks are protected)
         html = html.replace("&", "&amp;")
             .replace("<", "&lt;")
             .replace(">", "&gt;")
@@ -796,19 +896,29 @@ class MarkdownViewer(private val project: Project? = null) {
             )
         }
         
-        // Code blocks with language (but not mermaid, already handled)
-        html = html.replace(Regex("```(\\w*)\\s*\\n([\\s\\S]*?)\\n```")) { match ->
-            val code = match.groupValues[2]
-            "<pre><code>$code</code></pre>"
-        }
-        
-        // Code blocks without language
-        html = html.replace(Regex("```\\s*\\n([\\s\\S]*?)\\n```")) { match ->
-            "<pre><code>${match.groupValues[1]}</code></pre>"
+        // Restore code blocks with proper escaping inside
+        for ((index, codeBlock) in codeBlocks.withIndex()) {
+            val (lang, code) = codeBlock
+            // Escape HTML entities inside the code block
+            val escapedCode = code
+                .replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+            val langClass = if (lang.isNotEmpty()) " class=\"language-$lang\"" else ""
+            html = html.replace(
+                "%%CODE_PLACEHOLDER_$index%%",
+                "<pre><code$langClass>$escapedCode</code></pre>"
+            )
         }
         
         // Inline code
-        html = html.replace(Regex("`([^`]+)`"), "<code>$1</code>")
+        html = html.replace(Regex("`([^`]+)`")) { match ->
+            val code = match.groupValues[1]
+                .replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+            "<code>$code</code>"
+        }
         
         // Headers
         html = html.replace(Regex("^#### (.+)$", RegexOption.MULTILINE), "<h4>$1</h4>")
@@ -1084,10 +1194,29 @@ class ReviewPopupDialog(
                             var contentEl = document.getElementById('content-container');
                             if (contentEl) contentEl.innerHTML = '$escapedContent';
                             
-                            if (typeof mermaid !== 'undefined') {
+                            // Re-render mermaid diagrams using Mermaid v10 API - silent error handling with validation
+                            if (typeof mermaid !== 'undefined' && typeof isMermaidCode === 'function') {
                                 try {
-                                    var mermaidEls = document.querySelectorAll('.mermaid:not([data-processed="true"])');
-                                    if (mermaidEls.length > 0) mermaid.init(undefined, mermaidEls);
+                                    var mermaidEls = document.querySelectorAll('.mermaid:not([data-processed])');
+                                    mermaidEls.forEach(function(el, index) {
+                                        var code = el.textContent.trim();
+                                        if (code && isMermaidCode(code)) {
+                                            mermaid.render('mermaid-popup-' + Date.now() + '-' + index, code).then(function(result) {
+                                                el.innerHTML = result.svg;
+                                                el.setAttribute('data-processed', 'true');
+                                            }).catch(function(err) {
+                                                el.innerHTML = '<pre style="color:#d4d4d4;background:#252525;padding:10px;border-radius:4px;white-space:pre-wrap;font-size:12px;">' + 
+                                                    code.replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</pre>';
+                                                el.setAttribute('data-processed', 'true');
+                                            });
+                                        } else {
+                                            if (code) {
+                                                el.innerHTML = '<pre style="color:#d4d4d4;background:#252525;padding:10px;border-radius:4px;white-space:pre-wrap;font-size:12px;">' + 
+                                                    code.replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</pre>';
+                                            }
+                                            el.setAttribute('data-processed', 'true');
+                                        }
+                                    });
                                 } catch (e) {}
                             }
                             

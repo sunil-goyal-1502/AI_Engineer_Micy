@@ -270,11 +270,16 @@ CRITICAL: Include exact file paths and line numbers. Every issue MUST have a [IS
 ## Files to Review (with line numbers):
 $filesContext
 
+**REVIEW GUIDANCE**: 
+- If lines are marked with '+', these are the CHANGED LINES - prioritize reviewing these
+- If no '+' markers are present, review the entire file content
+- Always consider how changes may impact surrounding code
+
 Find all bugs, logic errors, code quality issues, and performance problems.
 
 IMPORTANT - For EVERY issue you find:
 1. Explain the problem clearly
-2. Show the exact file and line number  
+2. Show the exact file and line number
 3. **ALWAYS provide the ACTUAL FIXED CODE in SUGGESTED_CODE** - not just a description!
    - Show the complete corrected code snippet
    - Include enough context (surrounding lines) for the fix to be clear
@@ -325,6 +330,11 @@ For security issues, ALWAYS fill in SFI_PILLAR and SFI_PRINCIPLE (never use NONE
 
 ## Files to Review (with line numbers):
 $filesContext
+
+**REVIEW GUIDANCE**: 
+- If lines are marked with '+', these are the CHANGED LINES - prioritize security review on these
+- If no '+' markers are present, review the entire file content for security issues
+- Always consider how changes may introduce or expose security vulnerabilities
 
 Find ALL security vulnerabilities and map each to Microsoft SFI pillars/principles.
 
@@ -392,9 +402,14 @@ SUGGESTED_CODE:
 ## Files to Analyze (with line numbers):
 $filesContext
 
+**REVIEW GUIDANCE**: 
+- If lines are marked with '+', these are the CHANGED LINES - prioritize finding duplicates in these
+- If no '+' markers are present, analyze the entire file for duplications
+- Check if code duplicates existing patterns in the same or other files
+
 Find ALL code duplications:
-1. Within-file duplicates
-2. Cross-file duplicates  
+1. Within-file duplicates (repeated code blocks)
+2. Cross-file duplicates (similar code across different files)
 3. Near-duplicates (similar with minor variations)
 
 IMPORTANT - For EACH duplicate you find:
@@ -452,6 +467,11 @@ SUGGESTED_CODE:
 
 ## Files to Analyze (with line numbers):
 $filesContext
+
+**REVIEW GUIDANCE**: 
+- If lines are marked with '+', these are the CHANGED LINES - prioritize testing these
+- If no '+' markers are present, analyze all functions/methods for test coverage
+- Focus on testable public functions, methods, and classes
 
 For each file that needs tests:
 1. Identify testable functions/methods/classes
