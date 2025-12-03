@@ -52,7 +52,7 @@ class SemanticKernelService {
     }
     
     /**
-     * Log raw LLM output to debug file
+     * Log raw LLM output to debug file - NO TRUNCATION
      */
     private fun logLLMOutput(agentName: String, prompt: String, response: String?) {
         try {
@@ -62,18 +62,18 @@ class SemanticKernelService {
                 appendLine("[$timestamp] AGENT: $agentName")
                 appendLine("=" .repeat(80))
                 appendLine()
-                appendLine("--- PROMPT (first 500 chars) ---")
-                appendLine(prompt.take(500))
-                if (prompt.length > 500) appendLine("... [truncated, total ${prompt.length} chars]")
+                appendLine("--- FULL PROMPT (${prompt.length} chars) ---")
+                appendLine(prompt)
                 appendLine()
-                appendLine("--- RAW LLM RESPONSE ---")
+                appendLine("--- FULL RAW LLM RESPONSE (${response?.length ?: 0} chars) ---")
                 appendLine(response ?: "[NULL RESPONSE]")
                 appendLine()
-                appendLine("--- RESPONSE LENGTH: ${response?.length ?: 0} chars ---")
+                appendLine("--- END OF $agentName ---")
+                appendLine()
                 appendLine()
             }
             debugLogFile.appendText(logEntry)
-            logger.info("Logged LLM output for $agentName (${response?.length ?: 0} chars) to ${debugLogFile.absolutePath}")
+            logger.info("Logged LLM output for $agentName (prompt: ${prompt.length} chars, response: ${response?.length ?: 0} chars) to ${debugLogFile.absolutePath}")
         } catch (e: Exception) {
             logger.warn("Failed to log LLM output: ${e.message}")
         }
@@ -993,8 +993,8 @@ Now analyze the PR files and generate both diagrams with proper highlighting of 
             
             val result = callChatCompletion("You are a software architect analyzing code structure.", flowPrompt)
             
-            // LOG RAW LLM OUTPUT FOR DEBUGGING
-            logLLMOutput("Call Flow Diagram", flowPrompt.take(1000), result)
+            // LOG RAW LLM OUTPUT FOR DEBUGGING - FULL PROMPT
+            logLLMOutput("Call Flow Diagram", flowPrompt, result)
             
             if (result != null) {
                 // Check if AI determined there's no meaningful flow
