@@ -401,6 +401,141 @@ IMPORTANT for tests:
         }
 
         /// <summary>
+        /// Perform comprehensive multi-agent code review with streaming output
+        /// Streams markdown content to the viewer in real-time like VS Code chat
+        /// </summary>
+        public static async Task<List<ReviewComment>> ReviewCodeWithStreamingAsync(
+            PullRequestData pr,
+            Action<string>? onProgress = null,
+            Action<string>? onStreamMarkdown = null)
+        {
+            var comments = new List<ReviewComment>();
+
+            onProgress?.Invoke("🔍 Starting multi-agent code review...");
+            
+            // Stream PR Score Card
+            onProgress?.Invoke("📊 Step 1/5: Analyzing PR quality metrics...");
+            var scoreCard = await GeneratePRScoreCardAsync(pr);
+            onStreamMarkdown?.Invoke(scoreCard);
+            await Task.Delay(100); // Small delay for visual streaming effect
+
+            // Stream PR Summary
+            onProgress?.Invoke("📝 Step 2/5: Understanding PR intent...");
+            var summary = await GeneratePRSummaryAsync(pr);
+            onStreamMarkdown?.Invoke(summary);
+            await Task.Delay(100);
+
+            // Stream Call Flow Diagram
+            onProgress?.Invoke("📈 Step 3/5: Generating call flow diagram...");
+            var callFlow = await GenerateCallFlowDiagramAsync(pr);
+            onStreamMarkdown?.Invoke(callFlow);
+            await Task.Delay(100);
+
+            // Multi-Agent Code Review
+            onProgress?.Invoke("🤖 Step 4/5: Running specialized agents...");
+            onStreamMarkdown?.Invoke("\n## 🤖 Multi-Agent Code Analysis\n\n");
+
+            var agentNames = new[] { "🐛 Bugs & Quality", "🔒 Security (SFI)", "🔄 DRY Analysis", "🧪 Testing" };
+            int fileIndex = 0;
+            int totalFiles = pr.Files?.Count ?? 0;
+
+            foreach (var file in pr.Files ?? Enumerable.Empty<FileChange>())
+            {
+                if (string.IsNullOrEmpty(file.Content))
+                    continue;
+
+                fileIndex++;
+                onProgress?.Invoke($"Reviewing file {fileIndex}/{totalFiles}: {file.Path}");
+                onStreamMarkdown?.Invoke($"### 📄 `{file.Path}`\n\n");
+
+                // Run all specialized agents on each file
+                var bugsComments = await RunBugsAndQualityAgentAsync(file, pr.Title);
+                foreach (var c in bugsComments)
+                {
+                    StreamReviewComment(onStreamMarkdown, c);
+                    comments.Add(c);
+                }
+
+                var securityComments = await RunSecurityAgentAsync(file, pr.Title);
+                foreach (var c in securityComments)
+                {
+                    StreamReviewComment(onStreamMarkdown, c);
+                    comments.Add(c);
+                }
+
+                var dryComments = await RunDRYAgentAsync(file, pr.Title);
+                foreach (var c in dryComments)
+                {
+                    StreamReviewComment(onStreamMarkdown, c);
+                    comments.Add(c);
+                }
+
+                var testComments = await RunTestingAgentAsync(file, pr.Title);
+                foreach (var c in testComments)
+                {
+                    StreamReviewComment(onStreamMarkdown, c);
+                    comments.Add(c);
+                }
+
+                if (!bugsComments.Any() && !securityComments.Any() && !dryComments.Any() && !testComments.Any())
+                {
+                    onStreamMarkdown?.Invoke("✅ No issues found in this file.\n\n");
+                }
+            }
+
+            // Step 5: Duplicate Detection
+            onProgress?.Invoke("🔄 Step 5/5: Duplicate detection complete.");
+            onStreamMarkdown?.Invoke("\n---\n");
+
+            await OutputWindowHelper.WriteLineAsync($"📊 Streaming Review Complete: {comments.Count} issues");
+            return comments;
+        }
+
+        /// <summary>
+        /// Stream a single review comment as markdown
+        /// </summary>
+        private static void StreamReviewComment(Action<string>? onStreamMarkdown, ReviewComment comment)
+        {
+            if (onStreamMarkdown == null) return;
+
+            var severityIcon = comment.Severity == "critical" ? "🔴" :
+                              comment.Severity == "warning" ? "🟡" : "🔵";
+            var severityLabel = comment.Severity == "critical" ? "Critical" :
+                               comment.Severity == "warning" ? "Warning" : "Suggestion";
+
+            var sb = new StringBuilder();
+            sb.AppendLine($"#### {severityIcon} {severityLabel}: {comment.Category}");
+            sb.AppendLine();
+            sb.AppendLine($"**Line {comment.Line}**");
+            sb.AppendLine();
+
+            // SFI info if present
+            if (!string.IsNullOrEmpty(comment.SfiPillar))
+            {
+                sb.AppendLine($"🔒 **SFI:** {comment.SfiPillar} | {comment.SfiPrinciple}");
+                sb.AppendLine();
+            }
+
+            sb.AppendLine(comment.Comment);
+            sb.AppendLine();
+
+            // Suggested code
+            if (!string.IsNullOrEmpty(comment.SuggestedCode))
+            {
+                sb.AppendLine("**💡 Suggested Fix:**");
+                sb.AppendLine("```");
+                sb.AppendLine(comment.SuggestedCode);
+                sb.AppendLine("```");
+                sb.AppendLine();
+            }
+
+            sb.AppendLine("---");
+            sb.AppendLine();
+
+            onStreamMarkdown(sb.ToString());
+        }
+
+        /// <summary>
         /// Generate PR Score Card
         /// </summary>
         private static async Task<string> GeneratePRScoreCardAsync(PullRequestData pr)

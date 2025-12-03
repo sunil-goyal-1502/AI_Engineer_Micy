@@ -1,0 +1,54 @@
+<UserControl x:Class="MicyVS.ToolWindows.MarkdownStreamViewer"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:vsshell="clr-namespace:Microsoft.VisualStudio.Shell;assembly=Microsoft.VisualStudio.Shell.15.0"
+             Background="{DynamicResource {x:Static vsshell:VsBrushes.ToolWindowBackgroundKey}}"
+             mc:Ignorable="d"
+             d:DesignHeight="600" d:DesignWidth="500">
+    
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Progress Header -->
+        <Border Grid.Row="0" x:Name="progressHeader" Visibility="Collapsed"
+                Background="#0078D4" Padding="10,8">
+            <StackPanel Orientation="Horizontal">
+                <TextBlock x:Name="txtProgressIcon" Text="⏳" FontSize="16" VerticalAlignment="Center"/>
+                <TextBlock x:Name="txtProgressText" Text="Processing..." 
+                           Foreground="White" FontWeight="SemiBold" 
+                           Margin="8,0,0,0" VerticalAlignment="Center"/>
+            </StackPanel>
+        </Border>
+
+        <!-- WebBrowser for Markdown Rendering -->
+        <WebBrowser Grid.Row="1" x:Name="webBrowser" Navigating="WebBrowser_Navigating"/>
+
+        <!-- Action Footer -->
+        <Border Grid.Row="2" x:Name="actionFooter" Visibility="Collapsed"
+                BorderBrush="{DynamicResource {x:Static vsshell:VsBrushes.PanelBorderKey}}"
+                BorderThickness="0,1,0,0" Padding="10,8">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                
+                <StackPanel Grid.Column="0" Orientation="Horizontal">
+                    <Button x:Name="btnPostComments" Content="📤 Post All Comments" 
+                            Padding="12,6" Click="BtnPostComments_Click"/>
+                    <Button x:Name="btnCopyMarkdown" Content="📋 Copy" 
+                            Padding="12,6" Margin="8,0,0,0" Click="BtnCopyMarkdown_Click"/>
+                </StackPanel>
+                
+                <Button Grid.Column="1" x:Name="btnClose" Content="✕ Close" 
+                        Padding="12,6" Click="BtnClose_Click"/>
+            </Grid>
+        </Border>
+    </Grid>
+</UserControl>

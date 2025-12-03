@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -81,22 +82,95 @@ namespace MicyVS.ToolWindows
 
                 try
                 {
+                    // Open the dedicated streaming review window (larger, floating)
+                    var window = await MicyPackage.Instance?.ShowToolWindowAsync(
+                        typeof(StreamingReviewWindow), 
+                        0, 
+                        true, 
+                        MicyPackage.Instance.DisposalToken) as StreamingReviewWindow;
+
+                    if (window?.Viewer == null)
+                    {
+                        txtStatus.Text = "❌ Could not open review window.";
+                        return;
+                    }
+
+                    var streamViewer = window.Viewer;
+                    streamViewer.Clear();
+
+                    // Start streaming output
+                    streamViewer.ShowProgress("Fetching PR details...", "📥");
+                    streamViewer.AppendHeading("🤖 AI Code Review by Micy");
+                    streamViewer.AppendLine();
+
                     var pr = await AzureDevOpsService.FetchPullRequestAsync(prUrl);
 
                     if (pr == null)
                     {
-                        txtStatus.Text = "❌ Could not fetch PR details. Please check the URL and your credentials.";
+                        streamViewer.HideProgress();
+                        streamViewer.AppendLine("❌ **Could not fetch PR details.** Please check the URL and your credentials.");
+                        txtStatus.Text = "❌ Could not fetch PR details.";
                         return;
                     }
 
-                    txtStatus.Text = $"✅ Loaded PR #{pr.Id}: {pr.Title}\n\nAnalyzing code changes...";
+                    // Stream PR info
+                    streamViewer.AppendLine($"**PR #{pr.Id}:** {pr.Title}");
+                    streamViewer.AppendLine($"**Author:** {pr.Author}");
+                    streamViewer.AppendLine($"**Files:** {pr.Files?.Count ?? 0} changed");
+                    streamViewer.AppendLine();
+                    streamViewer.AppendHorizontalRule();
 
-                    var comments = await SemanticKernelService.ReviewCodeAsync(pr);
+                    txtStatus.Text = $"✅ Loaded PR #{pr.Id}: {pr.Title}";
 
-                    var reviewWindow = new MicyReviewWindowControl();
-                    reviewWindow.SetReviewData(pr, comments);
+                    // Run multi-agent review with streaming
+                    streamViewer.ShowProgress("Running multi-agent code review...", "🤖");
                     
-                    OpenReviewWindow(reviewWindow);
+                    // Use streaming review
+                    var comments = await SemanticKernelService.ReviewCodeWithStreamingAsync(
+                        pr,
+                        (message) =>
+                        {
+                            streamViewer.Dispatcher.Invoke(() =>
+                            {
+                                streamViewer.ShowProgress(message, "🔍");
+                            });
+                        },
+                        (markdown) =>
+                        {
+                            streamViewer.Dispatcher.Invoke(() =>
+                            {
+                                streamViewer.AppendMarkdown(markdown);
+                            });
+                        });
+
+                    // Update context with results
+                    streamViewer.SetContext(pr, comments, null);
+
+                    // Show summary
+                    streamViewer.HideProgress();
+                    streamViewer.AppendHorizontalRule();
+                    streamViewer.AppendHeading("📊 Review Summary", 2);
+                    streamViewer.AppendLine();
+
+                    var criticalCount = comments.FindAll(c => c.Severity == "critical").Count;
+                    var warningCount = comments.FindAll(c => c.Severity == "warning").Count;
+                    var suggestionCount = comments.FindAll(c => c.Severity == "suggestion").Count;
+
+                    streamViewer.AppendTable(
+                        new[] { "Severity", "Count" },
+                        new System.Collections.Generic.List<string[]>
+                        {
+                            new[] { "🔴 Critical", criticalCount.ToString() },
+                            new[] { "🟡 Warning", warningCount.ToString() },
+                            new[] { "🔵 Suggestion", suggestionCount.ToString() },
+                            new[] { "**Total**", $"**{comments.Count}**" }
+                        });
+
+                    streamViewer.AppendLine();
+                    streamViewer.AppendLine("✅ **Review complete!** You can now post comments to the PR or copy the markdown.");
+                    streamViewer.ShowActions();
+
+                    txtStatus.Text = $"✅ Review complete: {comments.Count} findings.";
                 }
                 catch (Exception ex)
                 {

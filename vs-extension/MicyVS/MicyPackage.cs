@@ -21,6 +21,7 @@ namespace MicyVS
     [ProvideMenuResource("Menus.ctmenu", 1)]
     [ProvideToolWindow(typeof(MicyToolWindow), Style = VsDockStyle.Tabbed, Window = "3ae79031-e1bc-11d0-8f78-00a0c9110057")]
     [ProvideToolWindow(typeof(ReviewResultsWindow), Style = VsDockStyle.Tabbed, Window = "34E76E81-EE4A-11D0-AE2E-00A0C90FFFC3")]
+    [ProvideToolWindow(typeof(StreamingReviewWindow), Style = VsDockStyle.Float, Window = "34E76E81-EE4A-11D0-AE2E-00A0C90FFFC3", Width = 800, Height = 600)]
     [ProvideOptionPage(typeof(MicyOptionsPage), "AI Engineer Micy", "General", 0, 0, true)]
     [ProvideAutoLoad(VSConstants.UICONTEXT.ShellInitialized_string, PackageAutoLoadFlags.BackgroundLoad)]
     public sealed class MicyPackage : AsyncPackage

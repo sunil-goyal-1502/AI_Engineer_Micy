@@ -29,4 +29,25 @@ namespace MicyVS.ToolWindows
             Content = new MicyReviewWindowControl();
         }
     }
+
+    /// <summary>
+    /// Streaming Review Window - Larger dedicated window for streaming markdown output
+    /// </summary>
+    [Guid("a1b2c3d4-e5f6-7890-abcd-ef1234567895")]
+    public class StreamingReviewWindow : ToolWindowPane
+    {
+        private MarkdownStreamViewer? _viewer;
+
+        public StreamingReviewWindow() : base(null)
+        {
+            Caption = "🤖 AI Code Review";
+            _viewer = new MarkdownStreamViewer();
+            Content = _viewer;
+        }
+
+        /// <summary>
+        /// Get the markdown viewer control
+        /// </summary>
+        public MarkdownStreamViewer? Viewer => _viewer;
+    }
 }
