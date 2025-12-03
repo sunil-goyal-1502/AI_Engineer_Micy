@@ -12,6 +12,9 @@ import com.micy.settings.MicySettings
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.concurrent.TimeUnit
 
 /**
@@ -23,6 +26,15 @@ class SemanticKernelService {
     
     private val logger = Logger.getInstance(SemanticKernelService::class.java)
     private val gson = Gson()
+    
+    // Debug log file for raw LLM output
+    private val debugLogFile: File by lazy {
+        val userHome = System.getProperty("user.home")
+        File(userHome, "micy_llm_debug.log").also { 
+            it.parentFile?.mkdirs()
+            logger.info("LLM debug log file: ${it.absolutePath}")
+        }
+    }
     
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(60, TimeUnit.SECONDS)
@@ -36,6 +48,34 @@ class SemanticKernelService {
         fun getInstance(): SemanticKernelService {
             return com.intellij.openapi.application.ApplicationManager.getApplication()
                 .getService(SemanticKernelService::class.java)
+        }
+    }
+    
+    /**
+     * Log raw LLM output to debug file
+     */
+    private fun logLLMOutput(agentName: String, prompt: String, response: String?) {
+        try {
+            val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(Date())
+            val logEntry = buildString {
+                appendLine("=" .repeat(80))
+                appendLine("[$timestamp] AGENT: $agentName")
+                appendLine("=" .repeat(80))
+                appendLine()
+                appendLine("--- PROMPT (first 500 chars) ---")
+                appendLine(prompt.take(500))
+                if (prompt.length > 500) appendLine("... [truncated, total ${prompt.length} chars]")
+                appendLine()
+                appendLine("--- RAW LLM RESPONSE ---")
+                appendLine(response ?: "[NULL RESPONSE]")
+                appendLine()
+                appendLine("--- RESPONSE LENGTH: ${response?.length ?: 0} chars ---")
+                appendLine()
+            }
+            debugLogFile.appendText(logEntry)
+            logger.info("Logged LLM output for $agentName (${response?.length ?: 0} chars) to ${debugLogFile.absolutePath}")
+        } catch (e: Exception) {
+            logger.warn("Failed to log LLM output: ${e.message}")
         }
     }
     
@@ -594,6 +634,9 @@ Be strict but fair in your scoring."""
 
             val result = callChatCompletion("You are an expert code quality analyst.", scorePrompt)
             
+            // LOG RAW LLM OUTPUT FOR DEBUGGING
+            logLLMOutput("PR Score Card", scorePrompt, result)
+            
             if (result != null) {
                 return parseAndRenderScoreCard(result)
             }
@@ -770,6 +813,10 @@ Format your response in clear markdown.
                 """.trimIndent()
                 
                 val result = callChatCompletion("You are an experienced code reviewer.", prompt)
+                
+                // LOG RAW LLM OUTPUT FOR DEBUGGING
+                logLLMOutput("PR Summary", prompt, result)
+                
                 if (result != null) {
                     sb.appendLine("### 🤖 AI-Generated Summary")
                     sb.appendLine()
@@ -945,6 +992,9 @@ flowchart TD
 Now analyze the PR files and generate both diagrams with proper highlighting of changes:"""
             
             val result = callChatCompletion("You are a software architect analyzing code structure.", flowPrompt)
+            
+            // LOG RAW LLM OUTPUT FOR DEBUGGING
+            logLLMOutput("Call Flow Diagram", flowPrompt.take(1000), result)
             
             if (result != null) {
                 // Check if AI determined there's no meaningful flow
@@ -1577,6 +1627,9 @@ $numberedContent
                 // NON-STREAMING: Get complete response first
                 val fullResponse = callChatCompletion(systemPrompt, userPrompt)
                 
+                // LOG RAW LLM OUTPUT FOR DEBUGGING
+                logLLMOutput("Bugs & Quality Agent", userPrompt, fullResponse)
+                
                 if (!fullResponse.isNullOrEmpty()) {
                     // Display the readable part (filter out REVIEW_DATA)
                     val displayContent = fullResponse.replace(Regex("<!-- REVIEW_DATA[\\s\\S]*?REVIEW_DATA -->"), "").trim()
@@ -1628,6 +1681,9 @@ $numberedContent
                 // NON-STREAMING: Get complete response first
                 val fullResponse = callChatCompletion(systemPrompt, userPrompt)
                 
+                // LOG RAW LLM OUTPUT FOR DEBUGGING
+                logLLMOutput("Security Agent", userPrompt, fullResponse)
+                
                 if (!fullResponse.isNullOrEmpty()) {
                     // Display the readable part (filter out REVIEW_DATA)
                     val displayContent = fullResponse.replace(Regex("<!-- REVIEW_DATA[\\s\\S]*?REVIEW_DATA -->"), "").trim()
@@ -1678,6 +1734,9 @@ $numberedContent
                 
                 // NON-STREAMING: Get complete response first
                 val fullResponse = callChatCompletion(systemPrompt, userPrompt)
+                
+                // LOG RAW LLM OUTPUT FOR DEBUGGING
+                logLLMOutput("DRY Agent", userPrompt, fullResponse)
                 
                 if (!fullResponse.isNullOrEmpty()) {
                     // Display the readable part (filter out REVIEW_DATA)
@@ -1736,6 +1795,9 @@ $numberedContent
                 
                 // NON-STREAMING: Get complete response first
                 val fullResponse = callChatCompletion(systemPrompt, userPrompt)
+                
+                // LOG RAW LLM OUTPUT FOR DEBUGGING
+                logLLMOutput("Testing Agent", userPrompt, fullResponse)
                 
                 if (!fullResponse.isNullOrEmpty()) {
                     // Display the readable part (filter out REVIEW_DATA)
