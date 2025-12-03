@@ -877,7 +877,14 @@ class MarkdownViewer(private val project: Project? = null) {
         if (markdown.isBlank()) return ""
         
         // Filter out REVIEW_DATA blocks - these are for structured parsing, not display
+        // First, remove complete REVIEW_DATA blocks
         var html = markdown.replace(Regex("<!-- REVIEW_DATA[\\s\\S]*?REVIEW_DATA -->"), "")
+        
+        // Also remove incomplete REVIEW_DATA blocks (streaming case - block started but not ended yet)
+        // This prevents showing partial structured data during streaming
+        if (html.contains("<!-- REVIEW_DATA") && !html.contains("REVIEW_DATA -->")) {
+            html = html.substringBefore("<!-- REVIEW_DATA")
+        }
         
         // Detect and wrap unquoted ASCII diagrams - patterns like +---+ or |  | or -->
         // This runs BEFORE code block extraction to ensure ASCII art is properly wrapped
