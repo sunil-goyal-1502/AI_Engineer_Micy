@@ -671,6 +671,17 @@ class MarkdownViewer(private val project: Project? = null) {
             height: auto;
         }
         
+        /* Hide mermaid error elements */
+        .mermaid .error-icon,
+        .mermaid .error-text,
+        .mermaid[data-error],
+        .mermaid-error,
+        #d-mermaid-error,
+        [id^="mermaid-"] .error,
+        .error-container {
+            display: none !important;
+        }
+        
         /* Mermaid dark theme overrides */
         .mermaid .node rect,
         .mermaid .node circle,
@@ -801,6 +812,25 @@ class MarkdownViewer(private val project: Project? = null) {
             return false;
         }
         
+        // Pre-validate mermaid syntax to avoid parse errors
+        async function validateAndRenderMermaid(el, code, id) {
+            try {
+                // Use mermaid.parse to check syntax first (if available)
+                if (typeof mermaid.parse === 'function') {
+                    await mermaid.parse(code);
+                }
+                // If parse succeeds, render
+                var result = await mermaid.render(id, code);
+                el.innerHTML = result.svg;
+                el.setAttribute('data-processed', 'true');
+            } catch (err) {
+                // Silently show as code block
+                el.innerHTML = '<pre style="color:#d4d4d4;background:#252525;padding:10px;border-radius:4px;white-space:pre-wrap;font-size:12px;overflow-x:auto;">' + 
+                    code.replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</pre>';
+                el.setAttribute('data-processed', 'true');
+            }
+        }
+        
         // Re-render mermaid diagrams after content update with error handling - silent mode
         function renderMermaid() {
             var mermaidEls = document.querySelectorAll('.mermaid:not([data-processed])');
@@ -809,15 +839,7 @@ class MarkdownViewer(private val project: Project? = null) {
                     var code = el.textContent.trim();
                     // Only render if it looks like valid mermaid syntax
                     if (code && isMermaidCode(code)) {
-                        mermaid.render('mermaid-svg-' + Date.now() + '-' + index, code).then(function(result) {
-                            el.innerHTML = result.svg;
-                            el.setAttribute('data-processed', 'true');
-                        }).catch(function(err) {
-                            // Silently fail - just mark as processed and show code as-is in a pre block
-                            el.innerHTML = '<pre style="color:#d4d4d4;background:#252525;padding:10px;border-radius:4px;white-space:pre-wrap;font-size:12px;">' + 
-                                code.replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</pre>';
-                            el.setAttribute('data-processed', 'true');
-                        });
+                        validateAndRenderMermaid(el, code, 'mermaid-svg-' + Date.now() + '-' + index);
                     } else {
                         // Not valid mermaid - show as pre block
                         if (code) {
@@ -854,7 +876,8 @@ class MarkdownViewer(private val project: Project? = null) {
     private fun convertMarkdownToHtml(markdown: String): String {
         if (markdown.isBlank()) return ""
         
-        var html = markdown
+        // Filter out REVIEW_DATA blocks - these are for structured parsing, not display
+        var html = markdown.replace(Regex("<!-- REVIEW_DATA[\\s\\S]*?REVIEW_DATA -->"), "")
         
         // First, extract and preserve ALL code blocks before any processing
         val codeBlocks = mutableListOf<Pair<String, String>>() // language, content

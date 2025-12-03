@@ -227,8 +227,6 @@ class SemanticKernelService {
             .build()
         
         val fullResponse = StringBuilder()
-        val displayBuffer = StringBuilder()
-        var inReviewDataBlock = false
         
         return try {
             val response = httpClient.newCall(request).execute()
@@ -252,40 +250,8 @@ class SemanticKernelService {
                                 val content = delta?.get("content")?.asString
                                 if (!content.isNullOrEmpty()) {
                                     fullResponse.append(content)
-                                    displayBuffer.append(content)
-                                    
-                                    // Check for REVIEW_DATA start
-                                    val bufferStr = displayBuffer.toString()
-                                    
-                                    // Detect entering REVIEW_DATA block
-                                    if (!inReviewDataBlock && bufferStr.contains("<!-- REVIEW_DATA")) {
-                                        inReviewDataBlock = true
-                                        // Output everything before the REVIEW_DATA marker
-                                        val beforeMarker = bufferStr.substringBefore("<!-- REVIEW_DATA")
-                                        if (beforeMarker.isNotEmpty()) {
-                                            onDisplayChunk(beforeMarker)
-                                        }
-                                        displayBuffer.clear()
-                                        displayBuffer.append(bufferStr.substringAfter("<!-- REVIEW_DATA"))
-                                    } else if (!inReviewDataBlock) {
-                                        // Not in REVIEW_DATA block, output normally
-                                        // But keep a small buffer in case we're about to hit "<!--"
-                                        if (bufferStr.length > 15 && !bufferStr.endsWith("<") && 
-                                            !bufferStr.endsWith("<!") && !bufferStr.endsWith("<!-") && 
-                                            !bufferStr.endsWith("<!--")) {
-                                            // Safe to output
-                                            val toOutput = bufferStr.dropLast(15)
-                                            onDisplayChunk(toOutput)
-                                            displayBuffer.clear()
-                                            displayBuffer.append(bufferStr.takeLast(15))
-                                        }
-                                    }
-                                    
-                                    // Detect exiting REVIEW_DATA block
-                                    if (inReviewDataBlock && bufferStr.contains("REVIEW_DATA -->")) {
-                                        inReviewDataBlock = false
-                                        displayBuffer.clear()
-                                    }
+                                    // Stream chunk directly - don't buffer
+                                    onDisplayChunk(content)
                                 }
                             }
                         } catch (e: Exception) {
@@ -295,14 +261,7 @@ class SemanticKernelService {
                 }
             }
             
-            // Flush remaining display buffer if not in REVIEW_DATA
-            if (!inReviewDataBlock && displayBuffer.isNotEmpty()) {
-                val remaining = displayBuffer.toString()
-                if (!remaining.contains("<!-- REVIEW_DATA")) {
-                    onDisplayChunk(remaining)
-                }
-            }
-            
+            // Return full response - the filtering of REVIEW_DATA will happen in markdown rendering
             fullResponse.toString().ifEmpty { null }
         } catch (e: Exception) {
             logger.error("Azure OpenAI filtered streaming call error: ${e.message}", e)
@@ -376,8 +335,8 @@ class SemanticKernelService {
             onStreamMarkdown?.invoke("- [⚠️] Call flow diagram skipped\n")
         }
         
-        // Prepare files for review (limit to reasonable size like VS Code)
-        val filesToReview = pr.files.filter { !it.content.isNullOrEmpty() }.take(8)
+        // Prepare files for review (include all files with content for comprehensive review)
+        val filesToReview = pr.files.filter { !it.content.isNullOrEmpty() }
         
         onStreamMarkdown?.invoke("- [🔄] Running SK multi-agent code analysis...\n\n")
         onStreamMarkdown?.invoke("---\n\n")
@@ -1091,8 +1050,9 @@ Format your response in clear markdown.
         
         try {
             // Build context with change type information and highlight changed lines
+            // Include ALL files for comprehensive call flow analysis
             var filesContext = ""
-            for (file in filesWithContent.take(10)) {
+            for (file in filesWithContent) {
                 val changedLinesSet = file.changedLines?.toSet() ?: emptySet()
                 val hasChangedLines = changedLinesSet.isNotEmpty()
                 
@@ -1180,49 +1140,74 @@ IMPORTANT: If you cannot determine meaningful relationships between files (e.g.,
 Otherwise, generate BOTH diagrams below:
 
 ### ASCII DIAGRAM:
-Use ONLY basic ASCII characters: + - | --> <-- v ^
-Maximum width of 70 characters
-Rules:
-- Mark NEW files with [NEW] label
-- Mark MODIFIED files with [MOD] label  
-- Mark CHANGED methods/functions with an asterisk (*)
-- Show which calls were added/modified with "(new)" or "(mod)" annotations
 
-Example:
+CRITICAL: Use ONLY these basic ASCII characters - NO Unicode box-drawing characters:
+- Plus sign: +
+- Minus/dash: -
+- Pipe: |
+- Arrows: --> <-- 
+- Letters, numbers, brackets, parentheses
+
+DO NOT use Unicode characters like: ─ │ ┌ ┐ └ ┘ ├ ┤ ┬ ┴ ┼ ═ ║ etc.
+
+Maximum width: 70 characters
+
+Example format:
 ```
-+------------------+           +------------------+
-|  FileA.ts [MOD]  |           |  FileB.ts [NEW]  |
-+------------------+           +------------------+
-| + init()*        |---(new)-->| + process()      |
-| - validate()     |           | + transform()    |
-+------------------+           +------------------+
++----------------------+         +----------------------+
+|  FileA.cs [MOD]      |         |  FileB.cs [NEW]      |
++----------------------+         +----------------------+
+| + HandleJobAsync()*  |--mod--->| + GetEntitiesAsync() |
+| + ShouldExecute()    |         | + UpsertAsync()      |
++----------------------+         +----------------------+
+         |
+         | mod
+         v
++----------------------+
+|  FileC.cs [MOD]      |
++----------------------+
 ```
+
+Rules:
+- [NEW] = new file, [MOD] = modified file
+- Asterisk (*) after method name = changed method
+- Arrow labels: --new--> or --mod--> for new/modified calls
 
 ### MERMAID DIAGRAM:
-Generate a Mermaid flowchart showing the call flow.
 
+CRITICAL MERMAID SYNTAX RULES - Follow these EXACTLY to avoid parse errors:
+1. Start with: flowchart TD
+2. Define nodes FIRST, then edges
+3. Use simple node IDs: A, B, C, D, etc.
+4. Use double quotes for labels: A["Label text"]
+5. Use <br/> for line breaks in labels (NOT \n)
+6. Edge labels use |text| syntax: A -->|label| B
+7. classDef must come AFTER all nodes and edges
+8. class assignments must reference defined node IDs
+
+VALID EXAMPLE:
 ```mermaid
 flowchart TD
-    subgraph ModifiedFiles["Modified Files"]
-        A["FileName.ts\n*changedMethod()"]
-    end
-    subgraph NewFiles["New Files"]
-        B["NewFile.ts"]
-    end
-    A -->|"new call"| B
+    A["FileA.cs MOD"]
+    B["FileB.cs NEW"]
+    C["FileC.cs MOD"]
     
-    classDef newFile fill:#2ecc71,stroke:#27ae60,stroke-width:3px
-    classDef modFile fill:#f39c12,stroke:#e67e22,stroke-width:3px
-    classDef changedMethod stroke:#ff6b6b,stroke-width:2px,stroke-dasharray: 5 5
+    A -->|calls| B
+    A -->|calls| C
+    B -->|returns| A
+    
+    classDef newFile fill:#2ecc71,stroke:#27ae60
+    classDef modFile fill:#f39c12,stroke:#e67e22
+    
     class B newFile
-    class A modFile
+    class A,C modFile
 ```
 
-Use:
-- Green (#2ecc71) for NEW files
-- Orange (#f39c12) for MODIFIED files  
-- Dashed red border for changed methods
-- Label edges with "new call" or "modified" for changed relationships
+DO NOT:
+- Use special characters in node IDs
+- Use \n for newlines (use <br/> instead)
+- Put classDef before node definitions
+- Use undefined node IDs in class assignments
         """.trimIndent()
     }
     
