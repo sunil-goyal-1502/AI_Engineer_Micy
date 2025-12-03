@@ -9,6 +9,8 @@ import com.intellij.ui.jcef.JBCefBrowser
 import com.intellij.util.ui.JBUI
 import java.awt.*
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import javax.swing.*
 
 /**
@@ -20,6 +22,7 @@ import javax.swing.*
  * - "New Window" button to open in resizable dialog
  * - "Browser" button to open in system browser
  * - No JEditorPane fallback (which has bugs)
+ * - Throttled rendering to prevent UI hangs during streaming
  */
 class MarkdownViewer(private val project: Project? = null) {
     
@@ -30,6 +33,11 @@ class MarkdownViewer(private val project: Project? = null) {
     private var lastRenderedHtml: String = ""
     private var isJcefAvailable = false
     private var isInitialLoadComplete = false
+    
+    // Throttling for streaming updates - prevents UI hangs
+    private val lastRenderTime = AtomicLong(0)
+    private val renderPending = AtomicBoolean(false)
+    private val RENDER_THROTTLE_MS = 100L  // Max 10 renders per second during streaming
     
     // Track open popup dialogs for live updates
     private val openPopupDialogs = mutableListOf<ReviewPopupDialog>()
@@ -205,17 +213,51 @@ class MarkdownViewer(private val project: Project? = null) {
     
     fun hideProgress() {
         progressMessage = null
-        renderContent()
+        renderContentThrottled(forceImmediate = true)
     }
     
     fun clear() {
         contentBuilder.clear()
         progressMessage = null
         isInitialLoadComplete = false  // Reset so next render does full load
-        renderContent()
+        renderContentThrottled(forceImmediate = true)
+    }
+    
+    /**
+     * Throttled render to prevent UI hangs during streaming.
+     * During streaming, renders are limited to 10/second max.
+     * Force immediate render for user actions like clear/hide.
+     */
+    private fun renderContentThrottled(forceImmediate: Boolean = false) {
+        val now = System.currentTimeMillis()
+        val timeSinceLastRender = now - lastRenderTime.get()
+        
+        if (forceImmediate || timeSinceLastRender >= RENDER_THROTTLE_MS) {
+            // Render immediately
+            lastRenderTime.set(now)
+            renderPending.set(false)
+            doRender()
+        } else if (!renderPending.getAndSet(true)) {
+            // Schedule a delayed render
+            val delay = RENDER_THROTTLE_MS - timeSinceLastRender
+            Timer(delay.toInt()) {
+                renderPending.set(false)
+                lastRenderTime.set(System.currentTimeMillis())
+                doRender()
+            }.apply {
+                isRepeats = false
+                start()
+            }
+        }
+        // If render already pending, skip this update (will be included in pending render)
     }
     
     private fun renderContent() {
+        // Default to throttled rendering
+        renderContentThrottled(forceImmediate = false)
+    }
+    
+    private fun doRender() {
         val progressHtml = if (progressMessage != null) {
             """<div class="progress">$progressMessage</div>"""
         } else ""

@@ -1083,19 +1083,30 @@ Format your response in clear markdown.
             
             val flowPrompt = buildCallFlowPrompt(filesContext)
             
+            logger.info("Generating call flow diagram for ${filesWithContent.size} files...")
+            onStreamMarkdown?.invoke("*Analyzing ${filesWithContent.size} files for call flow...*\n\n")
+            
+            var hasOutput = false
+            
             // Use streaming API for character-by-character output
-            callChatCompletionStreaming(
+            val result = callChatCompletionStreaming(
                 "You are a software architect analyzing code structure.",
                 flowPrompt
             ) { chunk ->
+                hasOutput = true
                 onStreamMarkdown?.invoke(chunk)
             }
             
-            onStreamMarkdown?.invoke("\n\n")
-            logger.info("  ✅ Call flow diagram streamed")
+            if (result == null || !hasOutput) {
+                logger.warn("Call flow diagram: No response from AI")
+                onStreamMarkdown?.invoke("\n*AI did not return a response for call flow diagram.*\n")
+            } else {
+                onStreamMarkdown?.invoke("\n\n")
+                logger.info("  ✅ Call flow diagram streamed successfully")
+            }
         } catch (e: Exception) {
-            logger.warn("Call flow streaming failed: ${e.message}")
-            onStreamMarkdown?.invoke("*Call flow diagram generation failed*\n")
+            logger.warn("Call flow streaming failed: ${e.message}", e)
+            onStreamMarkdown?.invoke("*Call flow diagram generation failed: ${e.message}*\n")
         }
     }
     
