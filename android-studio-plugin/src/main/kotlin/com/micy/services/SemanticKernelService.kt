@@ -187,6 +187,130 @@ class SemanticKernelService {
     }
     
     /**
+     * Call Azure OpenAI with streaming, filtering out REVIEW_DATA blocks
+     * Shows clean output while still collecting full response for parsing
+     */
+    private fun callChatCompletionStreamingFiltered(
+        systemPrompt: String, 
+        userPrompt: String,
+        onDisplayChunk: (String) -> Unit
+    ): String? {
+        val settings = MicySettings.getInstance()
+        val apiKey = MicySettings.getAzureOpenAIKey()
+        
+        if (apiKey.isNullOrEmpty()) {
+            logger.warn("Azure OpenAI API key not configured")
+            return null
+        }
+        
+        val endpoint = settings.azureOpenAIEndpoint.trimEnd('/')
+        val deployment = settings.azureOpenAIDeployment
+        val apiVersion = settings.azureOpenAIApiVersion.ifEmpty { DEFAULT_API_VERSION }
+        
+        val url = "$endpoint/openai/deployments/$deployment/chat/completions?api-version=$apiVersion"
+        
+        val requestBody = mapOf(
+            "messages" to listOf(
+                mapOf("role" to "system", "content" to systemPrompt),
+                mapOf("role" to "user", "content" to userPrompt)
+            ),
+            "temperature" to 0.3,
+            "stream" to true
+        )
+        
+        val request = Request.Builder()
+            .url(url)
+            .header("api-key", apiKey)
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream")
+            .post(gson.toJson(requestBody).toRequestBody("application/json".toMediaType()))
+            .build()
+        
+        val fullResponse = StringBuilder()
+        val displayBuffer = StringBuilder()
+        var inReviewDataBlock = false
+        
+        return try {
+            val response = httpClient.newCall(request).execute()
+            if (!response.isSuccessful) {
+                logger.warn("Azure OpenAI streaming call failed: ${response.code} ${response.message}")
+                return null
+            }
+            
+            val reader = response.body?.source()?.inputStream()?.bufferedReader()
+            reader?.useLines { lines ->
+                for (line in lines) {
+                    if (line.startsWith("data: ")) {
+                        val data = line.removePrefix("data: ").trim()
+                        if (data == "[DONE]") break
+                        
+                        try {
+                            val json = JsonParser.parseString(data).asJsonObject
+                            val choices = json.getAsJsonArray("choices")
+                            if (choices != null && choices.size() > 0) {
+                                val delta = choices[0].asJsonObject.getAsJsonObject("delta")
+                                val content = delta?.get("content")?.asString
+                                if (!content.isNullOrEmpty()) {
+                                    fullResponse.append(content)
+                                    displayBuffer.append(content)
+                                    
+                                    // Check for REVIEW_DATA start
+                                    val bufferStr = displayBuffer.toString()
+                                    
+                                    // Detect entering REVIEW_DATA block
+                                    if (!inReviewDataBlock && bufferStr.contains("<!-- REVIEW_DATA")) {
+                                        inReviewDataBlock = true
+                                        // Output everything before the REVIEW_DATA marker
+                                        val beforeMarker = bufferStr.substringBefore("<!-- REVIEW_DATA")
+                                        if (beforeMarker.isNotEmpty()) {
+                                            onDisplayChunk(beforeMarker)
+                                        }
+                                        displayBuffer.clear()
+                                        displayBuffer.append(bufferStr.substringAfter("<!-- REVIEW_DATA"))
+                                    } else if (!inReviewDataBlock) {
+                                        // Not in REVIEW_DATA block, output normally
+                                        // But keep a small buffer in case we're about to hit "<!--"
+                                        if (bufferStr.length > 15 && !bufferStr.endsWith("<") && 
+                                            !bufferStr.endsWith("<!") && !bufferStr.endsWith("<!-") && 
+                                            !bufferStr.endsWith("<!--")) {
+                                            // Safe to output
+                                            val toOutput = bufferStr.dropLast(15)
+                                            onDisplayChunk(toOutput)
+                                            displayBuffer.clear()
+                                            displayBuffer.append(bufferStr.takeLast(15))
+                                        }
+                                    }
+                                    
+                                    // Detect exiting REVIEW_DATA block
+                                    if (inReviewDataBlock && bufferStr.contains("REVIEW_DATA -->")) {
+                                        inReviewDataBlock = false
+                                        displayBuffer.clear()
+                                    }
+                                }
+                            }
+                        } catch (e: Exception) {
+                            // Skip malformed JSON chunks
+                        }
+                    }
+                }
+            }
+            
+            // Flush remaining display buffer if not in REVIEW_DATA
+            if (!inReviewDataBlock && displayBuffer.isNotEmpty()) {
+                val remaining = displayBuffer.toString()
+                if (!remaining.contains("<!-- REVIEW_DATA")) {
+                    onDisplayChunk(remaining)
+                }
+            }
+            
+            fullResponse.toString().ifEmpty { null }
+        } catch (e: Exception) {
+            logger.error("Azure OpenAI filtered streaming call error: ${e.message}", e)
+            null
+        }
+    }
+    
+    /**
      * Test AI connection
      */
     fun testAIConnection(): Boolean {
@@ -1160,11 +1284,143 @@ Use green (#2ecc71) for NEW files, orange (#f39c12) for MODIFIED files.
     }
     
     // ============================================================
-    // STREAMING AGENT METHODS - Character-by-character output
+    // STREAMING AGENT METHODS - Formatted output with progress indication
     // ============================================================
     
     /**
-     * Bugs & Quality Agent with streaming - streams AI output character by character
+     * Strip REVIEW_DATA blocks and format [ISSUE] blocks for display
+     * Matches VS Code's stripReviewDataForDisplay() function
+     */
+    private fun formatOutputForDisplay(output: String): String {
+        var cleaned = output
+        
+        // Remove HTML comment markers (but keep content between them for parsing [ISSUE] blocks)
+        cleaned = cleaned.replace(Regex("<!--\\s*REVIEW_DATA\\s*", RegexOption.IGNORE_CASE), "")
+        cleaned = cleaned.replace(Regex("\\s*REVIEW_DATA\\s*-->", RegexOption.IGNORE_CASE), "")
+        
+        // Remove various headers the LLM might add
+        cleaned = cleaned.replace(Regex("#+\\s*Structured\\s*Data\\s*Section\\s*", RegexOption.IGNORE_CASE), "")
+        cleaned = cleaned.replace(Regex("\\*\\*Structured\\s*Data\\s*Section\\*\\*\\s*", RegexOption.IGNORE_CASE), "")
+        cleaned = cleaned.replace(Regex("Structured\\s*Data\\s*Section:?\\s*", RegexOption.IGNORE_CASE), "")
+        cleaned = cleaned.replace(Regex("#+\\s*Machine[- ]?Readable\\s*(Review\\s*)?Data\\s*", RegexOption.IGNORE_CASE), "")
+        cleaned = cleaned.replace(Regex("\\*\\*Machine[- ]?Readable\\s*(Review\\s*)?Data\\*\\*\\s*", RegexOption.IGNORE_CASE), "")
+        cleaned = cleaned.replace(Regex("Machine[- ]?Readable\\s*(Review\\s*)?Data:?\\s*", RegexOption.IGNORE_CASE), "")
+        cleaned = cleaned.replace(Regex("^#+\\s*REVIEW[_\\s]?DATA\\s*$", setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE)), "")
+        cleaned = cleaned.replace(Regex("^\\*\\*REVIEW[_\\s]?DATA\\*\\*\\s*$", setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE)), "")
+        
+        // Convert [ISSUE] blocks to readable markdown format
+        cleaned = formatIssueBlocksForDisplay(cleaned)
+        
+        // Clean up artifacts
+        cleaned = cleaned.replace(Regex("```\\s*```"), "")
+        cleaned = cleaned.replace(Regex("```\\n\\s*```"), "")
+        cleaned = cleaned.replace(Regex("\\n{3,}"), "\n\n")
+        
+        return cleaned.trim()
+    }
+    
+    /**
+     * Convert raw [ISSUE]...[/ISSUE] blocks into nicely formatted markdown
+     * Matches VS Code's formatIssueBlocksForDisplay() function
+     */
+    private fun formatIssueBlocksForDisplay(output: String): String {
+        val issueBlockRegex = Regex("\\[ISSUE\\]\\s*([\\s\\S]*?)\\s*\\[/ISSUE\\]", RegexOption.IGNORE_CASE)
+        
+        return issueBlockRegex.replace(output) { matchResult ->
+            val content = matchResult.groupValues[1]
+            
+            // Parse fields from the block
+            val file = Regex("FILE:\\s*(.+)", RegexOption.IGNORE_CASE).find(content)?.groupValues?.get(1)?.trim() ?: "Unknown file"
+            val line = Regex("LINE:\\s*(\\d+)", RegexOption.IGNORE_CASE).find(content)?.groupValues?.get(1)?.trim() ?: "?"
+            val severity = Regex("SEVERITY:\\s*(critical|warning|suggestion)", RegexOption.IGNORE_CASE).find(content)?.groupValues?.get(1)?.lowercase() ?: "suggestion"
+            val sfiPillar = Regex("SFI_PILLAR:\\s*(.+)", RegexOption.IGNORE_CASE).find(content)?.groupValues?.get(1)?.trim() ?: "NONE"
+            val sfiPrinciple = Regex("SFI_PRINCIPLE:\\s*(.+)", RegexOption.IGNORE_CASE).find(content)?.groupValues?.get(1)?.trim() ?: "NONE"
+            val comment = Regex("COMMENT:\\s*([\\s\\S]*?)(?=SUGGESTED_CODE:|$)", RegexOption.IGNORE_CASE).find(content)?.groupValues?.get(1)?.trim() ?: ""
+            var suggestedCode = Regex("SUGGESTED_CODE:\\s*([\\s\\S]*?)$", RegexOption.IGNORE_CASE).find(content)?.groupValues?.get(1)?.trim() ?: "NONE"
+            
+            // Detect language from file extension
+            val ext = file.substringAfterLast('.', "").lowercase()
+            val language = when (ext) {
+                "ts", "tsx" -> "typescript"
+                "js", "jsx" -> "javascript"
+                "cs" -> "csharp"
+                "py" -> "python"
+                "java" -> "java"
+                "kt" -> "kotlin"
+                "go" -> "go"
+                "rb" -> "ruby"
+                "php" -> "php"
+                "swift" -> "swift"
+                "rs" -> "rust"
+                "cpp", "c" -> "cpp"
+                "json" -> "json"
+                "yaml", "yml" -> "yaml"
+                "xml" -> "xml"
+                "html" -> "html"
+                "css" -> "css"
+                "sql" -> "sql"
+                "sh" -> "bash"
+                "ps1" -> "powershell"
+                else -> ""
+            }
+            
+            // Format severity with emoji
+            val severityEmoji = when (severity) {
+                "critical" -> "🔴"
+                "warning" -> "🟡"
+                else -> "🔵"
+            }
+            val severityLabel = severity.replaceFirstChar { it.uppercase() }
+            
+            // Get just the filename for cleaner display
+            val fileName = file.substringAfterLast('/')
+            
+            // Build formatted output
+            val sb = StringBuilder()
+            sb.appendLine()
+            sb.appendLine("#### $severityEmoji $severityLabel: `$fileName` (Line $line)")
+            sb.appendLine()
+            sb.appendLine("📁 **File:** `$file`")
+            sb.appendLine()
+            sb.appendLine(comment)
+            sb.appendLine()
+            
+            // Add SFI info if present
+            if ((sfiPillar.isNotEmpty() && sfiPillar.uppercase() != "NONE") || 
+                (sfiPrinciple.isNotEmpty() && sfiPrinciple.uppercase() != "NONE")) {
+                sb.appendLine("> 🔒 **Security (SFI)**")
+                if (sfiPillar.isNotEmpty() && sfiPillar.uppercase() != "NONE") {
+                    sb.appendLine("> - **Pillar:** $sfiPillar")
+                }
+                if (sfiPrinciple.isNotEmpty() && sfiPrinciple.uppercase() != "NONE") {
+                    sb.appendLine("> - **Principle:** $sfiPrinciple")
+                }
+                sb.appendLine()
+            }
+            
+            // Add suggested code if present with proper syntax highlighting
+            if (suggestedCode.isNotEmpty() && suggestedCode.uppercase() != "NONE") {
+                // Clean up the code - remove any leading/trailing markers
+                suggestedCode = suggestedCode.replace(Regex("^```[\\w]*\\n?", RegexOption.IGNORE_CASE), "")
+                    .replace(Regex("\\n?```$", RegexOption.IGNORE_CASE), "")
+                    .trim()
+                
+                sb.appendLine("✅ **Suggested Fix:**")
+                sb.appendLine()
+                sb.appendLine("```$language")
+                sb.appendLine(suggestedCode)
+                sb.appendLine("```")
+            }
+            
+            sb.appendLine()
+            sb.appendLine("---")
+            
+            sb.toString()
+        }
+    }
+    
+    /**
+     * Bugs & Quality Agent with streaming - streams progress, then shows formatted output
      */
     private fun runBugsAndQualityAgentStreaming(
         file: FileChange, 
@@ -1184,20 +1440,17 @@ Use green (#2ecc71) for NEW files, orange (#f39c12) for MODIFIED files.
                 val systemPrompt = AgentPrompts.getBugsAndQualitySystemPrompt()
                 val userPrompt = AgentPrompts.getBugsAndQualityUserPrompt(prTitle, filesContext)
                 
-                val fullResponse = StringBuilder()
-                
-                // Stream the AI response character by character
-                callChatCompletionStreaming(systemPrompt, userPrompt) { chunk ->
-                    fullResponse.append(chunk)
+                // Stream filtered content (hides REVIEW_DATA) while collecting full response
+                val fullResponse = callChatCompletionStreamingFiltered(systemPrompt, userPrompt) { chunk ->
                     onStreamMarkdown?.invoke(chunk)
                 }
                 
-                onStreamMarkdown?.invoke("\n\n")
-                
                 // Parse the full response for structured comments
-                if (fullResponse.isNotEmpty()) {
-                    comments.addAll(parseAIReviewResponse(fullResponse.toString(), file.path, "Bugs & Quality"))
+                if (!fullResponse.isNullOrEmpty()) {
+                    comments.addAll(parseAIReviewResponse(fullResponse, file.path, "Bugs & Quality"))
                 }
+                
+                onStreamMarkdown?.invoke("\n\n")
             } catch (e: Exception) {
                 logger.warn("Bugs agent streaming failed: ${e.message}")
                 onStreamMarkdown?.invoke("*Analysis failed*\n\n")
@@ -1215,7 +1468,7 @@ Use green (#2ecc71) for NEW files, orange (#f39c12) for MODIFIED files.
     }
     
     /**
-     * Security Agent with streaming - streams AI output character by character
+     * Security Agent with streaming - streams progress, then shows formatted output
      */
     private fun runSecurityAgentStreaming(
         file: FileChange, 
@@ -1235,19 +1488,16 @@ Use green (#2ecc71) for NEW files, orange (#f39c12) for MODIFIED files.
                 val systemPrompt = AgentPrompts.getSecuritySystemPrompt()
                 val userPrompt = AgentPrompts.getSecurityUserPrompt(prTitle, filesContext)
                 
-                val fullResponse = StringBuilder()
-                
-                // Stream the AI response character by character
-                callChatCompletionStreaming(systemPrompt, userPrompt) { chunk ->
-                    fullResponse.append(chunk)
+                // Stream filtered content (hides REVIEW_DATA) while collecting full response
+                val fullResponse = callChatCompletionStreamingFiltered(systemPrompt, userPrompt) { chunk ->
                     onStreamMarkdown?.invoke(chunk)
                 }
                 
                 onStreamMarkdown?.invoke("\n\n")
                 
                 // Parse the full response for structured comments
-                if (fullResponse.isNotEmpty()) {
-                    comments.addAll(parseAIReviewResponse(fullResponse.toString(), file.path, "Security"))
+                if (!fullResponse.isNullOrEmpty()) {
+                    comments.addAll(parseAIReviewResponse(fullResponse, file.path, "Security"))
                 }
             } catch (e: Exception) {
                 logger.warn("Security agent streaming failed: ${e.message}")
@@ -1286,19 +1536,16 @@ Use green (#2ecc71) for NEW files, orange (#f39c12) for MODIFIED files.
                 val systemPrompt = AgentPrompts.getDRYSystemPrompt()
                 val userPrompt = AgentPrompts.getDRYUserPrompt(prTitle, filesContext)
                 
-                val fullResponse = StringBuilder()
-                
-                // Stream the AI response character by character
-                callChatCompletionStreaming(systemPrompt, userPrompt) { chunk ->
-                    fullResponse.append(chunk)
+                // Stream filtered content (hides REVIEW_DATA) while collecting full response
+                val fullResponse = callChatCompletionStreamingFiltered(systemPrompt, userPrompt) { chunk ->
                     onStreamMarkdown?.invoke(chunk)
                 }
                 
                 onStreamMarkdown?.invoke("\n\n")
                 
                 // Parse the full response for structured comments
-                if (fullResponse.isNotEmpty()) {
-                    comments.addAll(parseAIReviewResponse(fullResponse.toString(), file.path, "DRY Analysis"))
+                if (!fullResponse.isNullOrEmpty()) {
+                    comments.addAll(parseAIReviewResponse(fullResponse, file.path, "DRY Analysis"))
                 }
             } catch (e: Exception) {
                 logger.warn("DRY agent streaming failed: ${e.message}")
@@ -1348,19 +1595,16 @@ Use green (#2ecc71) for NEW files, orange (#f39c12) for MODIFIED files.
                 val systemPrompt = AgentPrompts.getTestingSystemPrompt(framework)
                 val userPrompt = AgentPrompts.getTestingUserPrompt(prTitle, filesContext)
                 
-                val fullResponse = StringBuilder()
-                
-                // Stream the AI response character by character
-                callChatCompletionStreaming(systemPrompt, userPrompt) { chunk ->
-                    fullResponse.append(chunk)
+                // Stream filtered content (hides REVIEW_DATA) while collecting full response
+                val fullResponse = callChatCompletionStreamingFiltered(systemPrompt, userPrompt) { chunk ->
                     onStreamMarkdown?.invoke(chunk)
                 }
                 
                 onStreamMarkdown?.invoke("\n\n")
                 
                 // Parse the full response for structured comments
-                if (fullResponse.isNotEmpty()) {
-                    comments.addAll(parseAIReviewResponse(fullResponse.toString(), file.path, "Testing"))
+                if (!fullResponse.isNullOrEmpty()) {
+                    comments.addAll(parseAIReviewResponse(fullResponse, file.path, "Testing"))
                 }
             } catch (e: Exception) {
                 logger.warn("Testing agent streaming failed: ${e.message}")
