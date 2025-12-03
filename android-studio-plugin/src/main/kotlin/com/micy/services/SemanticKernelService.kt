@@ -83,16 +83,95 @@ class SemanticKernelService {
      * Check if AI is properly configured
      */
     fun isAIAvailable(): Boolean {
+        return MicySettings.isAIConfigured()
+    }
+    
+    /**
+     * Main chat completion function - routes to appropriate provider
+     * No max_tokens limit - let the model return complete responses without truncation
+     */
+    private fun callChatCompletion(systemPrompt: String, userPrompt: String): String? {
         val settings = MicySettings.getInstance()
-        return settings.azureOpenAIEndpoint.isNotEmpty() && 
-               !MicySettings.getAzureOpenAIKey().isNullOrEmpty()
+        return if (settings.aiProvider == "ANTHROPIC") {
+            logger.info("Using Anthropic Claude for completion")
+            callAnthropicCompletion(systemPrompt, userPrompt)
+        } else {
+            logger.info("Using Azure OpenAI for completion")
+            callAzureOpenAICompletion(systemPrompt, userPrompt)
+        }
+    }
+    
+    /**
+     * Call Anthropic Claude API
+     * https://docs.anthropic.com/en/api/messages
+     */
+    private fun callAnthropicCompletion(systemPrompt: String, userPrompt: String): String? {
+        val apiKey = MicySettings.getAnthropicKey()
+        val settings = MicySettings.getInstance()
+        
+        if (apiKey.isEmpty()) {
+            logger.warn("Anthropic API key not configured")
+            return null
+        }
+        
+        val model = settings.anthropicModel.ifEmpty { "claude-sonnet-4-20250514" }
+        val url = "https://api.anthropic.com/v1/messages"
+        
+        logger.info("Calling Anthropic API with model: $model")
+        
+        // Anthropic Messages API format
+        val requestBody = mapOf(
+            "model" to model,
+            "max_tokens" to 8192,  // Anthropic requires max_tokens
+            "system" to systemPrompt,
+            "messages" to listOf(
+                mapOf("role" to "user", "content" to userPrompt)
+            )
+        )
+        
+        val request = Request.Builder()
+            .url(url)
+            .header("x-api-key", apiKey)
+            .header("anthropic-version", "2023-06-01")
+            .header("Content-Type", "application/json")
+            .post(gson.toJson(requestBody).toRequestBody("application/json".toMediaType()))
+            .build()
+        
+        return try {
+            logger.info("Sending request to Anthropic API...")
+            val response = httpClient.newCall(request).execute()
+            val responseBody = response.body?.string()
+            
+            if (!response.isSuccessful) {
+                logger.warn("Anthropic call failed: ${response.code} ${response.message}")
+                logger.warn("Response body: $responseBody")
+                return null
+            }
+            
+            logger.info("Anthropic API response received (${responseBody?.length ?: 0} chars)")
+            
+            val json = JsonParser.parseString(responseBody).asJsonObject
+            val content = json.getAsJsonArray("content")
+            if (content != null && content.size() > 0) {
+                val textBlock = content[0].asJsonObject
+                val text = textBlock.get("text")?.asString
+                logger.info("Extracted text from Anthropic response (${text?.length ?: 0} chars)")
+                text
+            } else {
+                logger.warn("No content in Anthropic response")
+                null
+            }
+        } catch (e: Exception) {
+            logger.error("Anthropic call error: ${e.message}", e)
+            null
+        }
     }
     
     /**
      * Call Azure OpenAI chat completion API
      * No max_tokens limit - let the model return complete responses without truncation
      */
-    private fun callChatCompletion(systemPrompt: String, userPrompt: String): String? {
+    private fun callAzureOpenAICompletion(systemPrompt: String, userPrompt: String): String? {
         val settings = MicySettings.getInstance()
         val apiKey = MicySettings.getAzureOpenAIKey()
         

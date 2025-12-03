@@ -9,6 +9,8 @@ import com.intellij.ui.components.JBTextField
 import com.intellij.util.ui.FormBuilder
 import javax.swing.JComponent
 import javax.swing.JPanel
+import javax.swing.JComboBox
+import javax.swing.DefaultComboBoxModel
 
 /**
  * Settings UI for AI Engineer Micy
@@ -24,10 +26,16 @@ class MicyConfigurable : Configurable {
     private val useAzureAuthCheckbox = JBCheckBox("Use Azure CLI Authentication")
     private val patField = JBPasswordField()
     
+    // AI Provider selection
+    private val aiProviderCombo = JComboBox<String>()
+    
     // Azure OpenAI fields
     private val endpointField = JBTextField()
     private val deploymentField = JBTextField()
     private val apiVersionField = JBTextField()
+    
+    // Anthropic fields
+    private val anthropicModelField = JBTextField()
     
     // Agent toggles
     private val enableBugsAgentCheckbox = JBCheckBox("Enable Bugs & Quality Agent")
@@ -47,9 +55,15 @@ class MicyConfigurable : Configurable {
         useAzureAuthCheckbox.isSelected = settings.useAzureAuth
         patField.text = settings.personalAccessToken
         
+        // AI Provider setup
+        aiProviderCombo.model = DefaultComboBoxModel(arrayOf("ANTHROPIC", "AZURE_OPENAI"))
+        aiProviderCombo.selectedItem = settings.aiProvider
+        
         endpointField.text = settings.azureOpenAIEndpoint
         deploymentField.text = settings.azureOpenAIDeployment
         apiVersionField.text = settings.azureOpenAIApiVersion
+        
+        anthropicModelField.text = settings.anthropicModel
         
         enableBugsAgentCheckbox.isSelected = settings.enableBugsAgent
         enableSecurityAgentCheckbox.isSelected = settings.enableSecurityAgent
@@ -57,9 +71,16 @@ class MicyConfigurable : Configurable {
         enableTestingAgentCheckbox.isSelected = settings.enableTestingAgent
         autoPostCommentsCheckbox.isSelected = settings.autoPostComments
         
-        // Check API key status
-        val apiKeyStatus = if (MicySettings.getAzureOpenAIKey().isNullOrEmpty()) {
-            "⚠️ Not Set - Set MICY_AZURE_OPENAI_KEY environment variable"
+        // Check API key status for Azure OpenAI
+        val azureKeyStatus = if (MicySettings.getAzureOpenAIKey().isNullOrEmpty()) {
+            "⚠️ Not Set - Set MICY_AZURE_OPENAI_KEY env var"
+        } else {
+            "✅ Configured"
+        }
+        
+        // Check API key status for Anthropic
+        val anthropicKeyStatus = if (MicySettings.getAnthropicKey().isEmpty()) {
+            "⚠️ Not Set - Set MICY_ANTHROPIC_KEY env var"
         } else {
             "✅ Configured"
         }
@@ -76,13 +97,27 @@ class MicyConfigurable : Configurable {
             .addLabeledComponent("Personal Access Token:", patField)
             .addTooltip("Used when Azure CLI auth is disabled")
             
+            // AI Provider Section
+            .addSeparator()
+            .addComponent(JBLabel("<html><b>🤖 AI Provider Selection</b></html>"))
+            .addLabeledComponent("AI Provider:", aiProviderCombo)
+            .addTooltip("Choose between Anthropic Claude or Azure OpenAI")
+            
+            // Anthropic Section
+            .addSeparator()
+            .addComponent(JBLabel("<html><b>🟠 Anthropic Claude Configuration</b></html>"))
+            .addLabeledComponent("Model:", anthropicModelField)
+            .addTooltip("e.g., claude-sonnet-4-20250514, claude-3-5-sonnet-20241022")
+            .addComponent(JBLabel("API Key: $anthropicKeyStatus"))
+            .addTooltip("Set MICY_ANTHROPIC_KEY env var or use built-in key")
+            
             // Azure OpenAI Section
             .addSeparator()
-            .addComponent(JBLabel("<html><b>🤖 Azure OpenAI Configuration</b></html>"))
+            .addComponent(JBLabel("<html><b>🔵 Azure OpenAI Configuration</b></html>"))
             .addLabeledComponent("Endpoint:", endpointField)
             .addLabeledComponent("Deployment:", deploymentField)
             .addLabeledComponent("API Version:", apiVersionField)
-            .addComponent(JBLabel("API Key: $apiKeyStatus"))
+            .addComponent(JBLabel("API Key: $azureKeyStatus"))
             .addTooltip("Set MICY_AZURE_OPENAI_KEY environment variable and restart IDE")
             
             // Agent Settings
@@ -111,9 +146,11 @@ class MicyConfigurable : Configurable {
                defaultProjectField.text != settings.defaultProject ||
                useAzureAuthCheckbox.isSelected != settings.useAzureAuth ||
                String(patField.password) != settings.personalAccessToken ||
+               aiProviderCombo.selectedItem as String != settings.aiProvider ||
                endpointField.text != settings.azureOpenAIEndpoint ||
                deploymentField.text != settings.azureOpenAIDeployment ||
                apiVersionField.text != settings.azureOpenAIApiVersion ||
+               anthropicModelField.text != settings.anthropicModel ||
                enableBugsAgentCheckbox.isSelected != settings.enableBugsAgent ||
                enableSecurityAgentCheckbox.isSelected != settings.enableSecurityAgent ||
                enableDRYAgentCheckbox.isSelected != settings.enableDRYAgent ||
@@ -130,9 +167,13 @@ class MicyConfigurable : Configurable {
         settings.useAzureAuth = useAzureAuthCheckbox.isSelected
         settings.personalAccessToken = String(patField.password)
         
+        settings.aiProvider = aiProviderCombo.selectedItem as String
+        
         settings.azureOpenAIEndpoint = endpointField.text
         settings.azureOpenAIDeployment = deploymentField.text
         settings.azureOpenAIApiVersion = apiVersionField.text
+        
+        settings.anthropicModel = anthropicModelField.text
         
         settings.enableBugsAgent = enableBugsAgentCheckbox.isSelected
         settings.enableSecurityAgent = enableSecurityAgentCheckbox.isSelected
@@ -149,9 +190,13 @@ class MicyConfigurable : Configurable {
         useAzureAuthCheckbox.isSelected = settings.useAzureAuth
         patField.text = settings.personalAccessToken
         
+        aiProviderCombo.selectedItem = settings.aiProvider
+        
         endpointField.text = settings.azureOpenAIEndpoint
         deploymentField.text = settings.azureOpenAIDeployment
         apiVersionField.text = settings.azureOpenAIApiVersion
+        
+        anthropicModelField.text = settings.anthropicModel
         
         enableBugsAgentCheckbox.isSelected = settings.enableBugsAgent
         enableSecurityAgentCheckbox.isSelected = settings.enableSecurityAgent
