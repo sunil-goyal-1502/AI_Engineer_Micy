@@ -879,6 +879,10 @@ class MarkdownViewer(private val project: Project? = null) {
         // Filter out REVIEW_DATA blocks - these are for structured parsing, not display
         var html = markdown.replace(Regex("<!-- REVIEW_DATA[\\s\\S]*?REVIEW_DATA -->"), "")
         
+        // Detect and wrap unquoted ASCII diagrams - patterns like +---+ or |  | or -->
+        // This runs BEFORE code block extraction to ensure ASCII art is properly wrapped
+        html = wrapUnquotedAsciiDiagrams(html)
+        
         // First, extract and preserve ALL code blocks before any processing
         val codeBlocks = mutableListOf<Pair<String, String>>() // language, content
         val mermaidBlocks = mutableListOf<String>()
@@ -1003,7 +1007,16 @@ class MarkdownViewer(private val project: Project? = null) {
         var inOrderedList = false
         
         for (line in lines) {
-            val unorderedMatch = Regex("^\\s*[-*+]\\s+(.+)$").find(line)
+            // Skip lines that look like ASCII art/diagrams (contain box drawing patterns)
+            val isAsciiArt = line.contains("---") || line.contains("+-") || line.contains("-+") ||
+                    line.contains("|") || line.contains("-->") || line.contains("<--") ||
+                    (line.trimStart().startsWith("+") && line.contains("-"))
+            
+            // Only match lists: dash/asterisk/plus followed by space and text
+            // But NOT if it looks like ASCII art
+            val unorderedMatch = if (!isAsciiArt) {
+                Regex("^\\s*[-*+]\\s+(.+)$").find(line)
+            } else null
             val orderedMatch = Regex("^\\s*\\d+\\.\\s+(.+)$").find(line)
             
             when {
@@ -1073,6 +1086,97 @@ class MarkdownViewer(private val project: Project? = null) {
         return result.toString()
     }
     
+    /**
+     * Detect and wrap ASCII diagrams that are not inside code blocks.
+     * ASCII diagrams often have patterns like:
+     * - Box corners: +---+ or +--+
+     * - Vertical lines: |
+     * - Arrows: --> or <--
+     * - Horizontal lines: ---
+     * 
+     * When we detect multiple consecutive lines with these patterns,
+     * we wrap them in a code block to preserve formatting.
+     */
+    private fun wrapUnquotedAsciiDiagrams(markdown: String): String {
+        // If already wrapped in code blocks, return as-is
+        if (!markdown.contains("+") && !markdown.contains("|") && !markdown.contains("-->")) {
+            return markdown
+        }
+        
+        val lines = markdown.lines()
+        val result = StringBuilder()
+        val asciiBuffer = StringBuilder()
+        var inCodeBlock = false
+        var inAsciiDiagram = false
+        
+        fun isAsciiDiagramLine(line: String): Boolean {
+            val trimmed = line.trim()
+            // Pattern 1: Box drawing (+ at start/end with dashes)
+            if (trimmed.matches(Regex("^\\+[-+]+\\+.*$"))) return true
+            // Pattern 2: Vertical pipes with content
+            if (trimmed.matches(Regex("^\\|.*\\|$"))) return true
+            // Pattern 3: Arrow lines
+            if (trimmed.contains("-->") || trimmed.contains("<--") || trimmed.contains("--mod-->") || trimmed.contains("--new-->")) return true
+            // Pattern 4: Just dashes/arrows connecting boxes
+            if (trimmed.matches(Regex("^[\\s|v^]*$")) && trimmed.contains("|")) return true
+            if (trimmed.matches(Regex("^\\s*[|v^]+\\s*$"))) return true
+            // Pattern 5: Lines that are mostly dashes (table-like separators within diagram)
+            if (trimmed.matches(Regex("^[-+|\\s]+$")) && trimmed.length > 3 && trimmed.contains("+")) return true
+            return false
+        }
+        
+        for (line in lines) {
+            // Track code block state
+            if (line.trim().startsWith("```")) {
+                if (inAsciiDiagram) {
+                    // Close ASCII block before code block
+                    result.append("```\n")
+                    result.append(asciiBuffer)
+                    result.append("```\n")
+                    asciiBuffer.clear()
+                    inAsciiDiagram = false
+                }
+                inCodeBlock = !inCodeBlock
+                result.appendLine(line)
+                continue
+            }
+            
+            // Skip processing if inside a code block
+            if (inCodeBlock) {
+                result.appendLine(line)
+                continue
+            }
+            
+            if (isAsciiDiagramLine(line)) {
+                if (!inAsciiDiagram) {
+                    inAsciiDiagram = true
+                }
+                asciiBuffer.appendLine(line)
+            } else {
+                if (inAsciiDiagram) {
+                    // End of ASCII diagram detected, flush buffer wrapped in code block
+                    if (asciiBuffer.isNotEmpty()) {
+                        result.append("```\n")
+                        result.append(asciiBuffer)
+                        result.append("```\n")
+                    }
+                    asciiBuffer.clear()
+                    inAsciiDiagram = false
+                }
+                result.appendLine(line)
+            }
+        }
+        
+        // Handle trailing ASCII diagram
+        if (inAsciiDiagram && asciiBuffer.isNotEmpty()) {
+            result.append("```\n")
+            result.append(asciiBuffer)
+            result.append("```\n")
+        }
+        
+        return result.toString()
+    }
+
     /**
      * Sanitize Mermaid diagram content to prevent syntax errors.
      * Common issues:
