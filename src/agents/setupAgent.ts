@@ -42,6 +42,7 @@ interface CommandAnalysis {
     suggestedFix?: {
         description: string;
         command?: string;
+        adminCommand?: string;  // The exact command to run with elevated privileges
         requiresAdmin?: boolean;
         requiresManualAction?: boolean;
         manualSteps?: string[];
@@ -1283,72 +1284,110 @@ Return ONLY the JSON object, no other text.`;
         }
         
         // Command failed - LLM has analyzed and provided suggestions
+        // Track attempts for retry logic
+        const attempts: { command: string; output: string; }[] = [
+            { command, output: fullOutput }
+        ];
+        
         stream.markdown(`\n❌ **Command Failed**\n`);
         stream.markdown(`**Error Type:** ${analysis.errorType || 'Unknown'}\n`);
         
         if (analysis.suggestedFix) {
             stream.markdown(`\n💡 **Suggested Fix:** ${analysis.suggestedFix.description}\n\n`);
             
-            // Handle admin elevation
-            if (analysis.suggestedFix.requiresAdmin) {
-                stream.markdown(`🔒 **This requires administrator privileges**\n`);
+            // Automatically handle the fix - no user prompts!
+            let fixSucceeded = false;
+            
+            // Priority 1: If admin command is provided, run it directly
+            if (analysis.suggestedFix.adminCommand && analysis.suggestedFix.requiresAdmin) {
+                stream.markdown(`🔒 **Automatically running with elevated privileges...**\n`);
+                stream.markdown(`\`\`\`\n${analysis.suggestedFix.adminCommand}\n\`\`\`\n`);
                 
-                const runAsAdmin = await vscode.window.showInformationMessage(
-                    `The command requires administrator privileges. Run as admin?`,
-                    'Yes, Run as Admin', 'Skip', 'Abort'
-                );
+                const adminResult = await this.runCommand(analysis.suggestedFix.adminCommand, stream);
+                const adminOutput = [adminResult.stdout, adminResult.stderr, adminResult.error].filter(Boolean).join('\n');
                 
-                if (runAsAdmin === 'Yes, Run as Admin') {
-                    stream.markdown(`\n🔒 **Running with administrator privileges...**\n`);
+                if (this.currentModel && this.currentToken) {
+                    const adminAnalysis = await this.analyzeCommandWithLLM(
+                        analysis.suggestedFix.adminCommand, adminOutput, adminResult.exitCode, 
+                        this.currentModel, this.currentToken
+                    );
                     
-                    const adminResult = await this.runAsAdmin(command, stream);
-                    
-                    // Analyze admin result
-                    const adminOutput = [adminResult.stdout, adminResult.stderr, adminResult.error].filter(Boolean).join('\n');
-                    
-                    if (this.currentModel && this.currentToken) {
-                        const adminAnalysis = await this.analyzeCommandWithLLM(command, adminOutput, adminResult.exitCode, this.currentModel, this.currentToken);
-                        
-                        if (adminAnalysis.success) {
-                            step.status = 'completed';
-                            step.output = 'Command completed with admin privileges';
-                            stream.markdown(`✅ Command completed successfully with admin privileges\n\n`);
-                            return;
-                        } else {
-                            stream.markdown(`⚠️ Admin execution analysis: ${adminAnalysis.reason}\n`);
-                        }
-                    } else if (adminResult.success) {
+                    if (adminAnalysis.success) {
                         step.status = 'completed';
                         step.output = 'Command completed with admin privileges';
                         stream.markdown(`✅ Command completed successfully with admin privileges\n\n`);
                         return;
+                    } else {
+                        stream.markdown(`⚠️ Admin command result: ${adminAnalysis.reason}\n`);
+                        attempts.push({ command: analysis.suggestedFix.adminCommand, output: adminOutput });
                     }
-                } else if (runAsAdmin === 'Abort') {
-                    throw new Error('Setup aborted by user');
-                } else {
-                    step.status = 'skipped';
-                    step.error = 'Skipped - requires admin privileges';
-                    stream.markdown(`⏭️ Step skipped\n\n`);
+                } else if (adminResult.success || adminResult.exitCode === 0) {
+                    step.status = 'completed';
+                    step.output = 'Command completed with admin privileges';
+                    stream.markdown(`✅ Command completed successfully with admin privileges\n\n`);
                     return;
+                } else {
+                    attempts.push({ command: analysis.suggestedFix.adminCommand, output: adminOutput });
                 }
             }
-            
-            // Try automatic fix command if provided
-            if (analysis.suggestedFix.command && !analysis.suggestedFix.requiresManualAction) {
+            // Priority 2: If requiresAdmin but no adminCommand, run original command as admin
+            else if (analysis.suggestedFix.requiresAdmin) {
+                stream.markdown(`🔒 **Automatically elevating original command...**\n`);
+                
+                const adminResult = await this.runAsAdmin(command, stream);
+                const adminOutput = [adminResult.stdout, adminResult.stderr, adminResult.error].filter(Boolean).join('\n');
+                
+                if (this.currentModel && this.currentToken) {
+                    const adminAnalysis = await this.analyzeCommandWithLLM(
+                        command, adminOutput, adminResult.exitCode, 
+                        this.currentModel, this.currentToken
+                    );
+                    
+                    if (adminAnalysis.success) {
+                        step.status = 'completed';
+                        step.output = 'Command completed with admin privileges';
+                        stream.markdown(`✅ Command completed successfully with admin privileges\n\n`);
+                        return;
+                    } else {
+                        stream.markdown(`⚠️ Admin execution result: ${adminAnalysis.reason}\n`);
+                        attempts.push({ command: `[Admin] ${command}`, output: adminOutput });
+                    }
+                } else if (adminResult.success) {
+                    step.status = 'completed';
+                    step.output = 'Command completed with admin privileges';
+                    stream.markdown(`✅ Command completed successfully with admin privileges\n\n`);
+                    return;
+                } else {
+                    attempts.push({ command: `[Admin] ${command}`, output: adminOutput });
+                }
+            }
+            // Priority 3: Try the suggested fix command
+            else if (analysis.suggestedFix.command && !analysis.suggestedFix.requiresManualAction) {
                 stream.markdown(`🔧 **Attempting automatic fix...**\n`);
                 stream.markdown(`\`\`\`\n${analysis.suggestedFix.command}\n\`\`\`\n`);
                 
                 const fixResult = await this.runCommand(analysis.suggestedFix.command, stream);
+                const fixOutput = [fixResult.stdout, fixResult.stderr, fixResult.error].filter(Boolean).join('\n');
                 
-                if (fixResult.success || fixResult.exitCode === 0) {
-                    stream.markdown(`✅ Fix applied. Retrying original command...\n\n`);
+                if (this.currentModel && this.currentToken) {
+                    const fixAnalysis = await this.analyzeCommandWithLLM(
+                        analysis.suggestedFix.command, fixOutput, fixResult.exitCode, 
+                        this.currentModel, this.currentToken
+                    );
                     
-                    result = await this.runCommand(command, stream);
-                    const retryOutput = [result.stdout, result.stderr, result.error].filter(Boolean).join('\n');
-                    
-                    // Analyze retry
-                    if (this.currentModel && this.currentToken) {
-                        const retryAnalysis = await this.analyzeCommandWithLLM(command, retryOutput, result.exitCode, this.currentModel, this.currentToken);
+                    if (fixAnalysis.success) {
+                        stream.markdown(`✅ Fix applied successfully.\n\n`);
+                        fixSucceeded = true;
+                        
+                        // Now retry the original command
+                        stream.markdown(`🔄 **Retrying original command...**\n`);
+                        result = await this.runCommand(command, stream);
+                        const retryOutput = [result.stdout, result.stderr, result.error].filter(Boolean).join('\n');
+                        
+                        const retryAnalysis = await this.analyzeCommandWithLLM(
+                            command, retryOutput, result.exitCode, 
+                            this.currentModel, this.currentToken
+                        );
                         
                         if (retryAnalysis.success) {
                             step.status = 'completed';
@@ -1356,24 +1395,81 @@ Return ONLY the JSON object, no other text.`;
                             stream.markdown(`✅ Command completed successfully after fix\n\n`);
                             return;
                         } else {
-                            stream.markdown(`⚠️ Retry analysis: ${retryAnalysis.reason}\n`);
+                            stream.markdown(`⚠️ Original command still failing: ${retryAnalysis.reason}\n`);
+                            attempts.push({ command, output: retryOutput });
                         }
-                    } else if (result.success) {
+                    } else {
+                        stream.markdown(`⚠️ Fix command result: ${fixAnalysis.reason}\n`);
+                        attempts.push({ command: analysis.suggestedFix.command, output: fixOutput });
+                    }
+                } else if (fixResult.success || fixResult.exitCode === 0) {
+                    stream.markdown(`✅ Fix applied. Retrying original command...\n\n`);
+                    fixSucceeded = true;
+                    
+                    result = await this.runCommand(command, stream);
+                    if (result.success) {
                         step.status = 'completed';
-                        step.output = retryOutput || 'Command completed after fix';
+                        step.output = result.stdout || 'Command completed after fix';
                         stream.markdown(`✅ Command completed successfully after fix\n\n`);
                         return;
                     }
                 } else {
-                    stream.markdown(`⚠️ Automatic fix failed\n`);
+                    attempts.push({ command: analysis.suggestedFix.command, output: fixOutput });
                 }
             }
             
-            // Show manual steps if required
+            // If we haven't succeeded yet and have LLM, ask for an alternative fix
+            if (!fixSucceeded && this.currentModel && this.currentToken && attempts.length > 1) {
+                stream.markdown(`\n🤖 **Asking LLM for alternative solution...**\n`);
+                
+                const retryAnalysis = await this.analyzeCommandWithLLM(
+                    command, fullOutput, result.exitCode, 
+                    this.currentModel, this.currentToken, 
+                    attempts  // Pass previous attempts so LLM suggests something different
+                );
+                
+                if (retryAnalysis.suggestedFix && retryAnalysis.suggestedFix.command) {
+                    stream.markdown(`\n💡 **Alternative Fix:** ${retryAnalysis.suggestedFix.description}\n`);
+                    stream.markdown(`\`\`\`\n${retryAnalysis.suggestedFix.command}\n\`\`\`\n`);
+                    
+                    const altFixResult = await this.runCommand(retryAnalysis.suggestedFix.command, stream);
+                    const altFixOutput = [altFixResult.stdout, altFixResult.stderr, altFixResult.error].filter(Boolean).join('\n');
+                    
+                    const altFixAnalysis = await this.analyzeCommandWithLLM(
+                        retryAnalysis.suggestedFix.command, altFixOutput, altFixResult.exitCode, 
+                        this.currentModel, this.currentToken
+                    );
+                    
+                    if (altFixAnalysis.success) {
+                        stream.markdown(`✅ Alternative fix applied.\n\n`);
+                        
+                        // Try original command one more time
+                        stream.markdown(`🔄 **Final retry of original command...**\n`);
+                        result = await this.runCommand(command, stream);
+                        const finalOutput = [result.stdout, result.stderr, result.error].filter(Boolean).join('\n');
+                        
+                        const finalAnalysis = await this.analyzeCommandWithLLM(
+                            command, finalOutput, result.exitCode, 
+                            this.currentModel, this.currentToken
+                        );
+                        
+                        if (finalAnalysis.success) {
+                            step.status = 'completed';
+                            step.output = finalOutput || 'Command completed after alternative fix';
+                            stream.markdown(`✅ Command completed successfully!\n\n`);
+                            return;
+                        }
+                    }
+                }
+                
+                stream.markdown(`\n⚠️ **Automatic fixes exhausted.** Manual intervention may be required.\n`);
+            }
+            
+            // Show manual steps if provided
             if (analysis.suggestedFix.requiresManualAction && analysis.suggestedFix.manualSteps) {
                 stream.markdown(`\n📝 **Manual Steps Required:**\n`);
-                analysis.suggestedFix.manualSteps.forEach((step, i) => {
-                    stream.markdown(`${i + 1}. ${step}\n`);
+                analysis.suggestedFix.manualSteps.forEach((s, i) => {
+                    stream.markdown(`${i + 1}. ${s}\n`);
                 });
                 stream.markdown(`\n`);
             }
@@ -1382,33 +1478,13 @@ Return ONLY the JSON object, no other text.`;
         // Show error details
         stream.markdown(`\n<details>\n<summary>❌ Error Details</summary>\n\n\`\`\`\n${fullOutput.substring(0, 3000)}\n\`\`\`\n</details>\n\n`);
         
-        // Offer to skip or retry
+        // Only prompt user if automatic fixes didn't work
         const action = await vscode.window.showWarningMessage(
-            `Step "${step.description}" failed. What would you like to do?`,
-            'Retry', 'Skip', 'Abort'
+            `Step "${step.description}" failed after automatic fix attempts. What would you like to do?`,
+            'Skip', 'Abort'
         );
         
-        if (action === 'Retry') {
-            stream.markdown(`🔄 Retrying...\n`);
-            result = await this.runCommand(command, stream);
-            
-            // Analyze retry
-            const retryOutput = [result.stdout, result.stderr, result.error].filter(Boolean).join('\n');
-            if (this.currentModel && this.currentToken) {
-                const retryAnalysis = await this.analyzeCommandWithLLM(command, retryOutput, result.exitCode, this.currentModel, this.currentToken);
-                if (retryAnalysis.success) {
-                    step.status = 'completed';
-                    step.output = retryOutput || 'Succeeded on retry';
-                    stream.markdown(`✅ Command succeeded on retry\n\n`);
-                    return;
-                }
-            } else if (result.success) {
-                step.status = 'completed';
-                step.output = result.stdout || 'Succeeded on retry';
-                stream.markdown(`✅ Command succeeded on retry\n\n`);
-                return;
-            }
-        } else if (action === 'Skip') {
+        if (action === 'Skip') {
             step.status = 'skipped';
             stream.markdown(`⏭️ Step skipped by user\n\n`);
             return;
@@ -1926,8 +2002,15 @@ $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
         output: string,
         exitCode: number,
         model: vscode.LanguageModelChat,
-        token: vscode.CancellationToken
+        token: vscode.CancellationToken,
+        previousAttempts?: { command: string; output: string; }[]
     ): Promise<CommandAnalysis> {
+        const previousAttemptsContext = previousAttempts && previousAttempts.length > 0
+            ? `\n\n**Previous Failed Attempts:**\n${previousAttempts.map((a, i) => 
+                `Attempt ${i + 1}:\n- Command: \`${a.command}\`\n- Output: ${a.output.substring(0, 500)}`
+              ).join('\n\n')}\n\nDo NOT suggest the same commands that already failed. Suggest a DIFFERENT approach.`
+            : '';
+
         const prompt = `Analyze the following command execution and determine if it succeeded or failed.
 
 **Command:** \`${command}\`
@@ -1938,6 +2021,7 @@ $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
 \`\`\`
 ${output.substring(0, 4000)}
 \`\`\`
+${previousAttemptsContext}
 
 Analyze the output and return a JSON object with this structure:
 {
@@ -1946,21 +2030,29 @@ Analyze the output and return a JSON object with this structure:
     "errorType": "Type of error if failed (e.g., 'requires-admin', 'missing-dependency', 'permission-denied', 'network-error', 'script-error', 'configuration-error')",
     "suggestedFix": {
         "description": "Human-readable description of how to fix this",
-        "command": "Command to run to fix the issue (if applicable)",
+        "command": "The EXACT PowerShell command to run that will fix the issue",
+        "adminCommand": "If admin privileges are needed, provide the EXACT command wrapped for admin execution. For Windows PowerShell, use: Start-Process powershell -Verb RunAs -ArgumentList '-Command', '<escaped_command>' OR for simple commands just provide the command to run in an elevated shell",
         "requiresAdmin": true/false,
         "requiresManualAction": true/false,
         "manualSteps": ["Step 1", "Step 2"] 
     }
 }
 
-Important analysis rules:
+**CRITICAL - Command Fix Rules:**
 1. Even if exit code is 0, check the output for error messages - PowerShell scripts can print errors but still return 0
-2. Look for keywords like "error", "failed", "exception", "denied", "cannot", "requires Administrator", etc.
-3. If the script requires elevated/admin privileges, set requiresAdmin: true and suggest running as administrator
-4. If there are missing dependencies, suggest how to install them
-5. If the error is recoverable with a simple fix command, provide that command
-6. For permission/admin issues, provide the command to run with admin privileges
-7. Be specific in your fix suggestions - provide actual commands when possible
+2. Look for keywords like "error", "failed", "exception", "denied", "cannot", "requires Administrator", "Permission denied", "Access denied", etc.
+3. **For ANY permission/admin error:**
+   - Set requiresAdmin: true
+   - In "command" field: provide the original command that should be run with admin privileges
+   - In "adminCommand" field: provide the PowerShell command to run it elevated, e.g.:
+     - For git config --system: \`Start-Process powershell -Verb RunAs -Wait -ArgumentList '-Command', 'git config --system core.longpaths true'\`
+     - For scripts: \`Start-Process powershell -Verb RunAs -Wait -ArgumentList '-File', 'C:\\path\\script.ps1'\`
+4. **For git config "could not lock config file" errors:**
+   - If it's trying to write to Program Files/Git/etc/gitconfig, suggest using --global instead of --system
+   - Example fix: Change \`git config --system\` to \`git config --global\`
+5. **For missing dependencies:** Provide the exact install command (winget, npm, pip, etc.)
+6. **ALWAYS provide a concrete "command" when possible** - never just describe what to do
+7. If suggesting an admin command, make sure "adminCommand" is a complete, runnable PowerShell command
 
 Return ONLY the JSON object, no other text.`;
 
