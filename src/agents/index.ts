@@ -18,6 +18,7 @@ export { AnalyzerAgent } from './analyzerAgent';
 export { CoderAgent } from './coderAgent';
 export { ReviewerAgent } from './reviewerAgent';
 export { PlannerAgent } from './plannerAgent';
+export { SetupAgent, createSetupAgent, SetupStep, ParsedDocumentation } from './setupAgent';
 
 // Orchestrator
 export { OrchestratorAgent, AgentRegistry } from './orchestratorAgent';

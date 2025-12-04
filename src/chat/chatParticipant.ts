@@ -11,7 +11,10 @@ import {
     MemoryBank,
     // SK-based agents
     getSKOrchestrator,
-    SKOrchestrator
+    SKOrchestrator,
+    // Setup agent
+    createSetupAgent,
+    SetupAgent
 } from '../agents';
 
 const PARTICIPANT_ID = 'micy.aiEngineer';
@@ -1242,6 +1245,8 @@ ${mermaidCode}
                     return await this.handleAnalyzeCommand(request, stream, token);
                 case 'setup':
                     return await this.handleSetupCommand(stream);
+                case 'setup_repo':
+                    return await this.handleSetupRepoCommand(request, stream, token);
                 default:
                     return await this.handleGeneralQuery(request, stream, token);
             }
@@ -4605,6 +4610,116 @@ Be specific with actual commands and file paths from the repository. If informat
                 command: 'setup'
             }
         };
+    }
+
+    /**
+     * Handle the setup_repo command - fetch docs and execute setup steps
+     */
+    private async handleSetupRepoCommand(
+        request: vscode.ChatRequest,
+        stream: vscode.ChatResponseStream,
+        token: vscode.CancellationToken
+    ): Promise<vscode.ChatResult> {
+        const docUrl = request.prompt.trim();
+
+        if (!docUrl) {
+            stream.markdown('⚠️ **Usage**: `/setup_repo <url>`\n\n');
+            stream.markdown('Provide a URL to documentation, and I\'ll extract and execute the setup steps.\n\n');
+            stream.markdown('**Supported Sources:**\n');
+            stream.markdown('- 📦 GitHub repositories (auto-fetches README)\n');
+            stream.markdown('- 📄 GitHub file URLs (blob links)\n');
+            stream.markdown('- 📘 Azure DevOps Wiki pages (uses your ADO credentials)\n');
+            stream.markdown('- 📦 npm package pages\n');
+            stream.markdown('- 🐍 PyPI package pages\n');
+            stream.markdown('- 🌐 Any web page with setup instructions\n\n');
+            stream.markdown('**Examples:**\n');
+            stream.markdown('- `@micy /setup_repo https://github.com/4R9UN/mcp-kql-server`\n');
+            stream.markdown('- `@micy /setup_repo https://org.visualstudio.com/Project/_wiki/wikis/Wiki/123/Setup-Page`\n');
+            stream.markdown('- `@micy /setup_repo https://www.npmjs.com/package/mcp-kql-server`\n');
+            stream.markdown('- `@micy /setup_repo https://docs.example.com/getting-started`\n');
+            return {};
+        }
+
+        // Validate URL format
+        if (!docUrl.startsWith('http://') && !docUrl.startsWith('https://')) {
+            stream.markdown('❌ **Invalid URL**: Please provide a valid HTTP/HTTPS URL.\n');
+            return {};
+        }
+
+        stream.markdown(`# 🚀 Setup from Documentation\n\n`);
+        stream.markdown(`**Source:** ${docUrl}\n\n`);
+        stream.markdown('---\n\n');
+
+        try {
+            // Get language model
+            const [model] = await vscode.lm.selectChatModels({
+                vendor: 'copilot',
+                family: 'gpt-4o'
+            });
+
+            if (!model) {
+                stream.markdown('❌ No language model available. Please ensure GitHub Copilot is active.\n');
+                return {};
+            }
+
+            // Create the setup agent
+            const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+            const setupAgent = createSetupAgent(workspaceFolder);
+
+            // Create a task for the agent
+            const task = createTask(
+                'setup-repo',
+                `Setup repository from ${docUrl}`,
+                ['research', 'code'],
+                {
+                    context: {
+                        metadata: {
+                            documentUrl: docUrl
+                        }
+                    }
+                }
+            );
+
+            // Create chat output stream adapter
+            const chatStream: ChatOutputStream = {
+                progress: (message: string) => stream.progress(message),
+                markdown: async (content: string) => { stream.markdown(content); },
+                button: async (command: vscode.Command) => { stream.button(command); },
+                anchor: async (uri: vscode.Uri, title?: string) => { stream.anchor(uri, title); }
+            };
+
+            // Execute the setup agent
+            const result = await setupAgent.execute({
+                task,
+                stream: chatStream,
+                model,
+                token
+            });
+
+            if (result.success) {
+                stream.markdown('\n---\n\n');
+                stream.markdown('## ✅ Setup Complete!\n\n');
+                stream.markdown('All steps have been executed. Please check the terminal for any pending actions.\n');
+            } else {
+                stream.markdown('\n---\n\n');
+                stream.markdown(`## ⚠️ Setup Partially Complete\n\n`);
+                const errorMsg = result.errors?.join(', ') || 'Some steps may have failed. Please review the output above.';
+                stream.markdown(`${errorMsg}\n`);
+            }
+
+            return {
+                metadata: {
+                    command: 'setup_repo',
+                    url: docUrl,
+                    success: result.success
+                }
+            };
+
+        } catch (error) {
+            const errorMsg = error instanceof Error ? error.message : String(error);
+            stream.markdown(`\n❌ **Error**: ${errorMsg}\n`);
+            return { errorDetails: { message: errorMsg } };
+        }
     }
 
     dispose(): void {

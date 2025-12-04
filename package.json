@@ -54,6 +54,10 @@
           {
             "name": "setup",
             "description": "Configure Azure DevOps connection settings"
+          },
+          {
+            "name": "setup_repo",
+            "description": "Setup from any documentation URL (GitHub, npm, PyPI, web pages). Usage: /setup_repo <url>"
           }
         ]
       }
