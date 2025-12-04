@@ -51,9 +51,6 @@ class MicySettings : PersistentStateComponent<MicySettings> {
     var autoPostComments: Boolean = false
     
     companion object {
-        // Hardcoded Anthropic key for testing (will be moved to env var later)
-        private const val ANTHROPIC_API_KEY = "REDACTED_API_KEY"
-        
         fun getInstance(): MicySettings {
             return ApplicationManager.getApplication().getService(MicySettings::class.java)
         }
@@ -66,10 +63,11 @@ class MicySettings : PersistentStateComponent<MicySettings> {
         }
         
         /**
-         * Get Anthropic API key - hardcoded for now, can be moved to env var
+         * Get Anthropic API key from environment variable
+         * Set MICY_ANTHROPIC_KEY environment variable with your API key
          */
-        fun getAnthropicKey(): String {
-            return System.getenv("MICY_ANTHROPIC_KEY") ?: ANTHROPIC_API_KEY
+        fun getAnthropicKey(): String? {
+            return System.getenv("MICY_ANTHROPIC_KEY")
         }
         
         /**
@@ -94,7 +92,7 @@ class MicySettings : PersistentStateComponent<MicySettings> {
                     !apiKey.isNullOrEmpty() && settings.azureOpenAIEndpoint.isNotEmpty()
                 }
                 AIProvider.ANTHROPIC -> {
-                    getAnthropicKey().isNotEmpty()
+                    !getAnthropicKey().isNullOrEmpty()
                 }
             }
         }

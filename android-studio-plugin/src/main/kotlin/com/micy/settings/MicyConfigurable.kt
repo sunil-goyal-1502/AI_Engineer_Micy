@@ -79,7 +79,7 @@ class MicyConfigurable : Configurable {
         }
         
         // Check API key status for Anthropic
-        val anthropicKeyStatus = if (MicySettings.getAnthropicKey().isEmpty()) {
+        val anthropicKeyStatus = if (MicySettings.getAnthropicKey().isNullOrEmpty()) {
             "⚠️ Not Set - Set MICY_ANTHROPIC_KEY env var"
         } else {
             "✅ Configured"

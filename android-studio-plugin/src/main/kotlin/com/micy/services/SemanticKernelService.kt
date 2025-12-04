@@ -109,8 +109,8 @@ class SemanticKernelService {
         val apiKey = MicySettings.getAnthropicKey()
         val settings = MicySettings.getInstance()
         
-        if (apiKey.isEmpty()) {
-            logger.warn("Anthropic API key not configured")
+        if (apiKey.isNullOrEmpty()) {
+            logger.warn("Anthropic API key not configured. Set MICY_ANTHROPIC_KEY environment variable.")
             return null
         }
         
@@ -1219,6 +1219,9 @@ Format your response in clear markdown.
                 flowPrompt
             )
             
+            // LOG RAW LLM OUTPUT FOR DEBUGGING - FULL PROMPT AND RESPONSE
+            logLLMOutput("Call Flow Diagram (Streaming)", flowPrompt, result)
+            
             if (result.isNullOrEmpty()) {
                 logger.warn("Call flow diagram: No response from AI")
                 onStreamMarkdown?.invoke("*AI did not return a response for call flow diagram.*\n")
@@ -1493,6 +1496,14 @@ DO NOT:
     // ============================================================
     
     /**
+     * Format agent response for display - converts [ISSUE] blocks to readable markdown
+     * This is the main entry point for formatting AI agent output
+     */
+    private fun formatAgentResponse(output: String): String {
+        return formatOutputForDisplay(output)
+    }
+    
+    /**
      * Strip REVIEW_DATA blocks and format [ISSUE] blocks for display
      * Matches VS Code's stripReviewDataForDisplay() function
      */
@@ -1534,15 +1545,24 @@ DO NOT:
         return issueBlockRegex.replace(output) { matchResult ->
             val content = matchResult.groupValues[1]
             
-            // Parse fields from the block - use non-greedy matching up to next field or newline
-            val file = Regex("FILE:\\s*([^\\n]+)", RegexOption.IGNORE_CASE).find(content)?.groupValues?.get(1)?.trim() ?: "Unknown file"
+            // Parse fields from the block - handle both multi-line and single-line formats
+            // Use lookahead to stop at next field keyword (LINE:, SEVERITY:, SFI_PILLAR:, etc.)
+            val file = Regex("FILE:\\s*(.+?)(?=\\s+(?:LINE|SEVERITY|SFI_PILLAR|SFI_PRINCIPLE|COMMENT|SUGGESTED_CODE):|$)", 
+                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(content)?.groupValues?.get(1)?.trim() ?: "Unknown file"
+            
             val line = Regex("LINE:\\s*(\\d+)", RegexOption.IGNORE_CASE).find(content)?.groupValues?.get(1)?.trim() ?: "?"
+            
             val severity = Regex("SEVERITY:\\s*(critical|warning|suggestion)", RegexOption.IGNORE_CASE).find(content)?.groupValues?.get(1)?.lowercase() ?: "suggestion"
-            val sfiPillar = Regex("SFI_PILLAR:\\s*([^\\n]+)", RegexOption.IGNORE_CASE).find(content)?.groupValues?.get(1)?.trim() ?: "NONE"
-            val sfiPrinciple = Regex("SFI_PRINCIPLE:\\s*([^\\n]+)", RegexOption.IGNORE_CASE).find(content)?.groupValues?.get(1)?.trim() ?: "NONE"
+            
+            val sfiPillar = Regex("SFI_PILLAR:\\s*(.+?)(?=\\s+(?:SFI_PRINCIPLE|COMMENT|SUGGESTED_CODE):|$)", 
+                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(content)?.groupValues?.get(1)?.trim() ?: "NONE"
+            
+            val sfiPrinciple = Regex("SFI_PRINCIPLE:\\s*(.+?)(?=\\s+(?:COMMENT|SUGGESTED_CODE):|$)", 
+                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(content)?.groupValues?.get(1)?.trim() ?: "NONE"
             
             // COMMENT: capture everything between COMMENT: and SUGGESTED_CODE:
-            val comment = Regex("COMMENT:\\s*([\\s\\S]*?)(?=\\nSUGGESTED_CODE:|$)", RegexOption.IGNORE_CASE).find(content)?.groupValues?.get(1)?.trim() ?: ""
+            val comment = Regex("COMMENT:\\s*(.+?)(?=\\s*SUGGESTED_CODE:|$)", 
+                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(content)?.groupValues?.get(1)?.trim() ?: ""
             
             // SUGGESTED_CODE: capture everything after it to the end of the block (greedy)
             var suggestedCode = Regex("SUGGESTED_CODE:\\s*\\n?([\\s\\S]*)", RegexOption.IGNORE_CASE).find(content)?.groupValues?.get(1)?.trim() ?: "NONE"
@@ -1714,10 +1734,10 @@ $numberedContent
                 logLLMOutput("Bugs & Quality Agent", userPrompt, fullResponse)
                 
                 if (!fullResponse.isNullOrEmpty()) {
-                    // Display the readable part (filter out REVIEW_DATA)
-                    val displayContent = fullResponse.replace(Regex("<!-- REVIEW_DATA[\\s\\S]*?REVIEW_DATA -->"), "").trim()
-                    if (displayContent.isNotEmpty()) {
-                        onStreamMarkdown?.invoke(displayContent)
+                    // Format the response: convert [ISSUE] blocks to readable markdown
+                    val formattedResponse = formatAgentResponse(fullResponse)
+                    if (formattedResponse.isNotEmpty()) {
+                        onStreamMarkdown?.invoke(formattedResponse)
                         onStreamMarkdown?.invoke("\n\n")
                     }
                     
@@ -1768,10 +1788,10 @@ $numberedContent
                 logLLMOutput("Security Agent", userPrompt, fullResponse)
                 
                 if (!fullResponse.isNullOrEmpty()) {
-                    // Display the readable part (filter out REVIEW_DATA)
-                    val displayContent = fullResponse.replace(Regex("<!-- REVIEW_DATA[\\s\\S]*?REVIEW_DATA -->"), "").trim()
-                    if (displayContent.isNotEmpty()) {
-                        onStreamMarkdown?.invoke(displayContent)
+                    // Format the response: convert [ISSUE] blocks to readable markdown
+                    val formattedResponse = formatAgentResponse(fullResponse)
+                    if (formattedResponse.isNotEmpty()) {
+                        onStreamMarkdown?.invoke(formattedResponse)
                         onStreamMarkdown?.invoke("\n\n")
                     }
                     
@@ -1822,10 +1842,10 @@ $numberedContent
                 logLLMOutput("DRY Agent", userPrompt, fullResponse)
                 
                 if (!fullResponse.isNullOrEmpty()) {
-                    // Display the readable part (filter out REVIEW_DATA)
-                    val displayContent = fullResponse.replace(Regex("<!-- REVIEW_DATA[\\s\\S]*?REVIEW_DATA -->"), "").trim()
-                    if (displayContent.isNotEmpty()) {
-                        onStreamMarkdown?.invoke(displayContent)
+                    // Format the response: convert [ISSUE] blocks to readable markdown
+                    val formattedResponse = formatAgentResponse(fullResponse)
+                    if (formattedResponse.isNotEmpty()) {
+                        onStreamMarkdown?.invoke(formattedResponse)
                         onStreamMarkdown?.invoke("\n\n")
                     }
                     
@@ -1883,10 +1903,10 @@ $numberedContent
                 logLLMOutput("Testing Agent", userPrompt, fullResponse)
                 
                 if (!fullResponse.isNullOrEmpty()) {
-                    // Display the readable part (filter out REVIEW_DATA)
-                    val displayContent = fullResponse.replace(Regex("<!-- REVIEW_DATA[\\s\\S]*?REVIEW_DATA -->"), "").trim()
-                    if (displayContent.isNotEmpty()) {
-                        onStreamMarkdown?.invoke(displayContent)
+                    // Format the response: convert [ISSUE] blocks to readable markdown
+                    val formattedResponse = formatAgentResponse(fullResponse)
+                    if (formattedResponse.isNotEmpty()) {
+                        onStreamMarkdown?.invoke(formattedResponse)
                         onStreamMarkdown?.invoke("\n\n")
                     }
                     

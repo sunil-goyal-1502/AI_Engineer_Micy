@@ -269,6 +269,23 @@ class MarkdownViewer(private val project: Project? = null) {
             convertMarkdownToHtml(markdown)
         }
         
+        // DEBUG: Log both raw markdown and generated HTML to a file for inspection
+        try {
+            val debugFile = java.io.File(System.getProperty("user.home"), "micy_html_debug.log")
+            if (markdown.contains("ASCII DIAGRAM") || markdown.contains("+---")) {
+                debugFile.appendText("\n\n=== DEBUG (${java.time.LocalDateTime.now()}) ===\n")
+                debugFile.appendText("--- RAW MARKDOWN (first 3000 chars) ---\n")
+                debugFile.appendText(markdown.take(3000))
+                debugFile.appendText("\n--- BACKTICK COUNT: ${markdown.count { it == '`' }} ---\n")
+                debugFile.appendText("--- TRIPLE BACKTICK MATCHES: ${Regex("```").findAll(markdown).count()} ---\n")
+                debugFile.appendText("\n--- HTML OUTPUT ---\n")
+                debugFile.appendText("--- Pre block count: ${Regex("<pre>").findAll(htmlContent).count()} ---\n")
+                debugFile.appendText("--- Table count: ${Regex("<table>").findAll(htmlContent).count()} ---\n")
+                debugFile.appendText(htmlContent.take(3000))
+                debugFile.appendText("\n=== END ===\n")
+            }
+        } catch (e: Exception) { /* ignore */ }
+        
         // Build the full HTML for external use (popup, browser export)
         lastRenderedHtml = buildFullHtml(progressHtml, htmlContent)
         
@@ -886,6 +903,15 @@ class MarkdownViewer(private val project: Project? = null) {
             html = html.substringBefore("<!-- REVIEW_DATA")
         }
         
+        // Also filter out raw [ISSUE]...[/ISSUE] blocks that might appear without REVIEW_DATA wrapper
+        // These are structured data blocks that should not be displayed to the user
+        html = html.replace(Regex("\\[ISSUE\\][\\s\\S]*?\\[/ISSUE\\]", RegexOption.IGNORE_CASE), "")
+        
+        // Also remove incomplete [ISSUE] blocks (streaming case - started but not ended)
+        if (html.contains("[ISSUE]", ignoreCase = true) && !html.contains("[/ISSUE]", ignoreCase = true)) {
+            html = html.substringBefore("[ISSUE]", html.substringBefore("[issue]"))
+        }
+        
         // Detect and wrap unquoted ASCII diagrams - patterns like +---+ or |  | or -->
         // This runs BEFORE code block extraction to ensure ASCII art is properly wrapped
         html = wrapUnquotedAsciiDiagrams(html)
@@ -899,7 +925,7 @@ class MarkdownViewer(private val project: Project? = null) {
             val mermaidContent = match.groupValues[1].trim()
             val sanitizedMermaid = sanitizeMermaidContent(mermaidContent)
             mermaidBlocks.add(sanitizedMermaid)
-            "%%MERMAID_PLACEHOLDER_${mermaidBlocks.size - 1}%%"
+            "XXXMERMAIDBLOCKXXX${mermaidBlocks.size - 1}XXXENDXXX"
         }
         
         // Extract code blocks with language (flexible - handles with or without newlines)
@@ -907,45 +933,22 @@ class MarkdownViewer(private val project: Project? = null) {
             val lang = match.groupValues[1]
             val code = match.groupValues[2].trimStart('\n', '\r').trimEnd('\n', '\r')
             codeBlocks.add(Pair(lang, code))
-            "%%CODE_PLACEHOLDER_${codeBlocks.size - 1}%%"
+            "XXXCODEBLOCKXXX${codeBlocks.size - 1}XXXENDXXX"
         }
         
         // Extract code blocks without language (including ASCII art) - flexible whitespace
         html = html.replace(Regex("```\\s*([\\s\\S]*?)```")) { match ->
             val code = match.groupValues[1].trimStart('\n', '\r').trimEnd('\n', '\r')
             codeBlocks.add(Pair("", code))
-            "%%CODE_PLACEHOLDER_${codeBlocks.size - 1}%%"
+            "XXXCODEBLOCKXXX${codeBlocks.size - 1}XXXENDXXX"
         }
         
-        // Now escape HTML to prevent XSS (code blocks are protected)
+        // Now escape HTML to prevent XSS (code blocks are protected as placeholders)
         html = html.replace("&", "&amp;")
             .replace("<", "&lt;")
             .replace(">", "&gt;")
         
-        // Restore mermaid blocks as proper mermaid divs (not escaped)
-        for ((index, mermaidContent) in mermaidBlocks.withIndex()) {
-            html = html.replace(
-                "%%MERMAID_PLACEHOLDER_$index%%",
-                "<div class=\"mermaid\">\n$mermaidContent\n</div>"
-            )
-        }
-        
-        // Restore code blocks with proper escaping inside
-        for ((index, codeBlock) in codeBlocks.withIndex()) {
-            val (lang, code) = codeBlock
-            // Escape HTML entities inside the code block
-            val escapedCode = code
-                .replace("&", "&amp;")
-                .replace("<", "&lt;")
-                .replace(">", "&gt;")
-            val langClass = if (lang.isNotEmpty()) " class=\"language-$lang\"" else ""
-            html = html.replace(
-                "%%CODE_PLACEHOLDER_$index%%",
-                "<pre><code$langClass>$escapedCode</code></pre>"
-            )
-        }
-        
-        // Inline code
+        // Inline code (but not our placeholders)
         html = html.replace(Regex("`([^`]+)`")) { match ->
             val code = match.groupValues[1]
                 .replace("&", "&amp;")
@@ -975,25 +978,68 @@ class MarkdownViewer(private val project: Project? = null) {
         html = html.replace(Regex("^-{3,}$", RegexOption.MULTILINE), "<hr>")
         html = html.replace(Regex("^\\*{3,}$", RegexOption.MULTILINE), "<hr>")
         
-        // Tables
+        // Tables - BEFORE restoring code blocks (so table detection doesn't see | inside code)
         html = convertTablesToHtml(html)
         
-        // Lists
+        // Lists - BEFORE restoring code blocks (so list detection doesn't see - inside code)
         html = convertListsToHtml(html)
+        
+        // NOW restore mermaid blocks as proper mermaid divs (after table/list processing)
+        // IMPORTANT: Escape HTML entities in mermaid content so they're preserved as text
+        // This is critical because mermaid syntax like A["text<br/>more"] contains HTML-like tags
+        // that would be parsed by the browser, but we need them preserved for mermaid.js
+        for ((index, mermaidContent) in mermaidBlocks.withIndex()) {
+            val escapedMermaid = mermaidContent
+                .replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+            html = html.replace(
+                "XXXMERMAIDBLOCKXXX${index}XXXENDXXX",
+                "<div class=\"mermaid\">\n$escapedMermaid\n</div>"
+            )
+        }
+        
+        // NOW restore code blocks with proper escaping inside (after table/list processing)
+        for ((index, codeBlock) in codeBlocks.withIndex()) {
+            val (lang, code) = codeBlock
+            // Escape HTML entities inside the code block
+            val escapedCode = code
+                .replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+            val langClass = if (lang.isNotEmpty()) " class=\"language-$lang\"" else ""
+            html = html.replace(
+                "XXXCODEBLOCKXXX${index}XXXENDXXX",
+                "<pre><code$langClass>$escapedCode</code></pre>"
+            )
+        }
         
         // Blockquotes
         html = html.replace(Regex("^&gt; (.+)$", RegexOption.MULTILINE)) { 
             "<blockquote>${it.groupValues[1]}</blockquote>"
         }
         
-        // Paragraphs
+        // Paragraphs - but NOT inside pre/code blocks
+        // First, extract pre blocks to protect them from paragraph processing
+        val preBlocks = mutableListOf<String>()
+        html = html.replace(Regex("<pre><code[^>]*>[\\s\\S]*?</code></pre>")) { match ->
+            preBlocks.add(match.value)
+            "XXXPREBLOCKXXX${preBlocks.size - 1}XXXENDXXX"
+        }
+        
+        // Now apply paragraph wrapping to remaining content
         html = html.replace(Regex("\n\n+"), "</p><p>")
         html = "<p>$html</p>"
         
+        // Restore pre blocks
+        for ((index, preBlock) in preBlocks.withIndex()) {
+            html = html.replace("XXXPREBLOCKXXX${index}XXXENDXXX", preBlock)
+        }
+        
         // Clean up empty paragraphs and fix block elements
         html = html.replace("<p></p>", "")
-        html = html.replace(Regex("<p>\\s*<(h[1-6]|hr|pre|ul|ol|table|blockquote)"), "<$1")
-        html = html.replace(Regex("</(h[1-6]|hr|pre|ul|ol|table|blockquote)>\\s*</p>"), "</$1>")
+        html = html.replace(Regex("<p>\\s*<(h[1-6]|hr|pre|ul|ol|table|blockquote|div)"), "<$1")
+        html = html.replace(Regex("</(h[1-6]|hr|pre|ul|ol|table|blockquote|div)>\\s*</p>"), "</$1>")
         
         // Emoji styling
         html = html.replace("🔴", "<span class='severity-critical'>🔴</span>")

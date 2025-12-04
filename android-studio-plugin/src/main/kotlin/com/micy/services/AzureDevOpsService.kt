@@ -447,8 +447,8 @@ After installation, restart Android Studio.""")
                         originalObjectId = originalObjectId
                     )
                     
-                    // Fetch content for non-deleted files (limit to first 8)
-                    if (files.size < 8 && file.changeType != "delete" && !file.objectId.isNullOrEmpty()) {
+                    // Track file for potential content fetch later (we'll fetch in prioritized order)
+                    if (file.changeType != "delete" && !file.objectId.isNullOrEmpty()) {
                         try {
                             // Fetch new content
                             val contentUrl = "${parsed.organization}/${parsed.project}/_apis/git/repositories/$repoId/blobs/${file.objectId}?api-version=7.0&\$format=text"
@@ -505,6 +505,36 @@ After installation, restart Android Studio.""")
             }
         } catch (e: Exception) {
             logger.error("Error fetching PR files: ${e.message}", e)
+        }
+        
+        // Limit to 10 files with content, prioritizing by change type
+        // Priority: edit (modified) > add (new) > rename
+        val filesWithContent = files.filter { !it.content.isNullOrEmpty() }
+        val filesWithoutContent = files.filter { it.content.isNullOrEmpty() }
+        
+        if (filesWithContent.size > 10) {
+            // Sort by priority: edit first, then add, then others
+            val sortedFilesWithContent = filesWithContent.sortedWith(
+                compareBy { file ->
+                    when (file.changeType) {
+                        "edit" -> 0  // Modified files first
+                        "add" -> 1   // New files second  
+                        else -> 2    // Others last
+                    }
+                }
+            )
+            
+            // Keep top 10 with content, nullify content for rest
+            val filesToKeepContent = sortedFilesWithContent.take(10).map { it.path }.toSet()
+            for (file in files) {
+                if (!file.content.isNullOrEmpty() && file.path !in filesToKeepContent) {
+                    file.content = null
+                    file.originalContent = null
+                    file.changedLines = null
+                }
+            }
+            
+            logger.info("Limited to 10 files with content out of ${filesWithContent.size}")
         }
         
         return files
