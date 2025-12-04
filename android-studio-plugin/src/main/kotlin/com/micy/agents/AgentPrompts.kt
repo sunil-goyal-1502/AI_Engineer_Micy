@@ -274,6 +274,7 @@ $filesContext
 - If lines are marked with '+', these are the CHANGED LINES - prioritize reviewing these
 - If no '+' markers are present, review the entire file content
 - Always consider how changes may impact surrounding code
+- **IGNORE TRUNCATED CONTENT**: If you see "... (truncated)" at the end of file content, DO NOT review or comment on lines beyond that point. Only review the visible lines.
 
 Find all bugs, logic errors, code quality issues, and performance problems.
 
@@ -335,6 +336,7 @@ $filesContext
 - If lines are marked with '+', these are the CHANGED LINES - prioritize security review on these
 - If no '+' markers are present, review the entire file content for security issues
 - Always consider how changes may introduce or expose security vulnerabilities
+- **IGNORE TRUNCATED CONTENT**: If you see "... (truncated)" at the end of file content, DO NOT review or comment on lines beyond that point. Only review the visible lines.
 
 Find ALL security vulnerabilities and map each to Microsoft SFI pillars/principles.
 
@@ -406,6 +408,7 @@ $filesContext
 - If lines are marked with '+', these are the CHANGED LINES - prioritize finding duplicates in these
 - If no '+' markers are present, analyze the entire file for duplications
 - Check if code duplicates existing patterns in the same or other files
+- **IGNORE TRUNCATED CONTENT**: If you see "... (truncated)" at the end of file content, DO NOT analyze lines beyond that point. Only analyze the visible lines.
 
 Find ALL code duplications:
 1. Within-file duplicates (repeated code blocks)
@@ -472,6 +475,7 @@ $filesContext
 - If lines are marked with '+', these are the CHANGED LINES - prioritize testing these
 - If no '+' markers are present, analyze all functions/methods for test coverage
 - Focus on testable public functions, methods, and classes
+- **IGNORE TRUNCATED CONTENT**: If you see "... (truncated)" at the end of file content, DO NOT generate tests for code beyond that point. Only analyze the visible lines.
 
 For each file that needs tests:
 1. Identify testable functions/methods/classes

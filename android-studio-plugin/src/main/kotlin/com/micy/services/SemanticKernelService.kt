@@ -1534,14 +1534,18 @@ DO NOT:
         return issueBlockRegex.replace(output) { matchResult ->
             val content = matchResult.groupValues[1]
             
-            // Parse fields from the block
-            val file = Regex("FILE:\\s*(.+)", RegexOption.IGNORE_CASE).find(content)?.groupValues?.get(1)?.trim() ?: "Unknown file"
+            // Parse fields from the block - use non-greedy matching up to next field or newline
+            val file = Regex("FILE:\\s*([^\\n]+)", RegexOption.IGNORE_CASE).find(content)?.groupValues?.get(1)?.trim() ?: "Unknown file"
             val line = Regex("LINE:\\s*(\\d+)", RegexOption.IGNORE_CASE).find(content)?.groupValues?.get(1)?.trim() ?: "?"
             val severity = Regex("SEVERITY:\\s*(critical|warning|suggestion)", RegexOption.IGNORE_CASE).find(content)?.groupValues?.get(1)?.lowercase() ?: "suggestion"
-            val sfiPillar = Regex("SFI_PILLAR:\\s*(.+)", RegexOption.IGNORE_CASE).find(content)?.groupValues?.get(1)?.trim() ?: "NONE"
-            val sfiPrinciple = Regex("SFI_PRINCIPLE:\\s*(.+)", RegexOption.IGNORE_CASE).find(content)?.groupValues?.get(1)?.trim() ?: "NONE"
-            val comment = Regex("COMMENT:\\s*([\\s\\S]*?)(?=SUGGESTED_CODE:|$)", RegexOption.IGNORE_CASE).find(content)?.groupValues?.get(1)?.trim() ?: ""
-            var suggestedCode = Regex("SUGGESTED_CODE:\\s*([\\s\\S]*?)$", RegexOption.IGNORE_CASE).find(content)?.groupValues?.get(1)?.trim() ?: "NONE"
+            val sfiPillar = Regex("SFI_PILLAR:\\s*([^\\n]+)", RegexOption.IGNORE_CASE).find(content)?.groupValues?.get(1)?.trim() ?: "NONE"
+            val sfiPrinciple = Regex("SFI_PRINCIPLE:\\s*([^\\n]+)", RegexOption.IGNORE_CASE).find(content)?.groupValues?.get(1)?.trim() ?: "NONE"
+            
+            // COMMENT: capture everything between COMMENT: and SUGGESTED_CODE:
+            val comment = Regex("COMMENT:\\s*([\\s\\S]*?)(?=\\nSUGGESTED_CODE:|$)", RegexOption.IGNORE_CASE).find(content)?.groupValues?.get(1)?.trim() ?: ""
+            
+            // SUGGESTED_CODE: capture everything after it to the end of the block (greedy)
+            var suggestedCode = Regex("SUGGESTED_CODE:\\s*\\n?([\\s\\S]*)", RegexOption.IGNORE_CASE).find(content)?.groupValues?.get(1)?.trim() ?: "NONE"
             
             // Detect language from file extension
             val ext = file.substringAfterLast('.', "").lowercase()
