@@ -41,13 +41,10 @@ class BugFixerAgent(BaseAgent):
         self.emit_update("")
 
         # Check if ADO is configured
-        if not self.ado_organization or not self.ado_pat:
+        if not self.ado_organization:
             self.emit_update("⚠️ **Azure DevOps not configured**")
             self.emit_update("")
-            self.emit_update("Please configure the following settings:")
-            self.emit_update("- `micy.adoOrganization`: Your ADO organization URL")
-            self.emit_update("- `micy.adoProject`: Your ADO project name")
-            self.emit_update("- `micy.adoPat`: Your Personal Access Token")
+            self.emit_update("Please run `@micy /setup` to configure Azure DevOps with Microsoft SSO.")
             self.emit_update("")
             
             # Return demo data for testing

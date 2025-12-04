@@ -53,8 +53,7 @@ export class PythonBridge {
         const config = vscode.workspace.getConfiguration('micy');
         return {
             adoOrganization: config.get<string>('adoOrganization', ''),
-            adoProject: config.get<string>('adoProject', ''),
-            adoPat: config.get<string>('adoPat', '')
+            adoProject: config.get<string>('adoProject', '')
         };
     }
 

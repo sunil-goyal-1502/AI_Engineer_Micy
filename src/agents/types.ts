@@ -83,7 +83,6 @@ export interface TaskContext {
     adoOrg?: string;
     adoProject?: string;
     adoRepo?: string;
-    adoPat?: string;
     
     // General context
     workspaceFolder?: string;

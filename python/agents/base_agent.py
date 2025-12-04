@@ -14,7 +14,6 @@ class BaseAgent(ABC):
         self.params = params
         self.ado_organization = params.get("adoOrganization", "")
         self.ado_project = params.get("adoProject", "")
-        self.ado_pat = params.get("adoPat", "")
 
     def emit_update(self, message: str) -> None:
         """Emit a streaming update to the VS Code extension."""

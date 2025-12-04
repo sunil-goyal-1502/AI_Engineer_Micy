@@ -707,11 +707,6 @@ export class SetupAgent extends BaseAgent {
                 
                 if (session) {
                     console.log('[SetupAgent] SSO sign-in successful:', session.account.label);
-                    
-                    // Update config to use Microsoft auth
-                    const config = vscode.workspace.getConfiguration('micy');
-                    await config.update('adoAuthMethod', 'microsoft', vscode.ConfigurationTarget.Global);
-                    
                     vscode.window.showInformationMessage(`✅ Signed in as ${session.account.label}`);
                     return true;
                 }

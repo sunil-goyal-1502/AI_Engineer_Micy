@@ -3660,7 +3660,7 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
         stream.markdown(`<details>\n<summary>🔧 Debug: Connection Info</summary>\n\n`);
         stream.markdown(`- **Configured Org**: \`${config.organization}\`\n`);
         stream.markdown(`- **Configured Project**: \`${config.project || '(inferred from URL)'}\`\n`);
-        stream.markdown(`- **Auth Method**: \`${config.authMethod}\`\n`);
+        stream.markdown(`- **Auth Method**: Microsoft SSO\n`);
         stream.markdown(`- **Input URL**: \`${repoInput}\`\n`);
         stream.markdown(`\n</details>\n\n`);
 
@@ -4587,14 +4587,14 @@ Be specific with actual commands and file paths from the repository. If informat
             stream.markdown('✅ **Current Configuration:**\n');
             stream.markdown(`- **Organization**: ${config.organization}\n`);
             stream.markdown(`- **Project**: ${config.project || '(inferred from URLs)'}\n`);
-            stream.markdown(`- **Auth Method**: ${config.authMethod === 'microsoft' ? 'Microsoft SSO' : 'PAT'}\n\n`);
+            stream.markdown(`- **Auth Method**: Microsoft SSO\n\n`);
             stream.markdown('---\n\n');
             stream.markdown('Would you like to reconfigure? The setup wizard will open shortly...\n');
         } else {
             stream.markdown('No Azure DevOps configuration found.\n\n');
             stream.markdown('The setup wizard will guide you through:\n');
-            stream.markdown('1. 🔐 **Authentication Method** - Microsoft SSO or PAT\n');
-            stream.markdown('2. 🏢 **Organization URL** - Your ADO organization\n');
+            stream.markdown('1. 🏢 **Organization URL** - Your ADO organization\n');
+            stream.markdown('2. 🔐 **Microsoft SSO** - Sign in with your Microsoft account\n');
             stream.markdown('\n*Note: Project is inferred automatically from PR/Bug URLs.*\n\n');
             stream.markdown('---\n\n');
             stream.markdown('Opening setup wizard...\n');

@@ -111,10 +111,12 @@ An AI-powered full-stack engineering assistant that integrates directly with VS 
    @micy /setup
    ```
    
+   This will:
+   - Prompt for your Azure DevOps organization URL
+   - Sign you in with Microsoft SSO (no PAT needed!)
+   
    Or manually configure in VS Code Settings:
    - `micy.adoOrganization`: Your ADO organization URL (e.g., `https://dev.azure.com/myorg`)
-   - `micy.adoAuthMethod`: `microsoft` (SSO) or `pat` (Personal Access Token)
-   - `micy.adoPat`: Your Personal Access Token (only if using PAT auth)
    
    **Note**: Project is automatically inferred from PR/Bug URLs - no need to configure it!
 
@@ -244,10 +246,10 @@ Click on the **AI Engineer Micy** icon in the Activity Bar to see:
 | Setting | Description | Default |
 |---------|-------------|---------|
 | `micy.adoOrganization` | Azure DevOps organization URL | `""` |
-| `micy.adoProject` | Azure DevOps project name | `""` |
-| `micy.adoAuthMethod` | Authentication method (`microsoft` or `pat`) | `"pat"` |
-| `micy.adoPat` | Personal Access Token for ADO (only needed if not using Microsoft SSO) | `""` |
+| `micy.adoProject` | Azure DevOps project name (optional - inferred from URLs) | `""` |
 | `micy.pythonPath` | Path to Python executable | `"python"` |
+
+**Note:** Authentication is handled automatically via Microsoft SSO. No PAT configuration needed!
 
 ## Development
 
