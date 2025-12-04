@@ -72,6 +72,7 @@ export interface SetupStep {
     optional?: boolean;
     status: 'pending' | 'running' | 'completed' | 'failed' | 'skipped';
     error?: string;
+    output?: string;            // Command output for validation
 }
 
 /**
@@ -309,7 +310,7 @@ export class SetupAgent extends BaseAgent {
             
             const results = await this.executeSteps(parsedDoc.steps, stream, token);
             
-            // Step 5: Report results
+            // Step 5: Report results summary
             const successCount = results.filter(r => r.status === 'completed').length;
             const failedCount = results.filter(r => r.status === 'failed').length;
             const skippedCount = results.filter(r => r.status === 'skipped').length;
@@ -320,10 +321,71 @@ export class SetupAgent extends BaseAgent {
             stream.markdown(`| ❌ Failed | ${failedCount} |\n`);
             stream.markdown(`| ⏭️ Skipped | ${skippedCount} |\n\n`);
 
+            // Step 6: Detailed execution log for validation
+            stream.markdown(`## 📋 Detailed Execution Log\n\n`);
+            stream.markdown(`<details>\n<summary>Click to expand full execution details</summary>\n\n`);
+            
+            for (const step of results) {
+                const statusIcon = step.status === 'completed' ? '✅' : 
+                                   step.status === 'failed' ? '❌' : 
+                                   step.status === 'skipped' ? '⏭️' : '⏳';
+                const statusColor = step.status === 'completed' ? 'green' : 
+                                    step.status === 'failed' ? 'red' : 'gray';
+                
+                stream.markdown(`### ${statusIcon} Step ${step.id}: ${step.description}\n\n`);
+                stream.markdown(`| Property | Value |\n|----------|-------|\n`);
+                stream.markdown(`| **Status** | ${step.status.toUpperCase()} |\n`);
+                stream.markdown(`| **Type** | ${step.type} |\n`);
+                
+                if (step.command) {
+                    stream.markdown(`| **Command** | \`${step.command.substring(0, 100)}${step.command.length > 100 ? '...' : ''}\` |\n`);
+                }
+                if (step.workingDirectory) {
+                    stream.markdown(`| **Working Dir** | \`${step.workingDirectory}\` |\n`);
+                }
+                if (step.filePath) {
+                    stream.markdown(`| **File** | \`${step.filePath}\` |\n`);
+                }
+                if (step.extensionId) {
+                    stream.markdown(`| **Extension** | \`${step.extensionId}\` |\n`);
+                }
+                
+                // Show output if available
+                if (step.output) {
+                    stream.markdown(`\n**Output:**\n\`\`\`\n${step.output.substring(0, 500)}${step.output.length > 500 ? '\n... (truncated)' : ''}\n\`\`\`\n`);
+                }
+                
+                // Show error if failed
+                if (step.error) {
+                    stream.markdown(`\n**Error:** \`${step.error}\`\n`);
+                }
+                
+                stream.markdown(`\n---\n\n`);
+            }
+            
+            stream.markdown(`</details>\n\n`);
+
+            // Quick validation checklist
+            stream.markdown(`## ✔️ Quick Validation Checklist\n\n`);
+            
+            for (const step of results) {
+                const checkbox = step.status === 'completed' ? '- [x]' : 
+                                 step.status === 'skipped' ? '- [~]' : '- [ ]';
+                const note = step.status === 'failed' ? ` ⚠️ *${step.error}*` : 
+                             step.status === 'skipped' ? ' *(skipped)*' : '';
+                stream.markdown(`${checkbox} **Step ${step.id}:** ${step.description}${note}\n`);
+            }
+            stream.markdown('\n');
+
             if (failedCount > 0) {
-                stream.markdown(`### ⚠️ Failed Steps\n`);
+                stream.markdown(`### ⚠️ Action Required for Failed Steps\n\n`);
                 results.filter(r => r.status === 'failed').forEach(step => {
-                    stream.markdown(`- **${step.description}**: ${step.error}\n`);
+                    stream.markdown(`- **${step.description}**\n`);
+                    stream.markdown(`  - Error: ${step.error}\n`);
+                    if (step.command) {
+                        stream.markdown(`  - Command: \`${step.command}\`\n`);
+                    }
+                    stream.markdown(`  - 💡 Try running manually or check prerequisites\n\n`);
                 });
             }
 
@@ -1168,6 +1230,7 @@ Return ONLY the JSON object, no other text.`;
         
         if (result.success) {
             step.status = 'completed';
+            step.output = result.stdout || 'Command completed successfully';
             stream.markdown(`✅ Command completed successfully\n`);
             
             // Track successfully cloned repos for later script discovery
@@ -1191,6 +1254,7 @@ Return ONLY the JSON object, no other text.`;
                 if (errorMatch.fix.skipStep) {
                     stream.markdown(`✅ ${errorMatch.fix.description}\n\n`);
                     step.status = 'completed';
+                    step.output = errorMatch.fix.description;
                     return;
                 }
                 
@@ -1205,6 +1269,7 @@ Return ONLY the JSON object, no other text.`;
                         
                         if (result.success) {
                             step.status = 'completed';
+                            step.output = result.stdout || 'Script executed successfully';
                             stream.markdown(`✅ Command completed successfully\n\n`);
                             return;
                         }
@@ -1320,6 +1385,7 @@ Return ONLY the JSON object, no other text.`;
             result = await this.runCommand(command, stream);
             if (result.success) {
                 step.status = 'completed';
+                step.output = result.stdout || 'Succeeded on retry';
                 stream.markdown(`✅ Command succeeded on retry\n\n`);
                 return;
             }
@@ -2307,6 +2373,7 @@ $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
         fs.writeFileSync(expandedPath, content, 'utf-8');
         
         step.status = 'completed';
+        step.output = `File created at: ${expandedPath}`;
         stream.markdown(`✅ File created\n\n`);
     }
 
@@ -2323,6 +2390,7 @@ $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
         try {
             await vscode.commands.executeCommand('workbench.extensions.installExtension', step.extensionId);
             step.status = 'completed';
+            step.output = `Extension ${step.extensionId} installed successfully`;
             stream.markdown(`✅ Extension installed\n\n`);
         } catch (error) {
             throw new Error(`Failed to install extension: ${error}`);
@@ -2353,6 +2421,7 @@ $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
         }
         
         step.status = 'completed';
+        step.output = `Authentication step initiated for ${step.authType || 'login'}`;
         stream.markdown(`✅ Authentication step initiated\n\n`);
     }
 
@@ -2368,6 +2437,7 @@ $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
         }
         
         step.status = 'completed';
+        step.output = `Verification command: ${step.command || 'manual check'}`;
         stream.markdown(`✅ Verification initiated\n\n`);
     }
 
@@ -2385,6 +2455,7 @@ $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
         );
         
         step.status = 'completed';
+        step.output = 'Manual step acknowledged by user';
         stream.markdown(`✅ Manual step acknowledged\n\n`);
     }
 
