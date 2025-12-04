@@ -1,3 +1,4 @@
+# Development and source files
 .vscode/**
 .vscode-test/**
 src/**
@@ -8,13 +9,40 @@ vsc-extension-quickstart.md
 **/.eslintrc.json
 **/*.map
 **/*.ts
-!node_modules/**
+!**/*.d.ts
+
+# Test files
+test_regex.kts
+
+# Large project folders NOT needed for VS Code extension
+android-studio-plugin/**
+vs-extension/**
+vsix_temp/**
+
+# Git
+.git/**
+.github/**
+!.github/copilot-instructions.md
+
+# VS files
+.vs/**
+
+# Node modules - bundle only what's needed
 node_modules/.bin/**
 node_modules/**/test/**
 node_modules/**/tests/**
 node_modules/**/*.md
 node_modules/**/*.ts
 node_modules/**/tsconfig.json
+node_modules/**/.github/**
+node_modules/**/docs/**
+node_modules/**/examples/**
+
+# Python cache
 python/__pycache__/**
 python/.venv/**
 **/*.pyc
+**/__pycache__/**
+
+# Build artifacts
+*.vsix
