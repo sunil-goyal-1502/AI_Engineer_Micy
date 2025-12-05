@@ -5,15 +5,20 @@
     <DisplayName>AI Engineer Micy</DisplayName>
     <Description xml:space="preserve">AI-powered engineering assistant with multi-agent orchestration for bug fixing, code review, and task planning. Integrates with Azure DevOps for seamless workflow.</Description>
     <MoreInfo>https://github.com/your-org/ai-engineer-micy</MoreInfo>
-    <License>LICENSE.txt</License>
     <Icon>Resources\MicyIcon.png</Icon>
     <Preview>false</Preview>
     <Tags>AI, Code Review, Bug Fix, Azure DevOps, Multi-Agent, Semantic Kernel</Tags>
   </Metadata>
   <Installation>
-    <InstallationTarget Id="Microsoft.VisualStudio.Community" Version="[17.0, 18.0)" />
-    <InstallationTarget Id="Microsoft.VisualStudio.Professional" Version="[17.0, 18.0)" />
-    <InstallationTarget Id="Microsoft.VisualStudio.Enterprise" Version="[17.0, 18.0)" />
+    <InstallationTarget Id="Microsoft.VisualStudio.Community" Version="[17.0, 18.0)">
+      <ProductArchitecture>amd64</ProductArchitecture>
+    </InstallationTarget>
+    <InstallationTarget Id="Microsoft.VisualStudio.Professional" Version="[17.0, 18.0)">
+      <ProductArchitecture>amd64</ProductArchitecture>
+    </InstallationTarget>
+    <InstallationTarget Id="Microsoft.VisualStudio.Enterprise" Version="[17.0, 18.0)">
+      <ProductArchitecture>amd64</ProductArchitecture>
+    </InstallationTarget>
   </Installation>
   <Dependencies>
     <Dependency Id="Microsoft.Framework.NDP" DisplayName="Microsoft .NET Framework" d:Source="Manual" Version="[4.8,)" />

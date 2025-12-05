@@ -20,6 +20,7 @@
     <StartAction>Program</StartAction>
     <StartProgram Condition="'$(DevEnvDir)' != ''">$(DevEnvDir)devenv.exe</StartProgram>
     <StartArguments>/rootsuffix Exp</StartArguments>
+    <ProjectTypeGuids>{82b43b9b-a64c-4715-b499-d71e9ca2bd60};{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}</ProjectTypeGuids>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
@@ -33,6 +34,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="Azure.Core" Version="1.44.1" />
     <PackageReference Include="Community.VisualStudio.Toolkit.17" Version="17.0.507" />
     <PackageReference Include="Microsoft.VisualStudio.SDK" Version="17.10.40171" />
     <PackageReference Include="Microsoft.VSSDK.BuildTools" Version="17.10.2179">
@@ -97,13 +99,44 @@
     <Content Include="Resources\Command.png">
       <IncludeInVSIX>true</IncludeInVSIX>
     </Content>
+    <!-- Ensure the compiled menu (ctmenu) is packaged; VSCTCompile was not placing it in the VSIX -->
+    <Content Include="Menus.ctmenu">
+      <IncludeInVSIX>true</IncludeInVSIX>
+    </Content>
   </ItemGroup>
 
-  <!-- VSCT Compilation - compiled manually, embed as resource -->
+  <!-- VSCT Compilation - compile from source -->
   <ItemGroup>
-    <EmbeddedResource Include="Menus.ctmenu">
-      <LogicalName>Menus.ctmenu</LogicalName>
-    </EmbeddedResource>
+    <VSCTCompile Include="MicyPackage.vsct">
+      <ResourceName>Menus.ctmenu</ResourceName>
+    </VSCTCompile>
   </ItemGroup>
 
+  <PropertyGroup>
+    <ResourceManifest>$(MSBuildProjectDirectory)\obj\$(Configuration)\$(TargetFramework)\resources.json</ResourceManifest>
+    <CtoFileManifest>$(MSBuildProjectDirectory)\obj\$(Configuration)\$(TargetFramework)\ctoFiles.json</CtoFileManifest>
+    <CtoCacheFile>$(MSBuildProjectDirectory)\obj\$(Configuration)\$(TargetFramework)\mergeCto.cache</CtoCacheFile>
+    <FileManifest>$(MSBuildProjectDirectory)\obj\$(Configuration)\$(TargetFramework)\files.json</FileManifest>
+    <TemplateFileManifest>$(MSBuildProjectDirectory)\obj\$(Configuration)\$(TargetFramework)\templateFiles.json</TemplateFileManifest>
+    <CreatePkgDefAssemblyToProcess>$(MSBuildProjectDirectory)\bin\$(Configuration)\$(TargetFramework)\$(AssemblyName).dll</CreatePkgDefAssemblyToProcess>
+    <PkgdefFileWithMenuEntry>$(MSBuildProjectDirectory)\$(IntermediateOutputPath)$(TargetName).pkgdef</PkgdefFileWithMenuEntry>
+    <TemplateOutputDirectory>$(MSBuildProjectDirectory)\obj\$(Configuration)\$(TargetFramework)\</TemplateOutputDirectory>
+    <CreateTemplateManifestsCacheFile>$(MSBuildProjectDirectory)\obj\$(Configuration)\$(TargetFramework)\createTemplateManifests.cache</CreateTemplateManifestsCacheFile>
+    <SourceVsixManifest>$(MSBuildProjectDirectory)\source.extension.vsixmanifest</SourceVsixManifest>
+    <CreateVsixContainerDependsOn>Build;$(CreateVsixContainerDependsOn);GeneratePkgDef</CreateVsixContainerDependsOn>
+  </PropertyGroup>
+
+  <Import Project="C:\Users\sungoyal\.nuget\packages\microsoft.vssdk.buildtools\17.10.2179\tools\VSSDK\Microsoft.VsSDK.targets" Condition="Exists('C:\Users\sungoyal\.nuget\packages\microsoft.vssdk.buildtools\17.10.2179\tools\VSSDK\Microsoft.VsSDK.targets')" />
+
+  <Target Name="DebugPaths" BeforeTargets="Build">
+    <Warning Text="IntermediateOutputPath: $(IntermediateOutputPath)" />
+    <Warning Text="ResourceManifest: $(ResourceManifest)" />
+    <Warning Text="VsSDKInstall: $(VsSDKInstall)" />
+    <Warning Text="TemplateOutputDirectory: $(TemplateOutputDirectory)" />
+  </Target>
+
+  <Target Name="DebugPkgDef" BeforeTargets="GeneratePkgDef">
+    <Message Text="GeneratePkgDefFile: $(GeneratePkgDefFile)" Importance="high" />
+    <Message Text="CreatePkgDefAssemblyToProcess: $(CreatePkgDefAssemblyToProcess)" Importance="high" />
+  </Target>
 </Project>
