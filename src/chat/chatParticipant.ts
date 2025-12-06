@@ -2949,7 +2949,7 @@ Another example with method calls:
 \`\`\`
 
 Mermaid diagram requirements (STRICT):
-- First line MUST be `flowchart TD` (prefer top-down) or `flowchart LR` (left-right)
+- First line MUST be "flowchart TD" (prefer top-down) or "flowchart LR" (left-right)
 - Do NOT include any text outside the code fence
 - Do NOT include triple backticks inside the Mermaid block
 - Use simple node IDs (letters/numbers/underscores only) and keep labels concise
@@ -3126,6 +3126,9 @@ Now analyze the PR files and generate both diagrams with proper highlighting of 
 
         // Remove stray backticks
         cleaned = cleaned.replace(/```/g, '');
+
+        // Remove parenthetical labels like (existing) that can break node IDs
+        cleaned = cleaned.replace(/\(existing\)/gi, '').trim();
 
         // Fallback placeholder if diagram is empty
         if (!cleaned.trim()) {
