@@ -60,6 +60,10 @@ const SFI_PRINCIPLES = {
     SECURE_OPERATIONS: 'Secure Operations'
 };
 
+// Batching limits for large PRs
+const MAX_BATCH_FILES = 5;            // max files per review batch
+const MAX_BATCH_CHARS = 60000;        // rough size cap per batch to protect token budget
+
 interface PRReviewData {
     prId: string;
     repoId: string;
@@ -1855,6 +1859,69 @@ ${mermaidCode}
         return codeExtensions.includes(ext) || specialFiles.includes(fileName);
     }
 
+            private createReviewBatches(
+                files: Array<{ path: string; changeType: string; content?: string }>
+            ): Array<Array<{ path: string; changeType: string; content?: string }>> {
+                if (!files || files.length === 0) {
+                    return [];
+                }
+
+                // Prioritize new files, then modified/other, and keep batches within size limits
+                const scored = files.map(file => {
+                    const contentSize = file.content ? file.content.length : 0;
+                    const priority = file.changeType === 'add' ? 0 : file.changeType === 'edit' ? 1 : 2;
+                    return { ...file, contentSize: Math.max(contentSize, 500), priority };
+                });
+
+                scored.sort((a, b) => {
+                    if (a.priority !== b.priority) {
+                        return a.priority - b.priority;
+                    }
+                    return a.contentSize - b.contentSize;
+                });
+
+                const batches: Array<Array<{ path: string; changeType: string; content?: string }>> = [];
+                let current: Array<{ path: string; changeType: string; content?: string; contentSize?: number; priority?: number }> = [];
+                let currentSize = 0;
+
+                for (const file of scored) {
+                    const wouldExceedFiles = current.length >= MAX_BATCH_FILES;
+                    const wouldExceedSize = currentSize + (file.contentSize || 0) > MAX_BATCH_CHARS;
+
+                    if (current.length > 0 && (wouldExceedFiles || wouldExceedSize)) {
+                        batches.push(current.map(f => ({ path: f.path, changeType: f.changeType, content: f.content })));
+                        current = [];
+                        currentSize = 0;
+                    }
+
+                    current.push(file);
+                    currentSize += file.contentSize || 0;
+                }
+
+                if (current.length > 0) {
+                    batches.push(current.map(f => ({ path: f.path, changeType: f.changeType, content: f.content })));
+                }
+
+                return batches;
+            }
+
+            private mergeReviewComments(comments: ReviewComment[]): ReviewComment[] {
+                const seen = new Set<string>();
+                const normalize = (text: string) => text.toLowerCase().replace(/\s+/g, ' ').trim();
+                const merged: ReviewComment[] = [];
+
+                for (const comment of comments) {
+                    const key = `${comment.filePath}:${comment.line}:${normalize(comment.comment)}`;
+                    if (seen.has(key)) {
+                        continue;
+                    }
+                    seen.add(key);
+                    merged.push(comment);
+                }
+
+                return merged;
+            }
+
     private async handleReviewCommand(
         request: vscode.ChatRequest,
         stream: vscode.ChatResponseStream,
@@ -1885,14 +1952,21 @@ ${mermaidCode}
             return { errorDetails: { message: prData.error || 'Unknown error' } };
         }
 
+        const totalFileCount = prData.totalFiles ?? (prData.files?.length || 0);
+
         stream.markdown(`### PR #${prData.prId}: ${prData.title}\n\n`);
         stream.markdown(`**Author**: ${prData.author}\n`);
         stream.markdown(`**Branch**: ${prData.sourceBranch} → ${prData.targetBranch}\n`);
-        stream.markdown(`**Files Changed**: ${prData.files?.length || 0}\n\n`);
+        stream.markdown(`**Files Changed**: ${totalFileCount}\n\n`);
 
         if (!prData.files || prData.files.length === 0) {
             stream.markdown('⚠️ No file changes found in this PR.\n');
             return {};
+        }
+
+        const loadedFileCount = prData.files.length;
+        if (prData.truncated && totalFileCount > loadedFileCount) {
+            stream.markdown(`⚠️ Large PR detected: ${totalFileCount} files changed. Showing the first ${loadedFileCount} files due to service response limits.\n`);
         }
 
         // Show files being reviewed
@@ -1905,6 +1979,9 @@ ${mermaidCode}
             stream.markdown(`- ... and ${prData.files.length - 10} more files\n`);
         }
         stream.markdown('\n---\n\n');
+
+        const reviewBatches = this.createReviewBatches(prData.files);
+        stream.markdown(`📦 Batched ${prData.files.length} file(s) into ${reviewBatches.length} batch(es) (max ${MAX_BATCH_FILES} files or ~${MAX_BATCH_CHARS} chars per batch; new files prioritized).\n\n`);
 
         // Fetch existing comments from the PR to avoid duplicates
         stream.progress('Fetching existing PR comments...');
@@ -1998,49 +2075,88 @@ ${mermaidCode}
                 const skOrchestrator = this.getSKOrchestrator();
                 skOrchestrator.configure(model, token);
 
-                const skResult = await skOrchestrator.executeCodeReview(
-                    {
-                        prId: prData.prId || '',
-                        title: prData.title || '',
-                        description: prData.description,
-                        files: (prData.files || []).map(f => ({
-                            path: f.path,
-                            content: f.content || '',
-                            changeType: f.changeType
-                        })),
-                        existingComments: existingComments.map(c => ({
-                            author: c.author,
-                            content: c.content,
-                            filePath: c.filePath,
-                            line: c.line
-                        }))
-                    },
-                    stream
-                );
+                for (let i = 0; i < reviewBatches.length; i++) {
+                    const batchFiles = reviewBatches[i];
+                    const batchLabel = `Batch ${i + 1}/${reviewBatches.length}`;
 
-                // Convert SK review results to ReviewComment format
-                reviewComments = skResult.reviews.map(r => ({
-                    filePath: r.filePath,
-                    line: r.line,
-                    comment: r.comment,
-                    severity: r.severity,
-                    suggestedCode: r.suggestedCode,
-                    sfiPillar: r.sfiPillar,
-                    sfiPrinciple: r.sfiPrinciple
-                }));
-                
-                stream.markdown(`\n✅ **SK Multi-Agent Review Complete**: Found ${reviewComments.length} issues\n\n`);
+                    stream.progress(`Step 4/5: SK review ${batchLabel} (${batchFiles.length} files)...`);
+                    stream.markdown(`### 🧩 ${batchLabel} (${batchFiles.length} file${batchFiles.length === 1 ? '' : 's'})\n`);
+                    stream.markdown(batchFiles.map(f => `- \`${f.path}\` (${f.changeType})`).join('\n') + '\n\n');
+
+                    const skResult = await skOrchestrator.executeCodeReview(
+                        {
+                            prId: prData.prId || '',
+                            title: prData.title || '',
+                            description: prData.description,
+                            files: batchFiles.map(f => ({
+                                path: f.path,
+                                content: f.content || '',
+                                changeType: f.changeType
+                            })),
+                            existingComments: existingComments.map(c => ({
+                                author: c.author,
+                                content: c.content,
+                                filePath: c.filePath,
+                                line: c.line
+                            }))
+                        },
+                        stream
+                    );
+
+                    reviewComments.push(...skResult.reviews.map(r => ({
+                        filePath: r.filePath,
+                        line: r.line,
+                        comment: r.comment,
+                        severity: r.severity,
+                        suggestedCode: r.suggestedCode,
+                        sfiPillar: r.sfiPillar,
+                        sfiPrinciple: r.sfiPrinciple
+                    })));
+                }
+
+                reviewComments = this.mergeReviewComments(reviewComments);
+                stream.markdown(`\n✅ **SK Multi-Agent Review Complete**: Found ${reviewComments.length} issues across ${reviewBatches.length} batch(es)\n\n`);
             } else {
                 // Fallback to original method if no model available
                 stream.markdown(`\n⚠️ No language model available, using fallback review...\n\n`);
-                reviewComments = await this.performAIReviewWithComments(request, stream, token, prData, existingComments);
+                for (let i = 0; i < reviewBatches.length; i++) {
+                    const batchFiles = reviewBatches[i];
+                    const batchLabel = `Batch ${i + 1}/${reviewBatches.length}`;
+                    stream.progress(`Step 4/5: Fallback review ${batchLabel}...`);
+                    stream.markdown(`### 🧩 ${batchLabel} (fallback)\n\n`);
+                    const batchComments = await this.performAIReviewWithComments(
+                        request,
+                        stream,
+                        token,
+                        { ...prData, files: batchFiles },
+                        existingComments
+                    );
+                    reviewComments.push(...batchComments);
+                }
+
+                reviewComments = this.mergeReviewComments(reviewComments);
             }
         } catch (error) {
             stream.markdown(`\n⚠️ SK review encountered an issue: ${error instanceof Error ? error.message : 'Unknown error'}\n`);
             stream.markdown(`Falling back to standard AI review...\n\n`);
             // Fallback to original method
             try {
-                reviewComments = await this.performAIReviewWithComments(request, stream, token, prData, existingComments);
+                reviewComments = [];
+                for (let i = 0; i < reviewBatches.length; i++) {
+                    const batchFiles = reviewBatches[i];
+                    const batchLabel = `Batch ${i + 1}/${reviewBatches.length}`;
+                    stream.progress(`Step 4/5: Fallback review ${batchLabel}...`);
+                    stream.markdown(`### 🧩 ${batchLabel} (fallback)\n\n`);
+                    const batchComments = await this.performAIReviewWithComments(
+                        request,
+                        stream,
+                        token,
+                        { ...prData, files: batchFiles },
+                        existingComments
+                    );
+                    reviewComments.push(...batchComments);
+                }
+                reviewComments = this.mergeReviewComments(reviewComments);
             } catch (fallbackError) {
                 stream.markdown(`\n⚠️ Fallback review also failed: ${fallbackError instanceof Error ? fallbackError.message : 'Unknown error'}\n`);
             }
@@ -3369,6 +3485,8 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
         sourceBranch?: string;
         targetBranch?: string;
         files?: Array<{ path: string; changeType: string; content?: string }>;
+        totalFiles?: number;
+        truncated?: boolean;
     }> {
         const config = SetupWizard.getConfig();
         
@@ -3447,7 +3565,7 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
                             }> 
                         };
                         
-                        // Fetch content for each changed file (limit to first 8 for performance)
+                        // Fetch content for each changed file (batch limit to control context size)
                         // ADO changeType is a bitmask - map common values
                         const getChangeTypeLabel = (changeType: number): string => {
                             // Common single values
@@ -3473,7 +3591,10 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
                             return 'edit';
                         };
 
-                        for (const change of changes.changeEntries?.slice(0, 8) || []) {
+                        const totalFiles = changes.changeEntries?.length || 0;
+                        const limitedChanges = changes.changeEntries || [];
+
+                        for (const change of limitedChanges) {
                             const filePath = change.item?.path || '';
                             const changeType = getChangeTypeLabel(change.changeType || 2);
                             
@@ -3500,6 +3621,8 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
 
                             files.push({ path: filePath, changeType, content });
                         }
+
+                        // No truncation; include all files returned by the API
                     }
                 }
             }
@@ -3515,7 +3638,9 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
                 author: prDetails.createdBy?.displayName || 'Unknown',
                 sourceBranch: prDetails.sourceRefName?.replace('refs/heads/', '') || '',
                 targetBranch: prDetails.targetRefName?.replace('refs/heads/', '') || '',
-                files
+                files,
+                totalFiles: files.length,
+                truncated: false
             };
 
         } catch (error) {
