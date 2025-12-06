@@ -41,12 +41,14 @@ export class ReviewerAgent extends BaseAgent {
 ${decisionContext}
 
 IMPORTANT RULES:
-1. Check that the code follows previous decisions - flag any contradictions
-2. Watch out for patterns that led to previous errors
-3. Be constructive and specific in feedback
-4. Categorize issues by severity: Critical, High, Medium, Low
-5. Suggest improvements, not just problems
-6. Check for: bugs, security issues, performance, readability, maintainability
+1. Focus on the diff hunks provided; do not re-review unchanged code unless the file is newly added.
+2. For newly added files, review the full file content (provided separately) as well as the diff context.
+3. Check that the code follows previous decisions - flag any contradictions.
+4. Watch out for patterns that led to previous errors.
+5. Be constructive and specific in feedback.
+6. Categorize issues by severity: Critical, High, Medium, Low.
+7. Suggest improvements, not just problems.
+8. Check for: bugs, security issues, performance, readability, maintainability.
 
 Review Format:
 ## Summary
@@ -71,19 +73,50 @@ Review Format:
             let userPrompt = `Task: ${task.title}
 Description: ${task.description}
 
+Key review guidance:
+- Review only the changes shown in the diff hunks below.
+- If a file is new (diff shows \"--- /dev/null\" or only additions), use the provided full content for holistic review.
+- Do not critique untouched code outside the hunks unless it is in a newly added file.
+
 `;
+
+            const codeSnippetMap = new Map<string, { file: string; content: string; startLine?: number }>();
+            if (task.context?.codeSnippets) {
+                for (const snippet of task.context.codeSnippets) {
+                    codeSnippetMap.set(snippet.file, snippet);
+                }
+            }
+
+            const isNewFileDiff = (diff: string): boolean => {
+                return /(^|\n)---\s+\/dev\/null/.test(diff) || /(^|\n)\+\+\+\s+[^\n]*new file mode/i.test(diff);
+            };
+
+            const seenFullContent = new Set<string>();
 
             if (task.context?.prChanges && task.context.prChanges.length > 0) {
                 userPrompt += `## Code Changes to Review\n`;
                 for (const change of task.context.prChanges) {
-                    userPrompt += `\n### File: ${change.file}\n\`\`\`diff\n${change.diff}\n\`\`\`\n`;
+                    const newFile = isNewFileDiff(change.diff);
+                    userPrompt += `\n### File: ${change.file}${newFile ? ' (new file)' : ''}\n\`\`\`diff\n${change.diff}\n\`\`\`\n`;
+
+                    if (newFile) {
+                        const full = codeSnippetMap.get(change.file);
+                        if (full) {
+                            seenFullContent.add(change.file);
+                            userPrompt += `\nFull content for newly added file:\n\`\`\`\n${full.content}\n\`\`\`\n`;
+                        }
+                    }
                 }
             }
 
             if (task.context?.codeSnippets && task.context.codeSnippets.length > 0) {
-                userPrompt += `## Code to Review\n`;
-                for (const snippet of task.context.codeSnippets) {
-                    userPrompt += `\n### File: ${snippet.file}\n\`\`\`\n${snippet.content}\n\`\`\`\n`;
+                // Include only snippets not already shown (e.g., additional new files not captured in prChanges)
+                const remaining = task.context.codeSnippets.filter(snippet => !seenFullContent.has(snippet.file));
+                if (remaining.length > 0) {
+                    userPrompt += `## Additional New Files (full content)\n`;
+                    for (const snippet of remaining) {
+                        userPrompt += `\n### File: ${snippet.file}\n\`\`\`\n${snippet.content}\n\`\`\`\n`;
+                    }
                 }
             }
 
