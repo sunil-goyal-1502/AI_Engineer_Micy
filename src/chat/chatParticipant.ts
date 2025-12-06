@@ -2948,15 +2948,17 @@ Another example with method calls:
 [Your Mermaid flowchart with styled PR changes]
 \`\`\`
 
-Mermaid diagram requirements:
-- Use flowchart TD (top-down) or LR (left-right)
-- Use descriptive node IDs
+Mermaid diagram requirements (STRICT):
+- First line MUST be `flowchart TD` (prefer top-down) or `flowchart LR` (left-right)
+- Do NOT include any text outside the code fence
+- Do NOT include triple backticks inside the Mermaid block
+- Use simple node IDs (letters/numbers/underscores only) and keep labels concise
 - Label edges with method/function names
 - Use subgraphs for logical groupings
 - **MUST USE STYLES TO HIGHLIGHT PR CHANGES:**
-  - NEW files: Use green fill - style nodeId fill:#2ecc71,stroke:#27ae60,stroke-width:3px
-  - MODIFIED files: Use yellow/orange fill - style nodeId fill:#f39c12,stroke:#e67e22,stroke-width:3px
-  - Existing files: Default style (no special styling)
+    - NEW files: Use green fill - style nodeId fill:#2ecc71,stroke:#27ae60,stroke-width:3px
+    - MODIFIED files: Use yellow/orange fill - style nodeId fill:#f39c12,stroke:#e67e22,stroke-width:3px
+    - Existing files: Default style (no special styling)
 - Add a legend subgraph explaining the colors
 
 Example Mermaid with highlighting:
@@ -3025,9 +3027,14 @@ Now analyze the PR files and generate both diagrams with proper highlighting of 
                 }
             }
 
-            // Store Mermaid diagram for the webview
+            // Store Mermaid diagram for the webview (sanitized)
             if (mermaidMatch && mermaidMatch[1]) {
-                lastMermaidDiagram = mermaidMatch[1].trim();
+                lastMermaidDiagram = this.sanitizeMermaidDiagram(mermaidMatch[1]);
+            }
+
+            // Fallback placeholder to avoid broken Mermaid rendering
+            if (!lastMermaidDiagram) {
+                lastMermaidDiagram = 'flowchart TD\n    note1["Diagram could not be generated"]';
             }
 
             // Display diagram section header
@@ -3101,6 +3108,31 @@ Now analyze the PR files and generate both diagrams with proper highlighting of 
         }
 
         return result;
+    }
+
+    /**
+     * Sanitize Mermaid diagram to reduce syntax errors when rendering
+     */
+    private sanitizeMermaidDiagram(diagram: string): string {
+        let cleaned = diagram.trim();
+
+        // Strip accidental code fences
+        cleaned = cleaned.replace(/^```mermaid\s*/i, '').replace(/```$/i, '').trim();
+
+        // Ensure a flowchart directive is present
+        if (!/^flowchart\s+(TD|LR)/i.test(cleaned)) {
+            cleaned = `flowchart TD\n${cleaned}`;
+        }
+
+        // Remove stray backticks
+        cleaned = cleaned.replace(/```/g, '');
+
+        // Fallback placeholder if diagram is empty
+        if (!cleaned.trim()) {
+            cleaned = 'flowchart TD\n    Note["Diagram unavailable"]';
+        }
+
+        return cleaned;
     }
 
     private async performAIReviewWithComments(
