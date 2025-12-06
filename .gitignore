@@ -63,8 +63,12 @@ vs-extension/.vs/
 vs-extension/MicyVS/bin/
 vs-extension/MicyVS/obj/
 vs-extension/MicyVS/vsix_package/
+vs-extension/MicyVS/.pkgdef
+vs-extension/MicyVS/extension.vsixmanifest
+vs-extension/MicyVS/out.xml
 vs-extension/vsix_temp/
 .vs/
 *.user
 *.suo
 *.cache
+.vscode/extensions.json
