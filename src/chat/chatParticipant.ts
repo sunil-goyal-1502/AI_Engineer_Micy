@@ -3246,6 +3246,9 @@ Now analyze the PR files and generate both diagrams with proper highlighting of 
         // Remove parenthetical labels like (existing) that can break node IDs
         cleaned = cleaned.replace(/\(existing\)/gi, '').trim();
 
+        // Mermaid fails on nested square brackets inside labels (e.g., A[Foo [NEW]]); convert inner brackets to parentheses
+        cleaned = cleaned.replace(/\[\[/g, '(').replace(/\]\]/g, ')');
+
         // Fallback placeholder if diagram is empty
         if (!cleaned.trim()) {
             cleaned = 'flowchart TD\n    Note["Diagram unavailable"]';
