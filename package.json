@@ -2,7 +2,7 @@
   "name": "ai-engineer-micy",
   "displayName": "AI Engineer Micy",
   "description": "AI-powered engineering assistant with chat capabilities for bug fixing, code review, and task planning",
-  "version": "0.1.1",
+  "version": "0.1.6",
   "publisher": "sungoyal",
   "license": "MIT",
   "repository": {
@@ -58,6 +58,10 @@
           {
             "name": "setup_repo",
             "description": "Setup from any documentation URL (GitHub, npm, PyPI, web pages). Usage: /setup_repo <url>"
+          },
+          {
+            "name": "s360",
+            "description": "Fetch and analyze S360 action items. Usage: /s360 or /s360 configure"
           }
         ]
       }
@@ -169,7 +173,9 @@
     "typescript": "^5.6.3"
   },
   "dependencies": {
+    "@azure/identity": "^4.13.0",
     "axios": "^1.6.0",
+    "azure-kusto-data": "^7.0.3",
     "semantic-kernel": "^0.3.0"
   }
 }

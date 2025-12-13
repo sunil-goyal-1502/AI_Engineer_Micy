@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { PythonBridge } from '../bridge/pythonBridge';
 import { TodoTreeProvider } from '../views/todoTreeProvider';
 import { SetupWizard } from '../setup/setupWizard';
+import { S360Service, EnrichedS360Item, createS360Service } from '../services/s360Service';
 import { 
     createAgentSystem, 
     AgentSystem, 
@@ -63,6 +64,10 @@ const SFI_PRINCIPLES = {
 // Batching limits for large PRs
 const MAX_BATCH_FILES = 5;            // max files per review batch
 const MAX_BATCH_CHARS = 60000;        // rough size cap per batch to protect token budget
+
+// S360 configuration storage keys
+const S360_ALIAS_KEY = 's360.alias';
+const S360_SERVICE_TREE_ID_KEY = 's360.serviceTreeId';
 
 interface PRReviewData {
     prId: string;
@@ -272,6 +277,11 @@ export class MicyChatParticipant implements vscode.Disposable {
         // Register command to open PR Review View (ADO-style)
         context.subscriptions.push(
             vscode.commands.registerCommand('micy.openPRReviewView', () => this.openPRReviewView())
+        );
+
+        // Register command to trigger S360 analysis in chat
+        context.subscriptions.push(
+            vscode.commands.registerCommand('micy.s360Analyze', () => this.triggerS360Analysis())
         );
         
         context.subscriptions.push(this.participant);
@@ -1251,6 +1261,8 @@ ${mermaidCode}
                     return await this.handleSetupCommand(stream);
                 case 'setup_repo':
                     return await this.handleSetupRepoCommand(request, stream, token);
+                case 's360':
+                    return await this.handleS360Command(request, stream, token);
                 default:
                     return await this.handleGeneralQuery(request, stream, token);
             }
@@ -4692,6 +4704,638 @@ Be specific with actual commands and file paths from the repository. If informat
         }
     }
 
+    /**
+     * Handle /s360 command - Fetch and analyze S360 action items
+     */
+    private async handleS360Command(
+        request: vscode.ChatRequest,
+        stream: vscode.ChatResponseStream,
+        token: vscode.CancellationToken
+    ): Promise<vscode.ChatResult> {
+        const prompt = request.prompt.trim().toLowerCase();
+        
+        // Handle subcommands
+        if (prompt === 'configure' || prompt === 'config' || prompt === 'setup') {
+            return await this.handleS360Configure(stream);
+        }
+
+        // Handle fix subcommand
+        if (prompt === 'fix' || prompt.startsWith('fix ')) {
+            return await this.handleS360FixCommand(request, stream, token);
+        }
+
+        // Get stored configuration
+        let alias = this.context.globalState.get<string>(S360_ALIAS_KEY);
+        let serviceTreeId = this.context.globalState.get<string>(S360_SERVICE_TREE_ID_KEY);
+
+        // If not configured, prompt user for one-time setup
+        if (!alias || !serviceTreeId) {
+            stream.markdown('## 🔧 S360 Configuration Required (One-time Setup)\n\n');
+
+            // Prompt for alias
+            const inputAlias = await vscode.window.showInputBox({
+                prompt: 'Enter your Microsoft alias (e.g., sungoyal)',
+                placeHolder: 'alias',
+                ignoreFocusOut: true
+            });
+
+            if (!inputAlias) {
+                stream.markdown('❌ Configuration cancelled. Run `/s360` again to configure.\n');
+                return {};
+            }
+
+            // Prompt for service tree ID
+            const inputServiceTreeId = await vscode.window.showInputBox({
+                prompt: 'Enter your Service Tree ID (UUID format)',
+                placeHolder: 'xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx',
+                ignoreFocusOut: true,
+                validateInput: (value) => {
+                    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+                    return uuidRegex.test(value) ? null : 'Please enter a valid UUID';
+                }
+            });
+
+            if (!inputServiceTreeId) {
+                stream.markdown('❌ Configuration cancelled. Run `/s360` again to configure.\n');
+                return {};
+            }
+
+            // Store configuration
+            alias = inputAlias;
+            serviceTreeId = inputServiceTreeId;
+            await this.context.globalState.update(S360_ALIAS_KEY, alias);
+            await this.context.globalState.update(S360_SERVICE_TREE_ID_KEY, serviceTreeId);
+
+            stream.markdown(`✅ Configuration saved!\n\n`);
+        }
+
+        // Display header
+        stream.markdown(`## 📋 S360 Action Items\n\n`);
+        stream.markdown(`**Alias**: \`${alias}\` | **Service Tree ID**: \`${serviceTreeId}\`\n\n`);
+
+        try {
+            // Create S360 service and use Kusto directly
+            const s360Service = createS360Service(this.context);
+            
+            stream.markdown('🔄 *Initializing Kusto connection to S360 database...*\n\n');
+            
+            const kustoInit = await s360Service.initializeKusto();
+            if (!kustoInit) {
+                // Fallback to MCP approach
+                stream.markdown('⚠️ *Kusto connection failed. Falling back to Copilot MCP tools...*\n\n');
+                return await this.handleS360CommandViaMCP(alias, serviceTreeId, stream);
+            }
+
+            stream.markdown('✅ *Connected to S360 Kusto database*\n\n');
+
+            // Get summary first
+            stream.markdown('### Summary\n\n');
+            const summary = await s360Service.getActionItemSummaryViaKusto(serviceTreeId, alias);
+            
+            stream.markdown(`| Metric | Count |\n`);
+            stream.markdown(`|--------|-------|\n`);
+            stream.markdown(`| **Total Items** | ${summary.total} |\n`);
+            stream.markdown(`| **Out of SLA** | ${summary.outOfSla} |\n`);
+            stream.markdown(`| **Component Governance (Code Fix)** | ${summary.componentGovernance} |\n\n`);
+
+            stream.markdown('**By Type:**\n');
+            for (const [type, count] of Object.entries(summary.byType)) {
+                if (count > 0) {
+                    stream.markdown(`- ${type}: ${count}\n`);
+                }
+            }
+            stream.markdown('\n');
+
+            // Fetch all items
+            stream.markdown('### All Action Items\n\n');
+            const allItems = await s360Service.fetchS360ItemsViaKusto(serviceTreeId, alias);
+            
+            stream.markdown('| # | Title | Due Date | SLA | Type |\n');
+            stream.markdown('|---|-------|----------|-----|------|\n');
+            
+            let i = 1;
+            for (const item of allItems) {
+                const dueDate = item.CurrentDueDate ? new Date(item.CurrentDueDate).toLocaleDateString() : 'N/A';
+                const sla = item.SLAState === 'OutOfSla' ? '❌ Out' : '✅ In';
+                const type = item.Title.startsWith('MVS-') ? '🔧 CG' : 
+                             item.Title.toLowerCase().includes('attestation') ? '📝 Attest' :
+                             item.Title.toLowerCase().includes('auth') ? '🔒 Auth' : 'Other';
+                const title = item.Title.length > 50 ? item.Title.substring(0, 47) + '...' : item.Title;
+                stream.markdown(`| ${i++} | ${title} | ${dueDate} | ${sla} | ${type} |\n`);
+            }
+            stream.markdown('\n');
+
+            // Component Governance items with details
+            if (summary.componentGovernance > 0) {
+                stream.markdown('### 🔧 Component Governance Items (Code Fix Required)\n\n');
+                
+                const cgItems = await s360Service.getComponentGovernanceItemsViaKusto(serviceTreeId, alias);
+                
+                stream.markdown('| # | Title | Component | Path | Severity | ADO |\n');
+                stream.markdown('|---|-------|-----------|------|----------|-----|\n');
+                
+                let j = 1;
+                for (const { item, details } of cgItems) {
+                    const component = details.component.split(' ')[0] || 'N/A';
+                    const path = details.path || 'N/A';
+                    const severity = details.severity || item.S360Dimensions?.cgSeverity || 'N/A';
+                    const ado = details.workItemId 
+                        ? `[#${details.workItemId}](${details.workItemUrl})` 
+                        : 'N/A';
+                    stream.markdown(`| ${j++} | ${item.Title} | \`${component}\` | \`${path}\` | ${severity} | ${ado} |\n`);
+                }
+                stream.markdown('\n');
+
+                // Fetch ADO Work Item details for enriched information
+                stream.markdown('### 📋 ADO Work Item Details\n\n');
+                stream.markdown('*Fetching details from Azure DevOps...*\n\n');
+                
+                let adoFetched = 0;
+                for (const { item, details } of cgItems) {
+                    if (details.workItemUrl && details.workItemId) {
+                        const wiInfo = s360Service.parseWorkItemUrl(details.workItemUrl);
+                        if (wiInfo) {
+                            try {
+                                const workItem = await s360Service.fetchWorkItem(wiInfo.organization, wiInfo.project, wiInfo.workItemId);
+                                if (workItem) {
+                                    adoFetched++;
+                                    stream.markdown(`#### ${item.Title}\n\n`);
+                                    stream.markdown(`**ADO Work Item**: [#${workItem.id} - ${workItem.title}](${workItem.url})\n\n`);
+                                    stream.markdown(`**State**: ${workItem.state} | **Assigned To**: ${workItem.assignedTo || 'Unassigned'}\n\n`);
+                                    
+                                    if (workItem.componentName) {
+                                        stream.markdown(`**Component**: \`${workItem.componentName}\`\n`);
+                                    }
+                                    if (workItem.currentVersion && workItem.targetVersion) {
+                                        stream.markdown(`**Version Upgrade**: \`${workItem.currentVersion}\` → \`${workItem.targetVersion}\`\n`);
+                                    }
+                                    if (workItem.affectedFiles && workItem.affectedFiles.length > 0) {
+                                        stream.markdown(`**Affected Files**:\n`);
+                                        for (const file of workItem.affectedFiles) {
+                                            stream.markdown(`- \`${file}\`\n`);
+                                        }
+                                    }
+                                    
+                                    // Show description/repro steps if available
+                                    if (workItem.description) {
+                                        const cleanDesc = workItem.description.replace(/<[^>]*>/g, '').trim();
+                                        if (cleanDesc.length > 0) {
+                                            const shortDesc = cleanDesc.length > 300 ? cleanDesc.substring(0, 297) + '...' : cleanDesc;
+                                            stream.markdown(`\n**Description**: ${shortDesc}\n`);
+                                        }
+                                    }
+                                    stream.markdown('\n---\n\n');
+                                }
+                            } catch (error) {
+                                const errMsg = error instanceof Error ? error.message : String(error);
+                                stream.markdown(`⚠️ *Could not fetch ADO details for ${item.Title}: ${errMsg}*\n\n`);
+                            }
+                        }
+                    }
+                }
+
+                if (adoFetched === 0) {
+                    stream.markdown('*No ADO work items could be fetched. The work item URLs may be missing or inaccessible.*\n\n');
+                }
+
+                stream.markdown('💡 *Run `/s360 fix` to automatically apply code fixes for these items.*\n\n');
+            }
+
+            stream.markdown('---\n');
+            stream.markdown('💡 *Use `/s360 configure` to update your settings. Use `/s360 fix` to apply fixes.*\n');
+
+            // Clean up
+            s360Service.dispose();
+
+            return {
+                metadata: {
+                    command: 's360',
+                    alias: alias,
+                    serviceTreeId: serviceTreeId,
+                    itemCount: allItems.length,
+                    cgCount: summary.componentGovernance,
+                    source: 'kusto'
+                }
+            };
+        } catch (error) {
+            const errorMsg = error instanceof Error ? error.message : String(error);
+            stream.markdown(`\n⚠️ *Error fetching via Kusto: ${errorMsg}*\n\n`);
+            stream.markdown('*Falling back to Copilot MCP tools...*\n\n');
+            return await this.handleS360CommandViaMCP(alias, serviceTreeId, stream);
+        }
+    }
+
+    /**
+     * Fallback: Handle S360 via MCP (opens Copilot chat)
+     */
+    private async handleS360CommandViaMCP(
+        alias: string, 
+        serviceTreeId: string, 
+        stream: vscode.ChatResponseStream
+    ): Promise<vscode.ChatResult> {
+        // Build the analysis query using stored config
+        const analysisQuery = `Search for active S360 action items with target ID ${serviceTreeId} and provide a complete analysis categorizing all items assigned to ${alias} by fix type (code change, configuration change, deployment change, or attestation). Group by SLA status (Out of SLA, Approaching SLA, In SLA) and provide effort estimates and recommended actions for each item.`;
+
+        stream.markdown('🔄 *Opening Copilot to fetch your S360 items with MCP tools...*\n\n');
+        stream.markdown('💡 *Use `/s360 configure` to update your settings.*\n');
+
+        // Open a new chat with the query - Copilot (without @micy) has MCP tool access
+        setTimeout(async () => {
+            try {
+                // Try to open chat with the query pre-filled and submitted
+                await vscode.commands.executeCommand('workbench.action.chat.open', {
+                    query: analysisQuery,
+                    isPartialQuery: false  // Submit immediately
+                });
+            } catch {
+                // Fallback: copy to clipboard
+                await vscode.env.clipboard.writeText(analysisQuery);
+                vscode.window.showInformationMessage(
+                    'S360 query copied! Open a new chat (Ctrl+Alt+I) and paste to analyze.',
+                    'Open Chat'
+                ).then(selection => {
+                    if (selection === 'Open Chat') {
+                        vscode.commands.executeCommand('workbench.action.chat.open');
+                    }
+                });
+            }
+        }, 500);
+
+        return {
+            metadata: {
+                command: 's360',
+                alias: alias,
+                serviceTreeId: serviceTreeId
+            }
+        };
+    }
+
+    /**
+     * Trigger S360 analysis by opening chat with the query
+     */
+    private async triggerS360Analysis(): Promise<void> {
+        const alias = this.context.globalState.get<string>(S360_ALIAS_KEY);
+        const serviceTreeId = this.context.globalState.get<string>(S360_SERVICE_TREE_ID_KEY);
+
+        if (!alias || !serviceTreeId) {
+            vscode.window.showErrorMessage('S360 not configured. Run @micy /s360 first.');
+            return;
+        }
+
+        const query = `Search for active S360 action items with target ID ${serviceTreeId} and analyze items assigned to ${alias} by fix type.`;
+        
+        // Copy to clipboard and show notification
+        await vscode.env.clipboard.writeText(query);
+        vscode.window.showInformationMessage('S360 query copied to clipboard. Paste in chat to analyze.');
+    }
+
+    /**
+     * Handle S360 configuration
+     */
+    private async handleS360Configure(stream: vscode.ChatResponseStream): Promise<vscode.ChatResult> {
+        stream.markdown('## 🔧 S360 Configuration\n\n');
+
+        const currentAlias = this.context.globalState.get<string>(S360_ALIAS_KEY);
+        const currentServiceTreeId = this.context.globalState.get<string>(S360_SERVICE_TREE_ID_KEY);
+
+        if (currentAlias || currentServiceTreeId) {
+            stream.markdown('**Current Configuration:**\n');
+            stream.markdown(`- Alias: ${currentAlias || 'Not set'}\n`);
+            stream.markdown(`- Service Tree ID: ${currentServiceTreeId || 'Not set'}\n\n`);
+        }
+
+        // Prompt for new alias
+        const inputAlias = await vscode.window.showInputBox({
+            prompt: 'Enter your Microsoft alias',
+            placeHolder: 'alias',
+            value: currentAlias,
+            ignoreFocusOut: true
+        });
+
+        if (!inputAlias) {
+            stream.markdown('❌ Configuration cancelled.\n');
+            return {};
+        }
+
+        // Prompt for service tree ID
+        const inputServiceTreeId = await vscode.window.showInputBox({
+            prompt: 'Enter your Service Tree ID (UUID format)',
+            placeHolder: 'xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx',
+            value: currentServiceTreeId,
+            ignoreFocusOut: true,
+            validateInput: (value) => {
+                const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+                return uuidRegex.test(value) ? null : 'Please enter a valid UUID';
+            }
+        });
+
+        if (!inputServiceTreeId) {
+            stream.markdown('❌ Configuration cancelled.\n');
+            return {};
+        }
+
+        // Save configuration
+        await this.context.globalState.update(S360_ALIAS_KEY, inputAlias);
+        await this.context.globalState.update(S360_SERVICE_TREE_ID_KEY, inputServiceTreeId);
+
+        stream.markdown(`✅ **Configuration Updated!**\n\n`);
+        stream.markdown(`- **Alias**: ${inputAlias}\n`);
+        stream.markdown(`- **Service Tree ID**: ${inputServiceTreeId}\n\n`);
+        stream.markdown('Run `/s360` to fetch and analyze your action items.\n');
+
+        return {};
+    }
+
+    /**
+     * Handle /s360 fix command - Fetch code-fixable S360 items and prepare fixes
+     */
+    private async handleS360FixCommand(
+        request: vscode.ChatRequest,
+        stream: vscode.ChatResponseStream,
+        token: vscode.CancellationToken
+    ): Promise<vscode.ChatResult> {
+        // Get stored configuration
+        const alias = this.context.globalState.get<string>(S360_ALIAS_KEY);
+        const serviceTreeId = this.context.globalState.get<string>(S360_SERVICE_TREE_ID_KEY);
+
+        if (!alias || !serviceTreeId) {
+            stream.markdown('## ⚠️ S360 Not Configured\n\n');
+            stream.markdown('Please run `/s360` first to configure your alias and service tree ID.\n');
+            return {};
+        }
+
+        // Get current workspace folder
+        const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
+        if (!workspaceFolder) {
+            stream.markdown('## ⚠️ No Workspace Open\n\n');
+            stream.markdown('Please open a workspace/repository before running `/s360 fix`.\n');
+            return {};
+        }
+
+        const workspacePath = workspaceFolder.uri.fsPath;
+        const workspaceName = workspaceFolder.name;
+
+        // Display header
+        stream.markdown(`## 🔧 S360 Code Fix Mode\n\n`);
+        stream.markdown(`**Alias**: \`${alias}\`\n`);
+        stream.markdown(`**Service Tree ID**: \`${serviceTreeId}\`\n`);
+        stream.markdown(`**Workspace**: \`${workspaceName}\`\n\n`);
+
+        try {
+            // Create S360 service and authenticate
+            const s360Service = createS360Service(this.context);
+            
+            stream.markdown('### Step 1: Authenticating with Azure...\n\n');
+            
+            const adoAuth = await s360Service.authenticateADO();
+            if (!adoAuth) {
+                stream.markdown('⚠️ ADO authentication failed. Will try to proceed with S360 only.\n\n');
+            } else {
+                stream.markdown('✅ ADO authentication successful\n\n');
+            }
+
+            // Fetch S360 items
+            stream.markdown('### Step 2: Fetching S360 Action Items...\n\n');
+            
+            let s360Items: any[] = [];
+            try {
+                s360Items = await s360Service.fetchS360Items(serviceTreeId);
+                stream.markdown(`✅ Found ${s360Items.length} S360 items\n\n`);
+            } catch (s360Error) {
+                // S360 direct API might not be accessible, show instructions
+                stream.markdown('⚠️ **S360 Direct API Access Not Available**\n\n');
+                stream.markdown('The S360 API requires internal Microsoft network access. Please use one of these alternatives:\n\n');
+                stream.markdown('1. **Use Copilot Chat directly** (without @micy) - it has S360 MCP tool access\n');
+                stream.markdown('2. **Run from corpnet** or VPN connected to Microsoft network\n\n');
+                
+                // Provide the query for manual use
+                const manualQuery = `Search for active S360 action items with target ID ${serviceTreeId}. For each MVS/Component Governance item, fetch the linked ADO work item to get component name, version, and files to update. Then apply fixes to this workspace: ${workspacePath}`;
+                
+                stream.markdown('**Copy this query to a new Copilot chat:**\n');
+                stream.markdown('```\n' + manualQuery + '\n```\n\n');
+                
+                await vscode.env.clipboard.writeText(manualQuery);
+                stream.markdown('📋 Query copied to clipboard!\n');
+                
+                return {
+                    metadata: {
+                        command: 's360_fix',
+                        error: 'S360 API not accessible',
+                        fallbackQuery: manualQuery
+                    }
+                };
+            }
+
+            if (s360Items.length === 0) {
+                stream.markdown('ℹ️ No S360 action items found for this service.\n');
+                return {};
+            }
+
+            // Analyze and enrich items
+            stream.markdown('### Step 3: Analyzing Items & Fetching ADO Work Item Details...\n\n');
+            
+            const enrichedItems = await s360Service.enrichS360Items(s360Items, (msg) => {
+                stream.markdown(`  ${msg}\n`);
+            });
+
+            // Display summary
+            stream.markdown('\n' + s360Service.formatItemsAsMarkdown(enrichedItems) + '\n');
+
+            // Filter code-fixable items
+            const codeFixItems = enrichedItems.filter(item => item.requiresCodeFix);
+            
+            if (codeFixItems.length === 0) {
+                stream.markdown('### ℹ️ No Code-Fixable Items\n\n');
+                stream.markdown('All S360 items are configuration, attestation, or deployment related - no code changes needed.\n');
+                return {};
+            }
+
+            // Step 4: Use AI to apply fixes
+            stream.markdown(`### Step 4: Preparing AI-Assisted Fixes for ${codeFixItems.length} Items...\n\n`);
+            
+            // Build context for each fix item
+            const fixContext: string[] = [];
+            
+            for (const item of codeFixItems) {
+                stream.markdown(`\n#### 📋 ${item.s360Item.Title}\n\n`);
+                
+                // Extract component details from various sources
+                let componentName = item.componentName;
+                let currentVersion = item.currentVersion;
+                let pathHint = '';
+                
+                // Source 1: S360Dimensions.cgComponent
+                const cgComponent = item.s360Item.S360Dimensions?.cgComponent || item.s360Item.CustomDimensions?.cgComponent;
+                if (cgComponent && !componentName) {
+                    const cgMatch = cgComponent.match(/^([A-Za-z0-9._-]+)\s+(\d+\.\d+\.\d+(?:\.\d+)?)/i);
+                    if (cgMatch) {
+                        componentName = cgMatch[1];
+                        currentVersion = cgMatch[2];
+                    }
+                }
+                
+                // Source 2: Parse from S360 item title
+                if (!componentName) {
+                    const titleMatch = item.s360Item.Title.match(/in\s+([A-Za-z0-9._-]+)\s+(\d+\.\d+\.\d+(?:\.\d+)?)/i);
+                    if (titleMatch) {
+                        componentName = titleMatch[1];
+                        currentVersion = titleMatch[2];
+                    }
+                }
+                
+                // Source 3: ADO Work Item
+                if (!componentName && item.adoWorkItem?.componentName) {
+                    componentName = item.adoWorkItem.componentName;
+                    currentVersion = item.adoWorkItem.currentVersion;
+                }
+                
+                // Get path hint
+                pathHint = item.s360Item.S360Dimensions?.cgPath || 
+                           item.s360Item.CustomDimensions?.cgPath || 
+                           item.affectedFiles?.[0] || '';
+                
+                // Display what we found
+                if (componentName) {
+                    stream.markdown(`- **Component**: \`${componentName}\`\n`);
+                    stream.markdown(`- **Vulnerable Version**: ${currentVersion || 'unknown'}\n`);
+                    if (pathHint) {
+                        stream.markdown(`- **Path Hint**: \`${pathHint}\`\n`);
+                    }
+                    if (item.adoWorkItem) {
+                        stream.markdown(`- **ADO Work Item**: [#${item.adoWorkItem.id}](${item.adoWorkItem.url})\n`);
+                    }
+                    stream.markdown(`- **S360 URL**: [View Alert](${item.s360Item.URL})\n`);
+                    
+                    // Add to fix context
+                    fixContext.push(`
+## Component Governance Fix Required
+
+**Alert ID**: ${item.s360Item.Title}
+**Component/Package**: ${componentName}
+**Vulnerable Version**: ${currentVersion || 'unknown'}
+**Path Hint**: ${pathHint || 'Not specified'}
+**S360 URL**: ${item.s360Item.URL}
+${item.adoWorkItem ? `**ADO Work Item**: #${item.adoWorkItem.id} - ${item.adoWorkItem.title}` : ''}
+
+**Task**: Find this NuGet package in the workspace's .csproj or Directory.Packages.props files and upgrade it to the latest safe version. If the file path hint points to a specific file, prioritize that file.
+`);
+                } else {
+                    stream.markdown(`⚠️ Could not extract component details from S360 data.\n`);
+                    stream.markdown(`- **S360 URL**: [View Alert](${item.s360Item.URL})\n`);
+                    
+                    fixContext.push(`
+## Component Governance Fix Required (Manual Details Needed)
+
+**Alert ID**: ${item.s360Item.Title}
+**S360 URL**: ${item.s360Item.URL}
+${item.adoWorkItem ? `**ADO Work Item**: #${item.adoWorkItem.id} - ${item.adoWorkItem.title}` : ''}
+
+**Task**: Open the S360 URL above to get component details, then find and upgrade the vulnerable package.
+`);
+                }
+                stream.markdown('\n');
+            }
+
+            // Build the AI prompt
+            const aiPrompt = `# S360 Component Governance Fixes Required
+
+I need to fix ${codeFixItems.length} Component Governance security alert(s) in this workspace.
+
+**Workspace**: ${workspaceName}
+**Workspace Path**: ${workspacePath}
+
+## Instructions
+
+For each component below:
+1. Search for the package in .csproj files and Directory.Packages.props files
+2. Find the current version being used
+3. Look up the latest safe version (you can use NuGet API or suggest checking nuget.org)
+4. Update the version in the appropriate file(s)
+5. Show me the changes made
+
+If a file mentioned in "Path Hint" doesn't exist in this workspace, let me know - it may be in a different repository.
+
+${fixContext.join('\n---\n')}
+
+Please proceed with finding and fixing these packages. Show me exactly what changes you're making.`;
+
+            stream.markdown('---\n\n');
+            stream.markdown('### 🤖 Ready to Hand Off to Copilot\n\n');
+            stream.markdown('I\'ve gathered all the component details above.\n\n');
+            
+            // Copy the prompt to clipboard
+            await vscode.env.clipboard.writeText(aiPrompt);
+            stream.markdown('📋 **Fix prompt copied to clipboard!**\n\n');
+            
+            stream.markdown('**To apply fixes, I\'ll open a new Copilot chat where Copilot can:**\n');
+            stream.markdown('1. Search for each package in your workspace files\n');
+            stream.markdown('2. Identify current versions\n');
+            stream.markdown('3. Apply version upgrades using file edit tools\n\n');
+            
+            stream.markdown('---\n\n');
+            
+            // Open a new Copilot chat with the prompt - Copilot (without @micy) has full tool access
+            stream.markdown('🚀 **Opening Copilot chat to apply fixes...**\n\n');
+            
+            // Use setTimeout to allow the stream to finish before opening new chat
+            setTimeout(async () => {
+                try {
+                    // Open chat with the prompt - use isPartialQuery: false to submit immediately
+                    await vscode.commands.executeCommand('workbench.action.chat.open', {
+                        query: aiPrompt,
+                        isPartialQuery: false  // Submit the query immediately
+                    });
+                } catch (cmdError) {
+                    // If that doesn't work, try alternate approach
+                    try {
+                        await vscode.commands.executeCommand('workbench.action.chat.newChat');
+                        // Small delay then paste and submit
+                        setTimeout(async () => {
+                            await vscode.commands.executeCommand('editor.action.clipboardPasteAction');
+                            await vscode.commands.executeCommand('workbench.action.chat.submitAction');
+                        }, 500);
+                    } catch {
+                        vscode.window.showInformationMessage(
+                            '📋 Fix prompt copied! Open a new Copilot chat (Ctrl+Alt+I) and paste (Ctrl+V) to apply fixes.'
+                        );
+                    }
+                }
+            }, 1000);
+
+            stream.markdown('💡 **Tip**: If the chat doesn\'t open automatically, press `Ctrl+Alt+I` to open Copilot and paste the prompt.\n\n');
+            stream.markdown('---\n\n');
+            stream.markdown('### Next Steps (after Copilot applies fixes)\n\n');
+            stream.markdown('1. Review the changes Copilot makes\n');
+            stream.markdown('2. If Copilot can\'t find files, check if you have the correct repository open\n');
+            stream.markdown('3. Build and test the project: `dotnet build`\n');
+            stream.markdown('4. Commit changes and create a PR\n');
+            stream.markdown('5. Mark S360 items as resolved\n');
+
+            return {
+                metadata: {
+                    command: 's360_fix',
+                    alias: alias,
+                    serviceTreeId: serviceTreeId,
+                    workspace: workspacePath,
+                    itemsProcessed: codeFixItems.length,
+                    mode: 'ai-assisted'
+                }
+            };
+
+        } catch (error) {
+            const errorMsg = error instanceof Error ? error.message : String(error);
+            stream.markdown(`\n❌ **Error**: ${errorMsg}\n`);
+            return { errorDetails: { message: errorMsg } };
+        }
+    }
+
+    /**
+     * Escape special regex characters in a string
+     */
+    private escapeRegex(str: string): string {
+        return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+
     private async handleGeneralQuery(
         request: vscode.ChatRequest,
         stream: vscode.ChatResponseStream,
@@ -4703,7 +5347,9 @@ Be specific with actual commands and file paths from the repository. If informat
         stream.markdown('- **`/bug <ADO-BUG-ID>`** - Fetch bug details, analyze, and prepare a fix\n');
         stream.markdown('- **`/review <ADO-PR-URL>`** - Review code in a Pull Request\n');
         stream.markdown('- **`/analyze <ADO-REPO-URL>`** - Analyze an ADO repository in detail\n');
-        stream.markdown('- **`/task <description>`** - Plan and execute complex tasks\n\n');
+        stream.markdown('- **`/task <description>`** - Plan and execute complex tasks\n');
+        stream.markdown('- **`/s360`** - Fetch and analyze S360 action items\n');
+        stream.markdown('- **`/s360 fix`** - Auto-fix code-related S360 items in current repo\n\n');
 
         // Show configuration status
         if (!SetupWizard.isConfigured()) {
