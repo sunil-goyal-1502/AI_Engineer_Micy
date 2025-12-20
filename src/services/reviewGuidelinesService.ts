@@ -798,11 +798,12 @@ Or respond with just: NO_NEW_PATTERNS`;
 
         progressCallback?.('Analyzing PR comments for patterns...');
 
-        // Group comments by type/category using LLM
+        // Group comments by type/category using LLM (batched processing)
         const categorizedPatterns = await this.categorizeCommentsWithLLM(
             prComments,
             model,
-            token
+            token,
+            progressCallback
         );
 
         const totalPatterns = Object.values(categorizedPatterns).flat().length;
@@ -871,24 +872,76 @@ Or respond with just: NO_NEW_PATTERNS`;
 
     /**
      * Use LLM to categorize and extract patterns from PR comments
-     * Enhanced version with more categories, examples, and must-have detection
+     * Enhanced version with BATCHED processing for large comment sets
      */
     private async categorizeCommentsWithLLM(
         comments: Array<{ prId: string; author: string; content: string; filePath?: string; isResolved?: boolean }>,
         model: vscode.LanguageModelChat,
-        token: vscode.CancellationToken
+        token: vscode.CancellationToken,
+        progressCallback?: (message: string) => void
     ): Promise<ReturnType<typeof ReviewGuidelinesService.prototype.createEnhancedPatternResult>> {
-        // Sample comments if there are too many (to stay within context limits)
-        const maxComments = 150;
-        const sampledComments = comments.length > maxComments 
-            ? comments.sort(() => Math.random() - 0.5).slice(0, maxComments)
-            : comments;
+        const BATCH_SIZE = 50; // Process 50 comments at a time
+        const totalComments = comments.length;
+        
+        // Split comments into batches
+        const batches: Array<typeof comments> = [];
+        for (let i = 0; i < comments.length; i += BATCH_SIZE) {
+            batches.push(comments.slice(i, i + BATCH_SIZE));
+        }
 
-        const commentsText = sampledComments.map((c, i) => 
+        console.log(`[ReviewGuidelines] Processing ${totalComments} comments in ${batches.length} batches of ~${BATCH_SIZE}`);
+        progressCallback?.(`Processing ${totalComments} comments in ${batches.length} batches...`);
+
+        // Process each batch and collect results
+        const batchResults: Array<ReturnType<typeof this.createEnhancedPatternResult>> = [];
+
+        for (let batchIndex = 0; batchIndex < batches.length; batchIndex++) {
+            if (token.isCancellationRequested) {
+                console.log('[ReviewGuidelines] Cancellation requested, stopping batch processing');
+                break;
+            }
+
+            const batch = batches[batchIndex];
+            progressCallback?.(`Analyzing batch ${batchIndex + 1}/${batches.length} (${batch.length} comments)...`);
+
+            const batchResult = await this.processSingleBatch(batch, model, token, batchIndex + 1, batches.length);
+            batchResults.push(batchResult);
+
+            // Small delay between batches to avoid rate limiting
+            if (batchIndex < batches.length - 1) {
+                await new Promise(resolve => setTimeout(resolve, 500));
+            }
+        }
+
+        // Merge all batch results
+        progressCallback?.('Merging patterns from all batches...');
+        const mergedPatterns = this.mergeBatchResults(batchResults);
+
+        // If we had multiple batches, run a consolidation pass to deduplicate and refine
+        if (batches.length > 1) {
+            progressCallback?.('Consolidating and deduplicating guidelines...');
+            const consolidatedPatterns = await this.consolidatePatterns(mergedPatterns, model, token);
+            return consolidatedPatterns;
+        }
+
+        return mergedPatterns;
+    }
+
+    /**
+     * Process a single batch of comments
+     */
+    private async processSingleBatch(
+        comments: Array<{ prId: string; author: string; content: string; filePath?: string; isResolved?: boolean }>,
+        model: vscode.LanguageModelChat,
+        token: vscode.CancellationToken,
+        batchNum: number,
+        totalBatches: number
+    ): Promise<ReturnType<typeof this.createEnhancedPatternResult>> {
+        const commentsText = comments.map((c, i) => 
             `[${i + 1}] ${c.author}${c.filePath ? ` on ${c.filePath}` : ''}: "${c.content}"`
         ).join('\n');
 
-        const prompt = `You are an expert code review analyst. Analyze these ${sampledComments.length} code review comments from the team's PR history and extract comprehensive guidelines.
+        const prompt = `You are an expert code review analyst. Analyze these ${comments.length} code review comments (batch ${batchNum}/${totalBatches}) from a team's PR history and extract comprehensive guidelines.
 
 ## REVIEW COMMENTS TO ANALYZE:
 
@@ -919,30 +972,25 @@ Extract REUSABLE patterns that should become team guidelines. For each guideline
 ## RESPONSE FORMAT (JSON):
 
 {
-    "mustHaveGuidelines": [
-        {"text": "Never commit hardcoded credentials", "example": "// BAD: const apiKey = 'sk-xxx'\\n// GOOD: const apiKey = process.env.API_KEY"}
-    ],
-    "codingStandards": [
-        {"text": "Use early returns to reduce nesting", "example": "// Instead of nested if-else, return early for invalid cases"}
-    ],
-    "securityGuidelines": [{"text": "...", "example": "..."}],
-    "namingConventions": [{"text": "...", "example": "..."}],
-    "testingRequirements": [{"text": "...", "example": "..."}],
-    "architecturalGuidelines": [{"text": "...", "example": "..."}],
-    "performanceGuidelines": [{"text": "...", "example": "..."}],
-    "telemetryGuidelines": [{"text": "...", "example": "..."}],
-    "modularityGuidelines": [{"text": "...", "example": "..."}],
-    "documentationGuidelines": [{"text": "...", "example": "..."}],
-    "errorHandlingGuidelines": [{"text": "...", "example": "..."}],
-    "learnedPatterns": [{"text": "...", "example": "..."}]
+    "mustHaveGuidelines": [{"text": "rule", "example": "code example or null"}],
+    "codingStandards": [{"text": "rule", "example": "code example or null"}],
+    "securityGuidelines": [],
+    "namingConventions": [],
+    "testingRequirements": [],
+    "architecturalGuidelines": [],
+    "performanceGuidelines": [],
+    "telemetryGuidelines": [],
+    "modularityGuidelines": [],
+    "documentationGuidelines": [],
+    "errorHandlingGuidelines": [],
+    "learnedPatterns": []
 }
 
-Extract 2-5 guidelines per category where patterns exist. Leave category empty [] if no relevant comments.
-Include concrete code examples when the comment suggests a specific pattern.
+Extract 1-3 guidelines per category where patterns exist in THIS BATCH. Leave category empty [] if no relevant comments.
 RESPOND ONLY WITH THE JSON OBJECT, no additional text.`;
 
         try {
-            console.log(`[ReviewGuidelines] Sending ${sampledComments.length} comments to LLM for enhanced pattern analysis...`);
+            console.log(`[ReviewGuidelines] Processing batch ${batchNum}/${totalBatches} with ${comments.length} comments...`);
             
             const messages = [vscode.LanguageModelChatMessage.User(prompt)];
             const response = await model.sendRequest(messages, {}, token);
@@ -952,61 +1000,186 @@ RESPOND ONLY WITH THE JSON OBJECT, no additional text.`;
                 responseText += chunk;
             }
 
-            console.log(`[ReviewGuidelines] LLM response length: ${responseText.length} chars`);
-            console.log(`[ReviewGuidelines] LLM response preview: ${responseText.substring(0, 500)}...`);
-
-            // Parse JSON from response - try to find the JSON object
+            // Parse JSON from response
             const jsonMatch = responseText.match(/\{[\s\S]*\}/);
             if (jsonMatch) {
                 try {
                     const parsed = JSON.parse(jsonMatch[0]);
-                    
-                    // Helper to normalize array items to {text, example} format
-                    const normalizeItems = (items: any[]): Array<{ text: string; example?: string }> => {
-                        if (!Array.isArray(items)) return [];
-                        return items.map(item => {
-                            if (typeof item === 'string') {
-                                return { text: item };
-                            }
-                            return { text: item.text || String(item), example: item.example };
-                        });
-                    };
-
-                    const result = {
-                        mustHaveGuidelines: normalizeItems(parsed.mustHaveGuidelines),
-                        codingStandards: normalizeItems(parsed.codingStandards),
-                        securityGuidelines: normalizeItems(parsed.securityGuidelines),
-                        namingConventions: normalizeItems(parsed.namingConventions),
-                        testingRequirements: normalizeItems(parsed.testingRequirements),
-                        architecturalGuidelines: normalizeItems(parsed.architecturalGuidelines),
-                        performanceGuidelines: normalizeItems(parsed.performanceGuidelines),
-                        telemetryGuidelines: normalizeItems(parsed.telemetryGuidelines),
-                        modularityGuidelines: normalizeItems(parsed.modularityGuidelines),
-                        documentationGuidelines: normalizeItems(parsed.documentationGuidelines),
-                        errorHandlingGuidelines: normalizeItems(parsed.errorHandlingGuidelines),
-                        learnedPatterns: normalizeItems(parsed.learnedPatterns)
-                    };
-                    
+                    const result = this.normalizePatternResult(parsed);
                     const totalPatterns = Object.values(result).flat().length;
-                    console.log(`[ReviewGuidelines] Successfully extracted ${totalPatterns} patterns (including ${result.mustHaveGuidelines.length} must-have rules)`);
+                    console.log(`[ReviewGuidelines] Batch ${batchNum}: extracted ${totalPatterns} patterns`);
                     return result;
                 } catch (parseError) {
-                    console.error('[ReviewGuidelines] JSON parse error:', parseError);
-                    console.error('[ReviewGuidelines] Attempted to parse:', jsonMatch[0].substring(0, 500));
+                    console.error(`[ReviewGuidelines] Batch ${batchNum} JSON parse error:`, parseError);
                 }
             } else {
-                console.warn('[ReviewGuidelines] No JSON object found in response');
-                console.warn('[ReviewGuidelines] Full response:', responseText);
+                console.warn(`[ReviewGuidelines] Batch ${batchNum}: No JSON found in response`);
             }
         } catch (error) {
-            console.error('[ReviewGuidelines] Error during LLM request:', error);
-            // Show user-visible error
-            vscode.window.showWarningMessage(`Pattern extraction encountered an issue: ${error instanceof Error ? error.message : 'Unknown error'}`);
+            console.error(`[ReviewGuidelines] Batch ${batchNum} error:`, error);
         }
 
-        // Return empty categories if parsing fails
-        console.warn('[ReviewGuidelines] Returning empty patterns due to parsing failure');
         return this.createEnhancedPatternResult();
+    }
+
+    /**
+     * Normalize parsed JSON to our pattern result format
+     */
+    private normalizePatternResult(parsed: any): ReturnType<typeof this.createEnhancedPatternResult> {
+        const normalizeItems = (items: any[]): Array<{ text: string; example?: string }> => {
+            if (!Array.isArray(items)) return [];
+            return items.map(item => {
+                if (typeof item === 'string') {
+                    return { text: item };
+                }
+                return { text: item.text || String(item), example: item.example };
+            }).filter(item => item.text && item.text.length > 0);
+        };
+
+        return {
+            mustHaveGuidelines: normalizeItems(parsed.mustHaveGuidelines),
+            codingStandards: normalizeItems(parsed.codingStandards),
+            securityGuidelines: normalizeItems(parsed.securityGuidelines),
+            namingConventions: normalizeItems(parsed.namingConventions),
+            testingRequirements: normalizeItems(parsed.testingRequirements),
+            architecturalGuidelines: normalizeItems(parsed.architecturalGuidelines),
+            performanceGuidelines: normalizeItems(parsed.performanceGuidelines),
+            telemetryGuidelines: normalizeItems(parsed.telemetryGuidelines),
+            modularityGuidelines: normalizeItems(parsed.modularityGuidelines),
+            documentationGuidelines: normalizeItems(parsed.documentationGuidelines),
+            errorHandlingGuidelines: normalizeItems(parsed.errorHandlingGuidelines),
+            learnedPatterns: normalizeItems(parsed.learnedPatterns)
+        };
+    }
+
+    /**
+     * Merge results from multiple batches
+     */
+    private mergeBatchResults(
+        batchResults: Array<ReturnType<typeof this.createEnhancedPatternResult>>
+    ): ReturnType<typeof this.createEnhancedPatternResult> {
+        const merged = this.createEnhancedPatternResult();
+
+        for (const batch of batchResults) {
+            merged.mustHaveGuidelines.push(...batch.mustHaveGuidelines);
+            merged.codingStandards.push(...batch.codingStandards);
+            merged.securityGuidelines.push(...batch.securityGuidelines);
+            merged.namingConventions.push(...batch.namingConventions);
+            merged.testingRequirements.push(...batch.testingRequirements);
+            merged.architecturalGuidelines.push(...batch.architecturalGuidelines);
+            merged.performanceGuidelines.push(...batch.performanceGuidelines);
+            merged.telemetryGuidelines.push(...batch.telemetryGuidelines);
+            merged.modularityGuidelines.push(...batch.modularityGuidelines);
+            merged.documentationGuidelines.push(...batch.documentationGuidelines);
+            merged.errorHandlingGuidelines.push(...batch.errorHandlingGuidelines);
+            merged.learnedPatterns.push(...batch.learnedPatterns);
+        }
+
+        const totalPatterns = Object.values(merged).flat().length;
+        console.log(`[ReviewGuidelines] Merged ${batchResults.length} batches: ${totalPatterns} total patterns`);
+
+        return merged;
+    }
+
+    /**
+     * Consolidate and deduplicate patterns from multiple batches using LLM
+     */
+    private async consolidatePatterns(
+        patterns: ReturnType<typeof this.createEnhancedPatternResult>,
+        model: vscode.LanguageModelChat,
+        token: vscode.CancellationToken
+    ): Promise<ReturnType<typeof this.createEnhancedPatternResult>> {
+        const totalPatterns = Object.values(patterns).flat().length;
+        
+        // If not many patterns, skip consolidation
+        if (totalPatterns <= 20) {
+            console.log('[ReviewGuidelines] Few patterns, skipping consolidation');
+            return patterns;
+        }
+
+        // Build a summary of all patterns for consolidation
+        const formatCategory = (name: string, items: Array<{ text: string; example?: string }>): string => {
+            if (items.length === 0) return '';
+            return `## ${name}\n${items.map((item, i) => `${i + 1}. ${item.text}`).join('\n')}`;
+        };
+
+        const patternsSummary = [
+            formatCategory('MUST HAVE', patterns.mustHaveGuidelines),
+            formatCategory('Coding Standards', patterns.codingStandards),
+            formatCategory('Security', patterns.securityGuidelines),
+            formatCategory('Naming Conventions', patterns.namingConventions),
+            formatCategory('Testing', patterns.testingRequirements),
+            formatCategory('Architecture', patterns.architecturalGuidelines),
+            formatCategory('Performance', patterns.performanceGuidelines),
+            formatCategory('Telemetry & Logging', patterns.telemetryGuidelines),
+            formatCategory('Code Modularity', patterns.modularityGuidelines),
+            formatCategory('Documentation', patterns.documentationGuidelines),
+            formatCategory('Error Handling', patterns.errorHandlingGuidelines),
+            formatCategory('Other Patterns', patterns.learnedPatterns)
+        ].filter(s => s.length > 0).join('\n\n');
+
+        const prompt = `You are consolidating code review guidelines extracted from multiple batches of PR comments.
+
+## RAW PATTERNS (may have duplicates and overlaps):
+
+${patternsSummary}
+
+## YOUR TASK:
+
+1. **Deduplicate**: Merge similar or overlapping guidelines
+2. **Prioritize**: Keep the most important 3-5 guidelines per category
+3. **Refine**: Make guidelines clear, concise, and actionable
+4. **Preserve examples**: Keep the best code examples where available
+
+## RESPONSE FORMAT (JSON):
+
+{
+    "mustHaveGuidelines": [{"text": "consolidated rule", "example": "best example or null"}],
+    "codingStandards": [{"text": "...", "example": "..."}],
+    "securityGuidelines": [],
+    "namingConventions": [],
+    "testingRequirements": [],
+    "architecturalGuidelines": [],
+    "performanceGuidelines": [],
+    "telemetryGuidelines": [],
+    "modularityGuidelines": [],
+    "documentationGuidelines": [],
+    "errorHandlingGuidelines": [],
+    "learnedPatterns": []
+}
+
+Keep max 5 guidelines per category. Prioritize quality over quantity.
+RESPOND ONLY WITH THE JSON OBJECT, no additional text.`;
+
+        try {
+            console.log(`[ReviewGuidelines] Consolidating ${totalPatterns} patterns...`);
+            
+            const messages = [vscode.LanguageModelChatMessage.User(prompt)];
+            const response = await model.sendRequest(messages, {}, token);
+
+            let responseText = '';
+            for await (const chunk of response.text) {
+                responseText += chunk;
+            }
+
+            const jsonMatch = responseText.match(/\{[\s\S]*\}/);
+            if (jsonMatch) {
+                try {
+                    const parsed = JSON.parse(jsonMatch[0]);
+                    const result = this.normalizePatternResult(parsed);
+                    const consolidatedCount = Object.values(result).flat().length;
+                    console.log(`[ReviewGuidelines] Consolidated ${totalPatterns} → ${consolidatedCount} patterns`);
+                    return result;
+                } catch (parseError) {
+                    console.error('[ReviewGuidelines] Consolidation parse error:', parseError);
+                }
+            }
+        } catch (error) {
+            console.error('[ReviewGuidelines] Consolidation error:', error);
+        }
+
+        // Return original if consolidation fails
+        return patterns;
     }
 
     /**
