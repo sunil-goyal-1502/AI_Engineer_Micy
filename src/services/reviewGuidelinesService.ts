@@ -15,23 +15,57 @@ import * as path from 'path';
 import * as fs from 'fs';
 
 /**
+ * A guideline item with optional example
+ */
+export interface GuidelineItem {
+    /** The guideline text */
+    text: string;
+    /** Optional concrete code example */
+    example?: string;
+    /** Severity: critical (must follow), warning (should follow), suggestion */
+    severity?: 'critical' | 'warning' | 'suggestion';
+}
+
+/**
  * Structure for parsed guidelines
  */
 export interface ReviewGuidelines {
     /** Raw markdown content of the guidelines file */
     rawContent: string;
+    
+    // === MUST HAVE GUIDELINES (Critical - Strictly Enforced) ===
+    /** Critical guidelines that must always be followed */
+    mustHaveGuidelines: GuidelineItem[];
+    
+    // === CORE CATEGORIES ===
     /** Parsed coding standards */
-    codingStandards: string[];
+    codingStandards: GuidelineItem[];
     /** Parsed security guidelines */
-    securityGuidelines: string[];
+    securityGuidelines: GuidelineItem[];
     /** Parsed naming conventions */
-    namingConventions: string[];
+    namingConventions: GuidelineItem[];
     /** Parsed testing requirements */
-    testingRequirements: string[];
+    testingRequirements: GuidelineItem[];
     /** Parsed architectural guidelines */
-    architecturalGuidelines: string[];
+    architecturalGuidelines: GuidelineItem[];
+    
+    // === ENHANCED CATEGORIES ===
+    /** Performance optimization guidelines */
+    performanceGuidelines: GuidelineItem[];
+    /** Telemetry, logging, and observability guidelines */
+    telemetryGuidelines: GuidelineItem[];
+    /** Code modularity and reusability guidelines */
+    modularityGuidelines: GuidelineItem[];
+    /** Documentation and code comments guidelines */
+    documentationGuidelines: GuidelineItem[];
+    /** Error handling and resilience guidelines */
+    errorHandlingGuidelines: GuidelineItem[];
+    
+    // === LEARNED PATTERNS ===
     /** Learned patterns from previous reviews */
-    learnedPatterns: string[];
+    learnedPatterns: GuidelineItem[];
+    
+    // === METADATA ===
     /** File path to the guidelines */
     filePath: string;
     /** Whether the guidelines were just created (not pre-existing) */
@@ -60,6 +94,17 @@ const DEFAULT_GUIDELINES_TEMPLATE = `# Code Review Guidelines
 
 ---
 
+## 🚨 MUST HAVE Guidelines (Critical - Strictly Enforced)
+
+> ⚠️ These guidelines are **mandatory** and must be followed in every code review.
+> Violations of these guidelines should block PR approval.
+
+<!-- MUST_HAVE_START -->
+*No critical guidelines defined yet. Add must-have rules here or let Micy learn them from reviews.*
+<!-- MUST_HAVE_END -->
+
+---
+
 ## 🎯 Coding Standards
 
 <!-- Add your team's coding standards here -->
@@ -67,7 +112,6 @@ const DEFAULT_GUIDELINES_TEMPLATE = `# Code Review Guidelines
 - Use meaningful variable and function names
 - Keep functions small and focused (single responsibility)
 - Add comments for complex logic
-- Handle errors appropriately
 
 ## 🔒 Security Guidelines
 
@@ -77,6 +121,33 @@ const DEFAULT_GUIDELINES_TEMPLATE = `# Code Review Guidelines
 - Use parameterized queries for database operations
 - Follow the principle of least privilege
 - Implement proper authentication and authorization
+
+## ⚡ Performance Guidelines
+
+<!-- Performance optimization practices -->
+- Avoid N+1 query problems in database operations
+- Use appropriate data structures for the use case
+- Consider memory allocation and garbage collection impact
+- Profile and measure before optimizing
+- Cache expensive computations when appropriate
+
+## 📊 Telemetry & Logging Guidelines
+
+<!-- Logging and observability practices -->
+- Log meaningful events with appropriate log levels
+- Include correlation IDs for request tracing
+- Never log sensitive data (PII, credentials, tokens)
+- Add metrics for key business and performance indicators
+- Ensure logs are structured and searchable
+
+## 📦 Code Modularity Guidelines
+
+<!-- Code organization and reusability -->
+- Keep modules focused on a single responsibility
+- Avoid circular dependencies between modules
+- Use dependency injection for loose coupling
+- Extract reusable logic into shared utilities
+- Keep public API surface minimal
 
 ## 📝 Naming Conventions
 
@@ -93,6 +164,7 @@ const DEFAULT_GUIDELINES_TEMPLATE = `# Code Review Guidelines
 - Maintain minimum code coverage requirements
 - Include edge cases in test coverage
 - Mock external dependencies appropriately
+- Use descriptive test names explaining what is being tested
 
 ## 🏗️ Architectural Guidelines
 
@@ -101,6 +173,24 @@ const DEFAULT_GUIDELINES_TEMPLATE = `# Code Review Guidelines
 - Maintain separation of concerns
 - Use dependency injection where appropriate
 - Document architectural decisions
+
+## 📖 Documentation Guidelines
+
+<!-- Documentation and code comments -->
+- Add XML/JSDoc comments for public APIs
+- Document complex algorithms and business logic
+- Keep README files up to date
+- Include usage examples for utilities and libraries
+- Document environment variables and configuration
+
+## 🛡️ Error Handling Guidelines
+
+<!-- Error handling and resilience -->
+- Use specific exception types, not generic exceptions
+- Always log errors with sufficient context
+- Implement proper retry logic for transient failures
+- Fail fast and fail gracefully
+- Clean up resources in finally blocks or using patterns
 
 ---
 
@@ -119,9 +209,10 @@ const DEFAULT_GUIDELINES_TEMPLATE = `# Code Review Guidelines
 
 | Metric | Value |
 |--------|-------|
-| Last Updated | ${new Date().toISOString().split('T')[0]} |
+| Last Updated | \${new Date().toISOString().split('T')[0]} |
 | Reviews Analyzed | 0 |
 | Patterns Learned | 0 |
+| Must-Have Rules | 0 |
 
 ---
 
@@ -243,30 +334,113 @@ export class ReviewGuidelinesService {
 
     /**
      * Parse guidelines content into structured format
+     * Enhanced to parse all categories and extract examples
      */
     private parseGuidelines(content: string, filePath: string, isNewlyCreated: boolean): ReviewGuidelines {
-        const extractSection = (header: string): string[] => {
+        /**
+         * Extract bullet points from a section, including examples
+         */
+        const extractSection = (header: string): GuidelineItem[] => {
             const regex = new RegExp(`##\\s*[^#]*${header}[\\s\\S]*?(?=##|$)`, 'i');
             const match = content.match(regex);
             if (!match) return [];
 
             // Extract bullet points from the section
             const lines = match[0].split('\n');
-            const bullets: string[] = [];
+            const items: GuidelineItem[] = [];
+            let currentItem: GuidelineItem | null = null;
+            let inCodeBlock = false;
+            let codeBlockContent = '';
+
             for (const line of lines) {
                 const trimmed = line.trim();
+                
+                // Track code blocks for examples
+                if (trimmed.startsWith('```')) {
+                    if (inCodeBlock && currentItem) {
+                        currentItem.example = codeBlockContent.trim();
+                        codeBlockContent = '';
+                    }
+                    inCodeBlock = !inCodeBlock;
+                    continue;
+                }
+
+                if (inCodeBlock) {
+                    codeBlockContent += line + '\n';
+                    continue;
+                }
+
                 if (trimmed.startsWith('-') || trimmed.startsWith('*')) {
+                    // Save previous item if exists
+                    if (currentItem) {
+                        items.push(currentItem);
+                    }
+                    
                     const bulletContent = trimmed.substring(1).trim();
-                    if (bulletContent && !bulletContent.startsWith('<!--')) {
-                        bullets.push(bulletContent);
+                    if (bulletContent && !bulletContent.startsWith('<!--') && !bulletContent.startsWith('*No patterns')) {
+                        currentItem = { text: bulletContent };
+                    } else {
+                        currentItem = null;
                     }
                 }
             }
-            return bullets;
+            
+            // Don't forget the last item
+            if (currentItem) {
+                items.push(currentItem);
+            }
+            
+            return items;
         };
 
-        // Extract learned patterns separately (they're in a special section)
-        const extractLearnedPatterns = (): string[] => {
+        /**
+         * Extract must-have guidelines (special format with ### headers)
+         */
+        const extractMustHaveGuidelines = (): GuidelineItem[] => {
+            const startMarker = '<!-- MUST_HAVE_START -->';
+            const endMarker = '<!-- MUST_HAVE_END -->';
+            const startIdx = content.indexOf(startMarker);
+            const endIdx = content.indexOf(endMarker);
+            
+            if (startIdx === -1 || endIdx === -1 || startIdx >= endIdx) {
+                // Fall back to extracting from section header
+                return extractSection('MUST HAVE');
+            }
+
+            const section = content.substring(startIdx + startMarker.length, endIdx);
+            const items: GuidelineItem[] = [];
+            
+            // Parse ### headers as individual must-have rules
+            const ruleRegex = /###\s*\d+\.\s*🚫?\s*(.+?)(?=###|\n\n\*\*Example|\n\n---|\n*$)/gs;
+            const exampleRegex = /\*\*Example:\*\*\n```[\s\S]*?```/g;
+            
+            let ruleMatch;
+            while ((ruleMatch = ruleRegex.exec(section)) !== null) {
+                const text = ruleMatch[1].trim();
+                if (text && !text.startsWith('*No')) {
+                    items.push({ text });
+                }
+            }
+            
+            // Also extract simple bullet points
+            const lines = section.split('\n');
+            for (const line of lines) {
+                const trimmed = line.trim();
+                if ((trimmed.startsWith('-') || trimmed.startsWith('*')) && !trimmed.startsWith('*No')) {
+                    const bulletContent = trimmed.substring(1).trim();
+                    if (bulletContent && !items.find(i => i.text === bulletContent)) {
+                        items.push({ text: bulletContent });
+                    }
+                }
+            }
+
+            return items;
+        };
+
+        /**
+         * Extract learned patterns (special section with markers)
+         */
+        const extractLearnedPatterns = (): GuidelineItem[] => {
             const startMarker = '<!-- LEARNED_PATTERNS_START -->';
             const endMarker = '<!-- LEARNED_PATTERNS_END -->';
             const startIdx = content.indexOf(startMarker);
@@ -278,14 +452,14 @@ export class ReviewGuidelinesService {
 
             const patternSection = content.substring(startIdx + startMarker.length, endIdx);
             const lines = patternSection.split('\n');
-            const patterns: string[] = [];
+            const patterns: GuidelineItem[] = [];
             
             for (const line of lines) {
                 const trimmed = line.trim();
                 if (trimmed.startsWith('-') || trimmed.startsWith('*')) {
                     const patternContent = trimmed.substring(1).trim();
-                    if (patternContent && !patternContent.startsWith('*No patterns')) {
-                        patterns.push(patternContent);
+                    if (patternContent && !patternContent.startsWith('*No patterns') && !patternContent.startsWith('*Patterns from')) {
+                        patterns.push({ text: patternContent });
                     }
                 }
             }
@@ -294,12 +468,23 @@ export class ReviewGuidelinesService {
 
         return {
             rawContent: content,
+            // Must-have guidelines
+            mustHaveGuidelines: extractMustHaveGuidelines(),
+            // Core categories
             codingStandards: extractSection('Coding Standards'),
             securityGuidelines: extractSection('Security'),
             namingConventions: extractSection('Naming'),
             testingRequirements: extractSection('Testing'),
             architecturalGuidelines: extractSection('Architectural'),
+            // Enhanced categories
+            performanceGuidelines: extractSection('Performance'),
+            telemetryGuidelines: extractSection('Telemetry'),
+            modularityGuidelines: extractSection('Modularity'),
+            documentationGuidelines: extractSection('Documentation'),
+            errorHandlingGuidelines: extractSection('Error Handling'),
+            // Learned patterns
             learnedPatterns: extractLearnedPatterns(),
+            // Metadata
             filePath,
             isNewlyCreated
         };
@@ -345,7 +530,7 @@ ${significantComments.map((c, i) => `${i + 1}. [${c.severity.toUpperCase()}] ${c
 
 Current learned patterns in the guidelines:
 ${this.cachedGuidelines.learnedPatterns.length > 0 
-    ? this.cachedGuidelines.learnedPatterns.map((p, i) => `${i + 1}. ${p}`).join('\n')
+    ? this.cachedGuidelines.learnedPatterns.map((p, i) => `${i + 1}. ${p.text}`).join('\n')
     : 'None yet'}
 
 Extract 1-3 NEW, GENERAL patterns that would help prevent similar issues in future code reviews.
@@ -422,7 +607,8 @@ Or respond with just: NO_NEW_PATTERNS`;
 
         // Build the new patterns section
         const existingPatterns = this.cachedGuidelines.learnedPatterns;
-        const allPatterns = [...existingPatterns, ...newPatterns];
+        const newPatternItems: GuidelineItem[] = newPatterns.map(p => ({ text: p }));
+        const allPatterns = [...existingPatterns, ...newPatternItems];
         
         // Limit to last 20 patterns to keep file manageable
         const patternsToKeep = allPatterns.slice(-20);
@@ -432,7 +618,7 @@ Or respond with just: NO_NEW_PATTERNS`;
             patternsMarkdown += '*No patterns learned yet. Patterns will be added as code reviews are performed.*\n';
         } else {
             for (const pattern of patternsToKeep) {
-                patternsMarkdown += `- ${pattern}\n`;
+                patternsMarkdown += `- ${pattern.text}\n`;
             }
         }
 
@@ -498,6 +684,7 @@ Or respond with just: NO_NEW_PATTERNS`;
 
     /**
      * Get a formatted string of guidelines for use in review prompts
+     * Enhanced version with all categories and must-have emphasis
      */
     getGuidelinesForPrompt(): string {
         if (!this.cachedGuidelines) {
@@ -506,28 +693,64 @@ Or respond with just: NO_NEW_PATTERNS`;
 
         const sections: string[] = [];
 
+        // Helper to format guideline items
+        const formatItems = (items: GuidelineItem[]): string => {
+            return items.map(item => {
+                let line = `- ${item.text}`;
+                if (item.example) {
+                    line += ` (Example: ${item.example.replace(/\\n/g, ' ')})`;
+                }
+                return line;
+            }).join('\n');
+        };
+
+        // MUST HAVE guidelines - emphasized at the top
+        if (this.cachedGuidelines.mustHaveGuidelines.length > 0) {
+            sections.push(`🚨 **MUST HAVE (Critical - Strictly Enforced):**\n${formatItems(this.cachedGuidelines.mustHaveGuidelines)}`);
+        }
+
         if (this.cachedGuidelines.codingStandards.length > 0) {
-            sections.push(`**Coding Standards:**\n${this.cachedGuidelines.codingStandards.map(s => `- ${s}`).join('\n')}`);
+            sections.push(`**Coding Standards:**\n${formatItems(this.cachedGuidelines.codingStandards)}`);
         }
 
         if (this.cachedGuidelines.securityGuidelines.length > 0) {
-            sections.push(`**Security Guidelines:**\n${this.cachedGuidelines.securityGuidelines.map(s => `- ${s}`).join('\n')}`);
+            sections.push(`**Security Guidelines:**\n${formatItems(this.cachedGuidelines.securityGuidelines)}`);
+        }
+
+        if (this.cachedGuidelines.performanceGuidelines.length > 0) {
+            sections.push(`**Performance Guidelines:**\n${formatItems(this.cachedGuidelines.performanceGuidelines)}`);
+        }
+
+        if (this.cachedGuidelines.telemetryGuidelines.length > 0) {
+            sections.push(`**Telemetry & Logging Guidelines:**\n${formatItems(this.cachedGuidelines.telemetryGuidelines)}`);
+        }
+
+        if (this.cachedGuidelines.modularityGuidelines.length > 0) {
+            sections.push(`**Code Modularity Guidelines:**\n${formatItems(this.cachedGuidelines.modularityGuidelines)}`);
         }
 
         if (this.cachedGuidelines.namingConventions.length > 0) {
-            sections.push(`**Naming Conventions:**\n${this.cachedGuidelines.namingConventions.map(s => `- ${s}`).join('\n')}`);
+            sections.push(`**Naming Conventions:**\n${formatItems(this.cachedGuidelines.namingConventions)}`);
         }
 
         if (this.cachedGuidelines.testingRequirements.length > 0) {
-            sections.push(`**Testing Requirements:**\n${this.cachedGuidelines.testingRequirements.map(s => `- ${s}`).join('\n')}`);
+            sections.push(`**Testing Requirements:**\n${formatItems(this.cachedGuidelines.testingRequirements)}`);
         }
 
         if (this.cachedGuidelines.architecturalGuidelines.length > 0) {
-            sections.push(`**Architectural Guidelines:**\n${this.cachedGuidelines.architecturalGuidelines.map(s => `- ${s}`).join('\n')}`);
+            sections.push(`**Architectural Guidelines:**\n${formatItems(this.cachedGuidelines.architecturalGuidelines)}`);
+        }
+
+        if (this.cachedGuidelines.documentationGuidelines.length > 0) {
+            sections.push(`**Documentation Guidelines:**\n${formatItems(this.cachedGuidelines.documentationGuidelines)}`);
+        }
+
+        if (this.cachedGuidelines.errorHandlingGuidelines.length > 0) {
+            sections.push(`**Error Handling Guidelines:**\n${formatItems(this.cachedGuidelines.errorHandlingGuidelines)}`);
         }
 
         if (this.cachedGuidelines.learnedPatterns.length > 0) {
-            sections.push(`**Learned Patterns (from previous reviews):**\n${this.cachedGuidelines.learnedPatterns.map(s => `- ${s}`).join('\n')}`);
+            sections.push(`**Learned Patterns (from previous reviews):**\n${formatItems(this.cachedGuidelines.learnedPatterns)}`);
         }
 
         if (sections.length === 0) {
@@ -627,22 +850,36 @@ Or respond with just: NO_NEW_PATTERNS`;
     }
 
     /**
+     * Enhanced pattern result with examples and severity
+     */
+    private createEnhancedPatternResult() {
+        return {
+            mustHaveGuidelines: [] as Array<{ text: string; example?: string }>,
+            codingStandards: [] as Array<{ text: string; example?: string }>,
+            securityGuidelines: [] as Array<{ text: string; example?: string }>,
+            namingConventions: [] as Array<{ text: string; example?: string }>,
+            testingRequirements: [] as Array<{ text: string; example?: string }>,
+            architecturalGuidelines: [] as Array<{ text: string; example?: string }>,
+            performanceGuidelines: [] as Array<{ text: string; example?: string }>,
+            telemetryGuidelines: [] as Array<{ text: string; example?: string }>,
+            modularityGuidelines: [] as Array<{ text: string; example?: string }>,
+            documentationGuidelines: [] as Array<{ text: string; example?: string }>,
+            errorHandlingGuidelines: [] as Array<{ text: string; example?: string }>,
+            learnedPatterns: [] as Array<{ text: string; example?: string }>
+        };
+    }
+
+    /**
      * Use LLM to categorize and extract patterns from PR comments
+     * Enhanced version with more categories, examples, and must-have detection
      */
     private async categorizeCommentsWithLLM(
         comments: Array<{ prId: string; author: string; content: string; filePath?: string; isResolved?: boolean }>,
         model: vscode.LanguageModelChat,
         token: vscode.CancellationToken
-    ): Promise<{
-        codingStandards: string[];
-        securityGuidelines: string[];
-        namingConventions: string[];
-        testingRequirements: string[];
-        architecturalGuidelines: string[];
-        learnedPatterns: string[];
-    }> {
+    ): Promise<ReturnType<typeof ReviewGuidelinesService.prototype.createEnhancedPatternResult>> {
         // Sample comments if there are too many (to stay within context limits)
-        const maxComments = 100;
+        const maxComments = 150;
         const sampledComments = comments.length > maxComments 
             ? comments.sort(() => Math.random() - 0.5).slice(0, maxComments)
             : comments;
@@ -651,40 +888,61 @@ Or respond with just: NO_NEW_PATTERNS`;
             `[${i + 1}] ${c.author}${c.filePath ? ` on ${c.filePath}` : ''}: "${c.content}"`
         ).join('\n');
 
-        const prompt = `You are analyzing code review comments from multiple PRs to extract team guidelines and patterns.
+        const prompt = `You are an expert code review analyst. Analyze these ${sampledComments.length} code review comments from the team's PR history and extract comprehensive guidelines.
 
-Here are ${sampledComments.length} review comments from the team's PR history:
+## REVIEW COMMENTS TO ANALYZE:
 
 ${commentsText}
 
-Analyze these comments and extract REUSABLE patterns that should become team guidelines.
-Group them into these categories:
+## YOUR TASK:
 
-1. **Coding Standards**: Code style, formatting, best practices, error handling
-2. **Security Guidelines**: Security vulnerabilities, authentication, data protection
-3. **Naming Conventions**: Variable/function/class naming patterns
-4. **Testing Requirements**: Unit tests, test coverage, test quality
-5. **Architectural Guidelines**: Design patterns, architecture decisions, code organization
-6. **General Patterns**: Other recurring feedback themes
+Extract REUSABLE patterns that should become team guidelines. For each guideline:
+1. Create a clear, actionable rule
+2. Provide a concrete code example when possible
+3. Identify MUST-HAVE guidelines (critical issues that appeared frequently or were emphasized strongly)
 
-For each category, extract 3-7 concise, actionable guidelines based on the comments.
-Guidelines should be:
-- General (not file-specific)
-- Actionable (tell developers what to do)
-- Derived from actual review feedback patterns
+## CATEGORIES TO EXTRACT:
 
-Respond in this EXACT JSON format:
+1. **MUST HAVE Guidelines** (Critical - for comments showing blocking issues, repeated mistakes, or strong emphasis like "always", "never", "must", "required")
+2. **Coding Standards**: Code style, formatting, best practices
+3. **Security Guidelines**: Vulnerabilities, auth, data protection, secrets
+4. **Naming Conventions**: Variable/function/class naming patterns
+5. **Testing Requirements**: Unit tests, coverage, test quality
+6. **Architectural Guidelines**: Design patterns, architecture, code organization
+7. **Performance Guidelines**: Optimization, efficiency, resource usage, N+1 queries, caching
+8. **Telemetry & Logging**: Logging practices, metrics, tracing, observability
+9. **Code Modularity**: Reusability, dependencies, coupling, SOLID principles
+10. **Documentation**: Comments, docs, README, API documentation
+11. **Error Handling**: Exception handling, resilience, retry logic, cleanup
+12. **Other Patterns**: Any other recurring themes
+
+## RESPONSE FORMAT (JSON):
+
 {
-    "codingStandards": ["guideline 1", "guideline 2", ...],
-    "securityGuidelines": ["guideline 1", "guideline 2", ...],
-    "namingConventions": ["guideline 1", "guideline 2", ...],
-    "testingRequirements": ["guideline 1", "guideline 2", ...],
-    "architecturalGuidelines": ["guideline 1", "guideline 2", ...],
-    "learnedPatterns": ["pattern 1", "pattern 2", ...]
-}`;
+    "mustHaveGuidelines": [
+        {"text": "Never commit hardcoded credentials", "example": "// BAD: const apiKey = 'sk-xxx'\\n// GOOD: const apiKey = process.env.API_KEY"}
+    ],
+    "codingStandards": [
+        {"text": "Use early returns to reduce nesting", "example": "// Instead of nested if-else, return early for invalid cases"}
+    ],
+    "securityGuidelines": [{"text": "...", "example": "..."}],
+    "namingConventions": [{"text": "...", "example": "..."}],
+    "testingRequirements": [{"text": "...", "example": "..."}],
+    "architecturalGuidelines": [{"text": "...", "example": "..."}],
+    "performanceGuidelines": [{"text": "...", "example": "..."}],
+    "telemetryGuidelines": [{"text": "...", "example": "..."}],
+    "modularityGuidelines": [{"text": "...", "example": "..."}],
+    "documentationGuidelines": [{"text": "...", "example": "..."}],
+    "errorHandlingGuidelines": [{"text": "...", "example": "..."}],
+    "learnedPatterns": [{"text": "...", "example": "..."}]
+}
+
+Extract 2-5 guidelines per category where patterns exist. Leave category empty [] if no relevant comments.
+Include concrete code examples when the comment suggests a specific pattern.
+RESPOND ONLY WITH THE JSON OBJECT, no additional text.`;
 
         try {
-            console.log(`[ReviewGuidelines] Sending ${sampledComments.length} comments to LLM for pattern analysis...`);
+            console.log(`[ReviewGuidelines] Sending ${sampledComments.length} comments to LLM for enhanced pattern analysis...`);
             
             const messages = [vscode.LanguageModelChatMessage.User(prompt)];
             const response = await model.sendRequest(messages, {}, token);
@@ -702,16 +960,35 @@ Respond in this EXACT JSON format:
             if (jsonMatch) {
                 try {
                     const parsed = JSON.parse(jsonMatch[0]);
-                    const result = {
-                        codingStandards: parsed.codingStandards || [],
-                        securityGuidelines: parsed.securityGuidelines || [],
-                        namingConventions: parsed.namingConventions || [],
-                        testingRequirements: parsed.testingRequirements || [],
-                        architecturalGuidelines: parsed.architecturalGuidelines || [],
-                        learnedPatterns: parsed.learnedPatterns || []
+                    
+                    // Helper to normalize array items to {text, example} format
+                    const normalizeItems = (items: any[]): Array<{ text: string; example?: string }> => {
+                        if (!Array.isArray(items)) return [];
+                        return items.map(item => {
+                            if (typeof item === 'string') {
+                                return { text: item };
+                            }
+                            return { text: item.text || String(item), example: item.example };
+                        });
                     };
+
+                    const result = {
+                        mustHaveGuidelines: normalizeItems(parsed.mustHaveGuidelines),
+                        codingStandards: normalizeItems(parsed.codingStandards),
+                        securityGuidelines: normalizeItems(parsed.securityGuidelines),
+                        namingConventions: normalizeItems(parsed.namingConventions),
+                        testingRequirements: normalizeItems(parsed.testingRequirements),
+                        architecturalGuidelines: normalizeItems(parsed.architecturalGuidelines),
+                        performanceGuidelines: normalizeItems(parsed.performanceGuidelines),
+                        telemetryGuidelines: normalizeItems(parsed.telemetryGuidelines),
+                        modularityGuidelines: normalizeItems(parsed.modularityGuidelines),
+                        documentationGuidelines: normalizeItems(parsed.documentationGuidelines),
+                        errorHandlingGuidelines: normalizeItems(parsed.errorHandlingGuidelines),
+                        learnedPatterns: normalizeItems(parsed.learnedPatterns)
+                    };
+                    
                     const totalPatterns = Object.values(result).flat().length;
-                    console.log(`[ReviewGuidelines] Successfully extracted ${totalPatterns} patterns`);
+                    console.log(`[ReviewGuidelines] Successfully extracted ${totalPatterns} patterns (including ${result.mustHaveGuidelines.length} must-have rules)`);
                     return result;
                 } catch (parseError) {
                     console.error('[ReviewGuidelines] JSON parse error:', parseError);
@@ -729,39 +1006,52 @@ Respond in this EXACT JSON format:
 
         // Return empty categories if parsing fails
         console.warn('[ReviewGuidelines] Returning empty patterns due to parsing failure');
-        return {
-            codingStandards: [],
-            securityGuidelines: [],
-            namingConventions: [],
-            testingRequirements: [],
-            architecturalGuidelines: [],
-            learnedPatterns: []
-        };
+        return this.createEnhancedPatternResult();
     }
 
     /**
-     * Generate the markdown guidelines file from categorized patterns
+     * Generate the markdown guidelines file from categorized patterns (enhanced version)
      */
     private generateGuidelinesFromPatterns(
-        patterns: {
-            codingStandards: string[];
-            securityGuidelines: string[];
-            namingConventions: string[];
-            testingRequirements: string[];
-            architecturalGuidelines: string[];
-            learnedPatterns: string[];
-        },
+        patterns: ReturnType<typeof ReviewGuidelinesService.prototype.createEnhancedPatternResult>,
         totalComments: number,
         totalPRs: number
     ): string {
         const today = new Date().toISOString().split('T')[0];
         const totalPatterns = Object.values(patterns).flat().length;
+        const mustHaveCount = patterns.mustHaveGuidelines.length;
 
-        const formatSection = (items: string[]): string => {
+        /**
+         * Format a section with guidelines and optional examples
+         */
+        const formatSection = (items: Array<{ text: string; example?: string }>): string => {
             if (items.length === 0) {
                 return '*No patterns identified yet*';
             }
-            return items.map(item => `- ${item}`).join('\n');
+            return items.map(item => {
+                let formatted = `- ${item.text}`;
+                if (item.example) {
+                    // Add example as a code block
+                    formatted += `\n  \`\`\`\n  ${item.example.replace(/\\n/g, '\n  ')}\n  \`\`\``;
+                }
+                return formatted;
+            }).join('\n\n');
+        };
+
+        /**
+         * Format must-have guidelines with extra emphasis
+         */
+        const formatMustHave = (items: Array<{ text: string; example?: string }>): string => {
+            if (items.length === 0) {
+                return '*No critical guidelines defined yet. Add must-have rules here or let Micy learn them from reviews.*';
+            }
+            return items.map((item, index) => {
+                let formatted = `### ${index + 1}. 🚫 ${item.text}`;
+                if (item.example) {
+                    formatted += `\n\n**Example:**\n\`\`\`\n${item.example.replace(/\\n/g, '\n')}\n\`\`\``;
+                }
+                return formatted;
+            }).join('\n\n');
         };
 
         return `# Code Review Guidelines
@@ -775,6 +1065,17 @@ Respond in this EXACT JSON format:
 
 ---
 
+## 🚨 MUST HAVE Guidelines (Critical - Strictly Enforced)
+
+> ⚠️ These guidelines are **mandatory** and must be followed in every code review.
+> Violations of these guidelines should block PR approval.
+
+<!-- MUST_HAVE_START -->
+${formatMustHave(patterns.mustHaveGuidelines)}
+<!-- MUST_HAVE_END -->
+
+---
+
 ## 🎯 Coding Standards
 
 ${formatSection(patterns.codingStandards)}
@@ -782,6 +1083,18 @@ ${formatSection(patterns.codingStandards)}
 ## 🔒 Security Guidelines
 
 ${formatSection(patterns.securityGuidelines)}
+
+## ⚡ Performance Guidelines
+
+${formatSection(patterns.performanceGuidelines)}
+
+## 📊 Telemetry & Logging Guidelines
+
+${formatSection(patterns.telemetryGuidelines)}
+
+## 📦 Code Modularity Guidelines
+
+${formatSection(patterns.modularityGuidelines)}
 
 ## 📝 Naming Conventions
 
@@ -795,16 +1108,24 @@ ${formatSection(patterns.testingRequirements)}
 
 ${formatSection(patterns.architecturalGuidelines)}
 
+## 📖 Documentation Guidelines
+
+${formatSection(patterns.documentationGuidelines)}
+
+## 🛡️ Error Handling Guidelines
+
+${formatSection(patterns.errorHandlingGuidelines)}
+
 ---
 
 ## 🧠 Learned Patterns
 
-> This section contains patterns extracted from your team's actual code review history.
+> This section contains additional patterns extracted from your team's code review history.
 > These patterns represent common feedback themes that Micy will enforce in future reviews.
 
 <!-- LEARNED_PATTERNS_START -->
 ${patterns.learnedPatterns.length > 0 
-    ? patterns.learnedPatterns.map(p => `- ${p}`).join('\n')
+    ? formatSection(patterns.learnedPatterns)
     : '*Patterns from this initial analysis are included in the sections above.*'}
 <!-- LEARNED_PATTERNS_END -->
 
@@ -818,6 +1139,7 @@ ${patterns.learnedPatterns.length > 0
 | PRs Analyzed | ${totalPRs} |
 | Comments Analyzed | ${totalComments} |
 | Patterns Extracted | ${totalPatterns} |
+| Must-Have Rules | ${mustHaveCount} |
 | Last Updated | ${today} |
 | Reviews Since Generation | 0 |
 
