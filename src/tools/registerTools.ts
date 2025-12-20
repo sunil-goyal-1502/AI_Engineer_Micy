@@ -8,6 +8,7 @@
 import * as vscode from 'vscode';
 import { registerFileEditTool } from './fileEditTool';
 import { registerFileEditV2Tool } from './fileEditV2Tool.js';
+import { registerDGrepQueryTool } from './dgrepQueryTool.js';
 import { registerTerminalCommandTool } from './terminalCommandTool';
 import { registerGenericConfirmationTool } from './genericConfirmationTool';
 import { registerHandoffCompleteTool } from './handoffCompleteTool';
@@ -34,6 +35,14 @@ export function registerAllAgentTools(): vscode.Disposable {
         console.log('Registered micy_fileEditV2 tool');
     } catch (error) {
         console.error('Failed to register micy_fileEditV2 tool:', error);
+    }
+
+    // Register DGrep query tool
+    try {
+        disposables.push(registerDGrepQueryTool());
+        console.log('Registered micy_dgrepQuery tool');
+    } catch (error) {
+        console.error('Failed to register micy_dgrepQuery tool:', error);
     }
     
     // Register terminal command tool
@@ -71,6 +80,7 @@ export function registerAllAgentTools(): vscode.Disposable {
 export const TOOL_NAMES = {
     FILE_EDIT: 'micy_fileEdit',
     FILE_EDIT_V2: 'micy_fileEditV2',
+    DGREP_QUERY: 'micy_dgrepQuery',
     RUN_COMMAND: 'micy_runCommand',
     CONFIRM: 'micy_confirm',
     HANDOFF_COMPLETE: 'micy_handoffComplete'

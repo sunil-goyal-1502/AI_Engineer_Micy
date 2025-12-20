@@ -41,3 +41,7 @@ export {
 export {
     registerAllAgentTools
 } from './registerTools';
+
+export {
+    registerDGrepQueryTool
+} from './dgrepQueryTool.js';

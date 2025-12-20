@@ -6,6 +6,8 @@ import { S360Service, EnrichedS360Item, createS360Service } from '../services/s3
 import { createPackageVersionService, PackageVersionService } from '../services/packageVersionService';
 import { createS360Orchestrator, S360Orchestrator, S360ActionItem } from '../agents/s360Orchestrator';
 import { getReviewGuidelinesService, ReviewGuidelinesService, ReviewGuidelines } from '../services/reviewGuidelinesService';
+import { planDGrepQueryFromNaturalLanguage } from '../services/dgrepNlPlanner';
+import { runDGrepQueryRowSet, getDGrepConfig } from '../services/dgrepService';
 import { 
     createAgentSystem, 
     AgentSystem, 
@@ -1278,6 +1280,8 @@ ${mermaidCode}
                     return await this.handleSetupRepoCommand(request, stream, token);
                 case 's360':
                     return await this.handleS360Command(request, stream, token);
+                case 'logs':
+                    return await this.handleLogsCommand(request, stream, token);
                 case 'build_code_review_guidelines':
                     return await this.handleBuildGuidelinesCommand(request, stream, token);
                 default:
@@ -5532,6 +5536,137 @@ Be specific with actual commands and file paths from the repository. If informat
                 serviceTreeId: serviceTreeId
             }
         };
+    }
+
+    /**
+     * Handle /logs command - Natural language DGrep log queries
+     */
+    private async handleLogsCommand(
+        request: vscode.ChatRequest,
+        stream: vscode.ChatResponseStream,
+        token: vscode.CancellationToken
+    ): Promise<vscode.ChatResult> {
+        const nl = request.prompt.trim();
+        if (!nl) {
+            stream.markdown('Warning: please provide a log query in natural language. Usage: `/logs <what you want to find>`\n');
+            stream.markdown('Example: `/logs spikes in 500s for service X in last 2 hours; include correlated requestId`\n');
+            return {};
+        }
+
+        let cfg: { namespaceRegex: string };
+        try {
+            cfg = { namespaceRegex: getDGrepConfig().namespaceRegex };
+        } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e);
+            stream.markdown(`DGrep is not configured: ${msg}\n`);
+            stream.markdown('Configure `micy.dgrep.endpoint`, `micy.dgrep.mdsEndpoint`, `micy.dgrep.namespaceRegex` and set env `MICY_DGREP_ACCESS_TOKEN`.\n');
+            stream.button({
+                title: 'Run DGrep Setup',
+                command: 'micy.setupDGrep'
+            });
+            stream.button({
+                title: 'Open Micy Settings',
+                command: 'micy.configure'
+            });
+            return {};
+        }
+
+        stream.markdown('## Logs (Natural Language to DGrep)\n\n');
+        stream.markdown(`**Request:** ${nl}\n\n`);
+        stream.progress('Planning DGrep query from natural language...');
+
+        try {
+            const nowUtc = new Date().toISOString();
+            const defaults = {
+                nowUtc,
+                defaultNamespaceRegex: cfg.namespaceRegex,
+                defaultMaxRows: 2000,
+                defaultWindowMinutes: 30
+            };
+
+            const runOnce = async (plannedFrom: string) => {
+                const plan = await planDGrepQueryFromNaturalLanguage(plannedFrom, defaults, token);
+
+                stream.markdown('### Planned Query\n\n');
+                stream.markdown(`**Time (UTC):** ${plan.startTimeUtc} → ${plan.endTimeUtc}\n\n`);
+                if (plan.namespaceRegex) {
+                    stream.markdown(`**NamespaceRegex:** \`${plan.namespaceRegex}\`\n\n`);
+                }
+                if (plan.nameRegex) {
+                    stream.markdown(`**NameRegex:** \`${plan.nameRegex}\`\n\n`);
+                }
+                if (plan.reasoning) {
+                    stream.markdown(`**Why:** ${plan.reasoning}\n\n`);
+                }
+                stream.markdown('**Query:**\n');
+                stream.markdown('```\n' + plan.query + '\n```\n');
+
+                stream.button({
+                    title: 'Copy Planned Query JSON',
+                    command: 'micy.copyToClipboard',
+                    arguments: [JSON.stringify(plan, null, 2)]
+                });
+
+                stream.progress('Running DGrep query...');
+                const result = await runDGrepQueryRowSet({
+                    startTimeUtc: plan.startTimeUtc,
+                    endTimeUtc: plan.endTimeUtc,
+                    query: plan.query,
+                    queryType: plan.queryType,
+                    maxRows: plan.maxRows,
+                    namespaceRegex: plan.namespaceRegex,
+                    nameRegex: plan.nameRegex
+                }, token);
+
+                return { plan, result };
+            };
+
+            const first = await runOnce(nl);
+            let finalResult = first.result;
+
+            if (!finalResult.success) {
+                const errorMessage = finalResult.error?.message || 'Unknown error';
+                stream.markdown('\n---\n');
+                stream.markdown('### Result\n\n');
+                stream.markdown(`DGrep query failed: ${errorMessage}\n\n`);
+
+                // Single bounded retry: re-plan incorporating DGrep error.
+                stream.progress('Retrying plan with DGrep error feedback...');
+                const retryPrompt = `${nl}\n\nDGrep error:\n${errorMessage}\n\nRevise the query plan to address the error.`;
+                const second = await runOnce(retryPrompt);
+                finalResult = second.result;
+            }
+
+            stream.markdown('\n---\n');
+            stream.markdown('### Result\n\n');
+
+            if (!finalResult.success) {
+                stream.markdown(`DGrep query failed: ${finalResult.error?.message || 'Unknown error'}\n\n`);
+                stream.button({
+                    title: 'Copy DGrep Error JSON',
+                    command: 'micy.copyToClipboard',
+                    arguments: [JSON.stringify(finalResult, null, 2)]
+                });
+                return { metadata: { command: 'logs', status: 'failed' } };
+            }
+
+            stream.markdown('DGrep query succeeded.\n\n');
+            if (finalResult.queryId) {
+                stream.markdown(`**QueryId:** \`${finalResult.queryId}\`\n\n`);
+            }
+
+            stream.button({
+                title: 'Copy DGrep Result JSON',
+                command: 'micy.copyToClipboard',
+                arguments: [JSON.stringify(finalResult, null, 2)]
+            });
+
+            return { metadata: { command: 'logs', status: 'completed' } };
+        } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            stream.markdown(`\nError: ${msg}\n`);
+            return { errorDetails: { message: msg } };
+        }
     }
 
     /**

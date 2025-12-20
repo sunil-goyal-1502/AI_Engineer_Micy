@@ -72,3 +72,7 @@ vs-extension/vsix_temp/
 *.suo
 *.cache
 .vscode/extensions.json
+
+# Dotnet helpers
+**/bin/
+**/obj/

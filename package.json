@@ -221,6 +221,40 @@
           },
           "required": ["handoffId", "status", "summary", "filesModified"]
         }
+      },
+      {
+        "name": "micy_dgrepQuery",
+        "displayName": "Micy DGrep Query",
+        "userDescription": "Run a DGrep query (logs) with user confirmation.",
+        "modelDescription": "Use this tool to query DGrep logs for investigation. Requires micy.dgrep.* configuration and env MICY_DGREP_ACCESS_TOKEN.",
+        "canBeReferencedInPrompt": false,
+        "icon": "$(search)",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "startTimeUtc": {
+              "type": "string",
+              "description": "Start time in ISO 8601 UTC (e.g. 2025-12-20T00:00:00Z)"
+            },
+            "endTimeUtc": {
+              "type": "string",
+              "description": "End time in ISO 8601 UTC (e.g. 2025-12-20T01:00:00Z)"
+            },
+            "query": {
+              "type": "string",
+              "description": "DGrep server query text"
+            },
+            "queryType": {
+              "type": "string",
+              "description": "Optional DGrep QueryType enum name"
+            },
+            "maxRows": {
+              "type": "number",
+              "description": "Optional maximum number of rows to return (default 2000)"
+            }
+          },
+          "required": ["startTimeUtc", "endTimeUtc", "query"]
+        }
       }
     ],
     "chatParticipants": [
@@ -262,6 +296,10 @@
           {
             "name": "s360",
             "description": "Fetch and analyze S360 action items. Usage: /s360 or /s360 configure"
+          },
+          {
+            "name": "logs",
+            "description": "Query logs using natural language (DGrep). Usage: /logs <what you want to find>"
           },
           {
             "name": "build_code_review_guidelines",
@@ -352,6 +390,26 @@
           "type": "string",
           "default": "python",
           "description": "Path to Python executable"
+        },
+        "micy.dgrep.endpoint": {
+          "type": "string",
+          "default": "",
+          "description": "DGrep endpoint URI"
+        },
+        "micy.dgrep.mdsEndpoint": {
+          "type": "string",
+          "default": "",
+          "description": "MDS endpoint URI used by DGrep queries"
+        },
+        "micy.dgrep.namespaceRegex": {
+          "type": "string",
+          "default": "",
+          "description": "EventFilter.NamespaceRegex used to scope DGrep queries"
+        },
+        "micy.dgrep.tenantId": {
+          "type": "string",
+          "default": "",
+          "description": "Optional tenant id used by DGrep (environment-dependent)"
         }
       }
     }

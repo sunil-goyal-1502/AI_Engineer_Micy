@@ -6,7 +6,9 @@ import { AgentPanelProvider } from './views/agentPanelProvider';
 import { TodoTreeProvider } from './views/todoTreeProvider';
 import { PythonBridge } from './bridge/pythonBridge';
 import { SetupWizard } from './setup/setupWizard';
+import { DGrepSetupWizard } from './setup/dgrepSetupWizard';
 import { registerAllAgentTools } from './tools/registerTools';
+import { setSecretStorage } from './services/secretStorage';
 
 async function ensurePythonDependencies(context: vscode.ExtensionContext): Promise<boolean> {
     const requirementsPath = path.join(context.extensionPath, 'python', 'requirements.txt');
@@ -82,6 +84,9 @@ async function ensurePythonDependencies(context: vscode.ExtensionContext): Promi
 export async function activate(context: vscode.ExtensionContext) {
     console.log('AI Engineer Micy is now active!');
 
+    // Make SecretStorage available to services (e.g., DGrep token storage)
+    setSecretStorage(context.secrets);
+
     // Ensure Python dependencies are installed
     const depsInstalled = await ensurePythonDependencies(context);
     if (!depsInstalled) {
@@ -124,6 +129,9 @@ export async function activate(context: vscode.ExtensionContext) {
         }),
         vscode.commands.registerCommand('micy.setup', async () => {
             await SetupWizard.runSetup();
+        }),
+        vscode.commands.registerCommand('micy.setupDGrep', async () => {
+            await DGrepSetupWizard.run('DGrep Setup');
         }),
         vscode.commands.registerCommand('micy.testConnection', async () => {
             await SetupWizard.testConnection();

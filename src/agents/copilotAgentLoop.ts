@@ -183,6 +183,21 @@ export async function runCopilotAgentLoop(
             }
         },
         {
+            name: 'micy_dgrepQuery',
+            description: 'Run a DGrep query (logs) with user confirmation. Requires micy.dgrep.* settings and env MICY_DGREP_ACCESS_TOKEN.',
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    startTimeUtc: { type: 'string', description: 'Start time ISO 8601 UTC (e.g. 2025-12-20T00:00:00Z)' },
+                    endTimeUtc: { type: 'string', description: 'End time ISO 8601 UTC (e.g. 2025-12-20T01:00:00Z)' },
+                    query: { type: 'string', description: 'DGrep server query text' },
+                    queryType: { type: 'string', description: 'Optional DGrep QueryType enum name' },
+                    maxRows: { type: 'number', description: 'Optional max rows (default 2000)' }
+                },
+                required: ['startTimeUtc', 'endTimeUtc', 'query']
+            }
+        },
+        {
             name: 'micy_taskComplete',
             description: 'Signal that the task is complete. Call this when you have finished all required changes.',
             inputSchema: {
@@ -621,6 +636,52 @@ async function executeToolCall(
                 success: true,
                 message: JSON.stringify({ count: results.length, results }, null, 2)
             };
+        }
+
+        case 'micy_dgrepQuery': {
+            const startTimeUtc = input.startTimeUtc as string;
+            const endTimeUtc = input.endTimeUtc as string;
+            const query = input.query as string;
+            const queryType = input.queryType as string | undefined;
+            const maxRows = typeof input.maxRows === 'number' ? input.maxRows : undefined;
+
+            stream.markdown(`   🔎 DGrep query (UTC): ${startTimeUtc} → ${endTimeUtc}\n`);
+
+            try {
+                const result = await vscode.lm.invokeTool('micy_dgrepQuery', {
+                    input: { startTimeUtc, endTimeUtc, query, queryType, maxRows },
+                    toolInvocationToken: stream.toolInvocationToken
+                }, token);
+
+                for (const part of result.content) {
+                    if (part instanceof vscode.LanguageModelTextPart) {
+                        const text = part.value;
+                        try {
+                            const parsed = JSON.parse(text);
+                            if (parsed?.success) {
+                                stream.markdown(`   ✅ DGrep query succeeded\n`);
+                                return { success: true, message: text, content: text };
+                            }
+
+                            stream.markdown(`   ❌ DGrep query failed\n`);
+                            return { success: false, error: parsed?.error?.message || 'DGrep query failed', content: text };
+                        } catch {
+                            // If it isn't JSON, still return it as content.
+                            return { success: true, message: text, content: text };
+                        }
+                    }
+                }
+
+                return { success: false, error: 'No result from tool' };
+            } catch (error) {
+                const errMsg = error instanceof Error ? error.message : String(error);
+                if (errMsg.includes('denied') || errMsg.includes('cancelled')) {
+                    stream.markdown(`   ⏭️ Skipped by user\n`);
+                    return { success: false, error: 'User denied' };
+                }
+                stream.markdown(`   ❌ Error: ${errMsg}\n`);
+                return { success: false, error: errMsg };
+            }
         }
         
         case 'micy_taskComplete': {
