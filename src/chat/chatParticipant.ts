@@ -5,6 +5,7 @@ import { SetupWizard } from '../setup/setupWizard';
 import { S360Service, EnrichedS360Item, createS360Service } from '../services/s360Service';
 import { createPackageVersionService, PackageVersionService } from '../services/packageVersionService';
 import { createS360Orchestrator, S360Orchestrator, S360ActionItem } from '../agents/s360Orchestrator';
+import { getReviewGuidelinesService, ReviewGuidelinesService, ReviewGuidelines } from '../services/reviewGuidelinesService';
 import { 
     createAgentSystem, 
     AgentSystem, 
@@ -227,6 +228,7 @@ export class MicyChatParticipant implements vscode.Disposable {
     private context: vscode.ExtensionContext;
     private agentSystem: AgentSystem | null = null;
     private skOrchestrator: SKOrchestrator | null = null;
+    private reviewGuidelinesService: ReviewGuidelinesService | null = null;
 
     constructor(
         context: vscode.ExtensionContext,
@@ -308,6 +310,17 @@ export class MicyChatParticipant implements vscode.Disposable {
             this.skOrchestrator = getSKOrchestrator();
         }
         return this.skOrchestrator;
+    }
+
+    /**
+     * Get or create the Review Guidelines service for repository-specific review guidelines
+     */
+    private getReviewGuidelinesService(): ReviewGuidelinesService {
+        if (!this.reviewGuidelinesService) {
+            const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+            this.reviewGuidelinesService = getReviewGuidelinesService(workspaceFolder);
+        }
+        return this.reviewGuidelinesService;
     }
 
     /**
@@ -1265,6 +1278,8 @@ ${mermaidCode}
                     return await this.handleSetupRepoCommand(request, stream, token);
                 case 's360':
                     return await this.handleS360Command(request, stream, token);
+                case 'build_guidelines':
+                    return await this.handleBuildGuidelinesCommand(request, stream, token);
                 default:
                     return await this.handleGeneralQuery(request, stream, token);
             }
@@ -1558,6 +1573,32 @@ ${mermaidCode}
             stream.markdown('> - 🧪 **Testing Agent**: Complete runnable unit tests\n\n');
             stream.progress('SK agents are reviewing your local changes...');
 
+            // Load repository review guidelines
+            let guidelines: ReviewGuidelines | null = null;
+            try {
+                const guidelinesService = this.getReviewGuidelinesService();
+                guidelines = await guidelinesService.loadGuidelines();
+                
+                if (guidelines.isNewlyCreated) {
+                    stream.markdown(`📚 **Created review guidelines file**: \`.micy/review-guidelines.md\`\n`);
+                    stream.markdown(`> Customize this file with your team's review standards.\n\n`);
+                } else {
+                    const guidelinesCount = guidelines.codingStandards.length + 
+                        guidelines.securityGuidelines.length + 
+                        guidelines.namingConventions.length +
+                        guidelines.testingRequirements.length +
+                        guidelines.architecturalGuidelines.length;
+                    if (guidelinesCount > 0) {
+                        stream.markdown(`📚 **Loaded ${guidelinesCount} review guidelines** from repository\n`);
+                    }
+                    if (guidelines.learnedPatterns.length > 0) {
+                        stream.markdown(`🧠 **${guidelines.learnedPatterns.length} learned patterns** from previous reviews\n\n`);
+                    }
+                }
+            } catch (error) {
+                console.warn('Could not load review guidelines:', error);
+            }
+
             let reviewComments: ReviewComment[] = [];
 
             // Get language model for SK
@@ -1575,6 +1616,10 @@ ${mermaidCode}
             const skOrchestrator = this.getSKOrchestrator();
             skOrchestrator.configure(model, token);
 
+            // Get guidelines for prompt
+            const guidelinesService = this.getReviewGuidelinesService();
+            const guidelinesForPrompt = guidelinesService.getGuidelinesForPrompt();
+
             const skResult = await skOrchestrator.executeCodeReview(
                 {
                     prId: 'local',
@@ -1585,7 +1630,8 @@ ${mermaidCode}
                         content: f.content || '',
                         changeType: f.status
                     })),
-                    existingComments: [] // No existing comments for local review
+                    existingComments: [], // No existing comments for local review
+                    guidelines: guidelinesForPrompt
                 },
                 stream
             );
@@ -1656,6 +1702,26 @@ ${mermaidCode}
                 }
             }
 
+            // Learning Loop: Update guidelines with patterns from this review
+            if (reviewComments.length > 0) {
+                try {
+                    stream.progress('Updating review guidelines with learned patterns...');
+                    await guidelinesService.updateLearnedPatterns(
+                        reviewComments.map(c => ({
+                            severity: c.severity,
+                            comment: c.comment,
+                            filePath: c.filePath,
+                            category: c.sfiPillar || 'general'
+                        })),
+                        model,
+                        token
+                    );
+                } catch (error) {
+                    console.warn('Could not update learned patterns:', error);
+                    // Don't fail the review if learning fails
+                }
+            }
+
             stream.markdown('\n---\n');
             stream.markdown('✅ **Local Review Complete**\n\n');
 
@@ -1690,6 +1756,391 @@ ${mermaidCode}
         } catch (error) {
             stream.markdown(`❌ **Error**: ${error instanceof Error ? error.message : 'Unknown error occurred'}\n`);
             return { errorDetails: { message: String(error) } };
+        }
+    }
+
+    /**
+     * Handle /build_guidelines command - Build review guidelines from historical PR comments
+     * 
+     * Usage: /build_guidelines [repo-url] [--prs=N]
+     * - repo-url: Optional ADO repository URL. If not provided, uses configured repo.
+     * - --prs=N: Number of recent PRs to analyze (default: 20)
+     */
+    private async handleBuildGuidelinesCommand(
+        request: vscode.ChatRequest,
+        stream: vscode.ChatResponseStream,
+        token: vscode.CancellationToken
+    ): Promise<vscode.ChatResult> {
+        stream.markdown('# 📚 Build Review Guidelines from PR History\n\n');
+        stream.markdown('*Analyzing your team\'s PR review comments to generate tailored guidelines*\n\n');
+
+        // Check if ADO is configured
+        if (!SetupWizard.isConfigured()) {
+            stream.markdown('⚠️ **Azure DevOps not configured**\n\n');
+            stream.markdown('Please run `/setup` first to configure your ADO connection.\n');
+            return {};
+        }
+
+        // Parse arguments
+        const args = request.prompt.trim();
+        let prCount = 20; // Default
+        let repoUrl: string | undefined;
+        let repoName: string | undefined;
+
+        // Parse --prs=N
+        const prsMatch = args.match(/--prs=(\d+)/);
+        if (prsMatch) {
+            prCount = parseInt(prsMatch[1], 10);
+            if (prCount < 1) prCount = 1;
+            if (prCount > 100) prCount = 100; // Cap at 100
+        }
+
+        // Parse repo URL (anything that's not a flag)
+        const urlMatch = args.replace(/--prs=\d+/, '').trim();
+        if (urlMatch && (urlMatch.includes('dev.azure.com') || urlMatch.includes('visualstudio.com'))) {
+            repoUrl = urlMatch;
+            // Extract repo name from URL
+            const parsed = parseADOUrl(repoUrl);
+            if (parsed?.repoName) {
+                repoName = parsed.repoName;
+            }
+        }
+
+        // If no repo URL provided, try to detect from current workspace git remote
+        if (!repoName) {
+            const detectedRepo = await this.detectRepoFromWorkspace();
+            if (detectedRepo) {
+                repoName = detectedRepo.repoName;
+                stream.markdown(`📂 **Detected repository**: \`${repoName}\` from workspace git remote\n\n`);
+            } else {
+                // Provide guidance for non-ADO workspaces
+                stream.markdown('> 💡 **Tip**: Your current workspace is not an Azure DevOps repository.\n');
+                stream.markdown('> Provide an explicit ADO repo URL: `/build_guidelines <ADO-REPO-URL> --prs=N`\n\n');
+            }
+        }
+
+        const config = SetupWizard.getConfig();
+        const organization = config.organization;
+        const project = config.project;
+
+        if (!organization || !project) {
+            stream.markdown('⚠️ **Azure DevOps not fully configured**\n\n');
+            stream.markdown('Please run `/setup` first to configure your organization and project.\n');
+            return {};
+        }
+
+        stream.markdown(`### Configuration\n\n`);
+        stream.markdown(`| Setting | Value |\n`);
+        stream.markdown(`|---------|-------|\n`);
+        stream.markdown(`| Organization | ${organization} |\n`);
+        stream.markdown(`| Project | ${project} |\n`);
+        stream.markdown(`| Repository | ${repoName || '*(all repositories)*'} |\n`);
+        stream.markdown(`| PRs to Analyze | ${prCount} |\n\n`);
+
+        if (!repoName) {
+            stream.markdown(`> ⚠️ **Note**: No specific repository detected. Analyzing PRs from all repositories in the project.\n`);
+            stream.markdown(`> To target a specific repo, use: \`/build_guidelines <ADO-REPO-URL> --prs=N\`\n\n`);
+        }
+
+        stream.progress(`Fetching last ${prCount} completed PRs${repoName ? ` from ${repoName}` : ''}...`);
+
+        try {
+            // Step 1: Fetch recent completed PRs (optionally filtered by repo)
+            const prs = await this.fetchRecentCompletedPRs(organization, project, prCount, repoName);
+
+            if (prs.length === 0) {
+                stream.markdown('⚠️ **No completed PRs found** in the repository.\n\n');
+                stream.markdown('Make sure you have completed PRs with review comments in this repository.\n');
+                return {};
+            }
+
+            stream.markdown(`### 📋 Found ${prs.length} PRs to Analyze\n\n`);
+            stream.markdown('| PR # | Title | Comments |\n');
+            stream.markdown('|------|-------|----------|\n');
+
+            // Step 2: Fetch comments from each PR
+            stream.progress('Fetching review comments from PRs...');
+            const allComments: Array<{
+                prId: string;
+                author: string;
+                content: string;
+                filePath?: string;
+                isResolved?: boolean;
+            }> = [];
+
+            for (const pr of prs.slice(0, prCount)) {
+                const comments = await this.fetchPRThreadComments(
+                    organization,
+                    project,
+                    pr.repositoryId,
+                    pr.pullRequestId
+                );
+
+                const commentCount = comments.length;
+                const truncatedTitle = pr.title.length > 50 ? pr.title.substring(0, 47) + '...' : pr.title;
+                stream.markdown(`| ${pr.pullRequestId} | ${truncatedTitle} | ${commentCount} |\n`);
+
+                allComments.push(...comments.map(c => ({
+                    prId: String(pr.pullRequestId),
+                    author: c.author || 'Unknown',
+                    content: c.content || '',
+                    filePath: c.filePath,
+                    isResolved: c.isResolved
+                })));
+
+                // Check for cancellation
+                if (token.isCancellationRequested) {
+                    stream.markdown('\n\n⚠️ Operation cancelled.\n');
+                    return {};
+                }
+            }
+
+            stream.markdown('\n');
+
+            if (allComments.length === 0) {
+                stream.markdown('⚠️ **No review comments found** in the analyzed PRs.\n\n');
+                stream.markdown('The PRs analyzed don\'t have review thread comments. Try analyzing more PRs with `--prs=50`.\n');
+                return {};
+            }
+
+            stream.markdown(`### 💬 Collected ${allComments.length} Review Comments\n\n`);
+            stream.progress('Analyzing comments with AI to extract patterns...');
+
+            // Step 3: Get language model
+            const [model] = await vscode.lm.selectChatModels({
+                vendor: 'copilot',
+                family: 'gpt-4o'
+            });
+
+            if (!model) {
+                stream.markdown('❌ No language model available. Please ensure GitHub Copilot is active.\n');
+                return {};
+            }
+
+            // Step 4: Build guidelines using the service
+            const guidelinesService = this.getReviewGuidelinesService();
+            const result = await guidelinesService.buildGuidelinesFromPRHistory(
+                allComments,
+                model,
+                token,
+                (message) => stream.progress(message)
+            );
+
+            // Step 5: Show results
+            stream.markdown('---\n\n');
+            stream.markdown('## ✅ Guidelines Generated Successfully!\n\n');
+            stream.markdown(`| Metric | Value |\n`);
+            stream.markdown(`|--------|-------|\n`);
+            stream.markdown(`| PRs Analyzed | ${result.stats.prsAnalyzed} |\n`);
+            stream.markdown(`| Comments Analyzed | ${result.stats.commentsAnalyzed} |\n`);
+            stream.markdown(`| Patterns Extracted | ${result.stats.patternsExtracted} |\n`);
+            stream.markdown(`| Guidelines File | \`.micy/review-guidelines.md\` |\n\n`);
+
+            stream.markdown('### Next Steps\n\n');
+            stream.markdown('1. **Review** the generated guidelines file and customize as needed\n');
+            stream.markdown('2. **Commit** the `.micy/review-guidelines.md` file to your repository\n');
+            stream.markdown('3. Use `/review` or `/review_local` - Micy will now use these guidelines\n');
+            stream.markdown('4. Guidelines will **automatically improve** with each review via the learning loop\n\n');
+
+            stream.button({
+                command: 'vscode.open',
+                arguments: [vscode.Uri.file(result.guidelinesPath)],
+                title: '📄 Open Guidelines File'
+            });
+
+            return {
+                metadata: {
+                    command: 'build_guidelines',
+                    status: 'success',
+                    prsAnalyzed: result.stats.prsAnalyzed,
+                    commentsAnalyzed: result.stats.commentsAnalyzed,
+                    patternsExtracted: result.stats.patternsExtracted
+                }
+            };
+
+        } catch (error) {
+            stream.markdown(`\n❌ **Error**: ${error instanceof Error ? error.message : 'Unknown error occurred'}\n`);
+            return { errorDetails: { message: String(error) } };
+        }
+    }
+
+    /**
+     * Detect the repository from the current workspace's git remote
+     */
+    private async detectRepoFromWorkspace(): Promise<{ repoName: string; repoUrl: string } | null> {
+        const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+        if (!workspaceFolder) {
+            return null;
+        }
+
+        try {
+            const { exec } = require('child_process');
+            const execPromise = (cmd: string, cwd: string): Promise<string> => {
+                return new Promise((resolve, reject) => {
+                    exec(cmd, { cwd }, (error: Error | null, stdout: string) => {
+                        if (error) {
+                            reject(error);
+                        } else {
+                            resolve(stdout?.trim() || '');
+                        }
+                    });
+                });
+            };
+
+            // Get the remote URL
+            const remoteUrl = await execPromise('git remote get-url origin', workspaceFolder);
+            
+            if (!remoteUrl) {
+                return null;
+            }
+
+            // Check if it's an ADO URL
+            if (!remoteUrl.includes('dev.azure.com') && !remoteUrl.includes('visualstudio.com')) {
+                return null;
+            }
+
+            // Parse the URL to get repo name
+            // Format: https://dev.azure.com/org/project/_git/reponame
+            // Or SSH: git@ssh.dev.azure.com:v3/org/project/reponame
+            let repoName: string | undefined;
+
+            if (remoteUrl.includes('/_git/')) {
+                // HTTPS format
+                const match = remoteUrl.match(/\/_git\/([^\/\?]+)/);
+                repoName = match?.[1];
+            } else if (remoteUrl.includes(':v3/')) {
+                // SSH format
+                const parts = remoteUrl.split('/');
+                repoName = parts[parts.length - 1]?.replace('.git', '');
+            }
+
+            if (repoName) {
+                return { repoName, repoUrl: remoteUrl };
+            }
+
+            return null;
+        } catch (error) {
+            console.warn('Could not detect repo from workspace:', error);
+            return null;
+        }
+    }
+
+    /**
+     * Fetch recent completed PRs from a repository
+     * @param repoName Optional repository name to filter by
+     */
+    private async fetchRecentCompletedPRs(
+        organization: string,
+        project: string,
+        count: number,
+        repoName?: string
+    ): Promise<Array<{
+        pullRequestId: number;
+        title: string;
+        repositoryId: string;
+        repositoryName: string;
+        status: string;
+    }>> {
+        const headers = await getADOAuthHeaders();
+        if (!headers) {
+            throw new Error('Failed to get authentication headers');
+        }
+
+        // Build API URL - if repoName is specified, use the repo-specific endpoint
+        let apiUrl: string;
+        if (repoName) {
+            // Fetch PRs from specific repository
+            apiUrl = `${organization}/${encodeURIComponent(project)}/_apis/git/repositories/${encodeURIComponent(repoName)}/pullrequests?searchCriteria.status=completed&$top=${count}&api-version=7.1`;
+        } else {
+            // Fetch PRs from all repositories in project
+            apiUrl = `${organization}/${encodeURIComponent(project)}/_apis/git/pullrequests?searchCriteria.status=completed&$top=${count}&api-version=7.1`;
+        }
+
+        const response = await fetch(apiUrl, { headers });
+
+        if (!response.ok) {
+            throw new Error(`Failed to fetch PRs: ${response.status} ${response.statusText}`);
+        }
+
+        const data = await response.json() as { value?: any[] };
+        const prs = data.value || [];
+
+        return prs.map((pr: any) => ({
+            pullRequestId: pr.pullRequestId,
+            title: pr.title || 'Untitled',
+            repositoryId: pr.repository?.id || '',
+            repositoryName: pr.repository?.name || '',
+            status: pr.status
+        }));
+    }
+
+    /**
+     * Fetch all thread comments from a PR
+     */
+    private async fetchPRThreadComments(
+        organization: string,
+        project: string,
+        repositoryId: string,
+        pullRequestId: number
+    ): Promise<Array<{
+        author: string;
+        content: string;
+        filePath?: string;
+        isResolved?: boolean;
+    }>> {
+        const headers = await getADOAuthHeaders();
+        if (!headers) {
+            return [];
+        }
+
+        try {
+            // Fetch PR threads
+            const apiUrl = `${organization}/${encodeURIComponent(project)}/_apis/git/repositories/${repositoryId}/pullRequests/${pullRequestId}/threads?api-version=7.1`;
+
+            const response = await fetch(apiUrl, { headers });
+
+            if (!response.ok) {
+                console.warn(`Failed to fetch threads for PR ${pullRequestId}: ${response.status}`);
+                return [];
+            }
+
+            const data = await response.json() as { value?: any[] };
+            const threads = data.value || [];
+
+            const comments: Array<{
+                author: string;
+                content: string;
+                filePath?: string;
+                isResolved?: boolean;
+            }> = [];
+
+            for (const thread of threads) {
+                // Skip system threads
+                if (thread.isDeleted) continue;
+
+                const filePath = thread.threadContext?.filePath;
+                const isResolved = thread.status === 'fixed' || thread.status === 'closed';
+
+                // Get comments from thread
+                for (const comment of thread.comments || []) {
+                    // Skip system comments
+                    if (comment.commentType === 'system') continue;
+                    if (!comment.content || comment.content.trim().length < 10) continue;
+
+                    comments.push({
+                        author: comment.author?.displayName || 'Unknown',
+                        content: comment.content.trim(),
+                        filePath,
+                        isResolved
+                    });
+                }
+            }
+
+            return comments;
+
+        } catch (error) {
+            console.error(`Error fetching PR threads for ${pullRequestId}:`, error);
+            return [];
         }
     }
 
@@ -1958,6 +2409,34 @@ ${mermaidCode}
             return {};
         }
 
+        // Load repository review guidelines
+        stream.progress('Loading review guidelines...');
+        let guidelines: ReviewGuidelines | null = null;
+        try {
+            const guidelinesService = this.getReviewGuidelinesService();
+            guidelines = await guidelinesService.loadGuidelines();
+            
+            if (guidelines.isNewlyCreated) {
+                stream.markdown(`📚 **Created review guidelines file**: \`.micy/review-guidelines.md\`\n`);
+                stream.markdown(`> Customize this file with your team's review standards.\n\n`);
+            } else {
+                const guidelinesCount = guidelines.codingStandards.length + 
+                    guidelines.securityGuidelines.length + 
+                    guidelines.namingConventions.length +
+                    guidelines.testingRequirements.length +
+                    guidelines.architecturalGuidelines.length;
+                if (guidelinesCount > 0) {
+                    stream.markdown(`📚 **Loaded ${guidelinesCount} review guidelines** from repository\n`);
+                }
+                if (guidelines.learnedPatterns.length > 0) {
+                    stream.markdown(`🧠 **${guidelines.learnedPatterns.length} learned patterns** from previous reviews\n\n`);
+                }
+            }
+        } catch (error) {
+            console.warn('Could not load review guidelines:', error);
+            // Continue without guidelines
+        }
+
         // Fetch PR details and changes
         const prData = await this.fetchPRData(prUrl);
         
@@ -2089,6 +2568,10 @@ ${mermaidCode}
                 const skOrchestrator = this.getSKOrchestrator();
                 skOrchestrator.configure(model, token);
 
+                // Get guidelines for prompt
+                const guidelinesService = this.getReviewGuidelinesService();
+                const guidelinesForPrompt = guidelinesService.getGuidelinesForPrompt();
+
                 for (let i = 0; i < reviewBatches.length; i++) {
                     const batchFiles = reviewBatches[i];
                     const batchLabel = `Batch ${i + 1}/${reviewBatches.length}`;
@@ -2112,7 +2595,8 @@ ${mermaidCode}
                                 content: c.content,
                                 filePath: c.filePath,
                                 line: c.line
-                            }))
+                            })),
+                            guidelines: guidelinesForPrompt
                         },
                         stream
                     );
@@ -2265,6 +2749,34 @@ ${mermaidCode}
                 if (comment.suggestedCode) {
                     stream.markdown(`**Suggested Fix:**\n\`\`\`\n${comment.suggestedCode}\n\`\`\`\n\n`);
                 }
+            }
+        }
+
+        // Learning Loop: Update guidelines with patterns from this review
+        if (reviewComments.length > 0) {
+            try {
+                stream.progress('Updating review guidelines with learned patterns...');
+                const [model] = await vscode.lm.selectChatModels({
+                    vendor: 'copilot',
+                    family: 'gpt-4o'
+                });
+                
+                if (model) {
+                    const guidelinesService = this.getReviewGuidelinesService();
+                    await guidelinesService.updateLearnedPatterns(
+                        reviewComments.map(c => ({
+                            severity: c.severity,
+                            comment: c.comment,
+                            filePath: c.filePath,
+                            category: c.sfiPillar || 'general'
+                        })),
+                        model,
+                        token
+                    );
+                }
+            } catch (error) {
+                console.warn('Could not update learned patterns:', error);
+                // Don't fail the review if learning fails
             }
         }
 

@@ -171,6 +171,10 @@
           {
             "name": "s360",
             "description": "Fetch and analyze S360 action items. Usage: /s360 or /s360 configure"
+          },
+          {
+            "name": "build_guidelines",
+            "description": "Build review guidelines from PR history. Usage: /build_guidelines [--prs=N]"
           }
         ]
       }

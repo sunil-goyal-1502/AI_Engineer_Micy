@@ -385,6 +385,8 @@ export class SKOrchestrator {
             description?: string;
             files: Array<{ path: string; content: string; changeType: string }>;
             existingComments?: Array<{ author: string; content: string; filePath?: string; line?: number }>;
+            /** Repository-specific review guidelines */
+            guidelines?: string;
         },
         stream: vscode.ChatResponseStream
     ): Promise<{ 
@@ -405,6 +407,11 @@ export class SKOrchestrator {
 
         stream.markdown(`## 🤖 SK Multi-Agent Code Review\n\n`);
         stream.markdown(`*Orchestrating specialized agents for comprehensive PR analysis*\n\n`);
+        
+        // Show guidelines being used
+        if (prDetails.guidelines) {
+            stream.markdown(`> 📚 **Using repository review guidelines**\n\n`);
+        }
 
         const allReviews: Array<{
             filePath: string;
@@ -447,7 +454,8 @@ export class SKOrchestrator {
                         changeType: f.changeType
                     })),
                     prTitle: prDetails.title,
-                    existingComments: existingCommentsContext
+                    existingComments: existingCommentsContext,
+                    guidelines: prDetails.guidelines || ''
                 }
             );
             
@@ -473,7 +481,8 @@ export class SKOrchestrator {
                         changeType: f.changeType
                     })),
                     prTitle: prDetails.title,
-                    existingComments: existingCommentsContext
+                    existingComments: existingCommentsContext,
+                    guidelines: prDetails.guidelines || ''
                 }
             );
             
@@ -498,7 +507,8 @@ export class SKOrchestrator {
                         content: f.content,
                         changeType: f.changeType
                     })),
-                    prTitle: prDetails.title
+                    prTitle: prDetails.title,
+                    guidelines: prDetails.guidelines || ''
                 }
             );
             
@@ -531,7 +541,8 @@ export class SKOrchestrator {
                             content: f.content,
                             changeType: f.changeType
                         })),
-                        prTitle: prDetails.title
+                        prTitle: prDetails.title,
+                        guidelines: prDetails.guidelines || ''
                     }
                 );
                 

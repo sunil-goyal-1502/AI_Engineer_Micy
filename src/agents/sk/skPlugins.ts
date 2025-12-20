@@ -390,6 +390,7 @@ export function createReviewerPlugin(sk: MicySemanticKernel): KernelPlugin {
             files: Array<{ path: string; content: string; changeType: string }>;
             prTitle: string;
             existingComments?: string;
+            guidelines?: string;
         }, kernel?: Kernel) => {
             const memContext = sk.buildContext();
             
@@ -400,17 +401,24 @@ export function createReviewerPlugin(sk: MicySemanticKernel): KernelPlugin {
                 return `### File: ${f.path} (${f.changeType})\n\`\`\`\n${numberedContent}\n\`\`\`\n`;
             }).join('\n');
             
+            // Build guidelines context
+            const guidelinesContext = args.guidelines 
+                ? `\n## 📚 REPOSITORY REVIEW GUIDELINES\nFollow these team-specific guidelines when reviewing:\n\n${args.guidelines}\n` 
+                : '';
+            
             const systemPrompt = `You are an expert code reviewer focusing on BUGS and CODE QUALITY issues.
 
 ${memContext}
+${guidelinesContext}
 
 Your SPECIFIC responsibilities:
 1. **🐛 Bugs & Issues**: Logic errors, potential runtime issues, null/undefined handling, type mismatches
 2. **📝 Code Quality**: Naming conventions, readability, SOLID principles, clean code
 3. **⚡ Performance**: N+1 queries, unnecessary loops, memory leaks, inefficient algorithms
 4. **✅ Best Practices**: Error handling, logging, type safety, defensive coding
+${args.guidelines ? '\n5. **📚 Team Guidelines**: Ensure code follows the repository-specific guidelines above' : ''}
 
-${args.existingComments ? `\n## ⚠️ EXISTING COMMENTS (Don't duplicate):\n${args.existingComments}\n` : ''}
+${args.existingComments ? `\n## ⚠️ EXISTING COMMENTS (Don\'t duplicate):\n${args.existingComments}\n` : ''}
 
 ${REVIEW_DATA_FORMAT}
 
@@ -450,7 +458,8 @@ Remember: Include REVIEW_DATA section with [ISSUE] blocks for EACH finding.`;
                 properties: {
                     files: { type: 'array', description: 'Files to review' },
                     prTitle: { type: 'string', description: 'PR title' },
-                    existingComments: { type: 'string', description: 'Existing comments to avoid' }
+                    existingComments: { type: 'string', description: 'Existing comments to avoid' },
+                    guidelines: { type: 'string', description: 'Repository review guidelines' }
                 },
                 required: ['files', 'prTitle']
             } as const
@@ -463,6 +472,7 @@ Remember: Include REVIEW_DATA section with [ISSUE] blocks for EACH finding.`;
             files: Array<{ path: string; content: string; changeType: string }>;
             prTitle: string;
             existingComments?: string;
+            guidelines?: string;
         }, kernel?: Kernel) => {
             const memContext = sk.buildContext();
             
@@ -473,9 +483,15 @@ Remember: Include REVIEW_DATA section with [ISSUE] blocks for EACH finding.`;
                 return `### File: ${f.path} (${f.changeType})\n\`\`\`\n${numberedContent}\n\`\`\`\n`;
             }).join('\n');
             
+            // Build guidelines context for security
+            const guidelinesContext = args.guidelines 
+                ? `\n## 📚 REPOSITORY SECURITY GUIDELINES\nFollow these team-specific security guidelines:\n\n${args.guidelines}\n` 
+                : '';
+            
             const systemPrompt = `You are a SECURITY EXPERT reviewing code for vulnerabilities with Microsoft SFI mapping.
 
 ${memContext}
+${guidelinesContext}
 
 Your SPECIFIC responsibilities - Security Review with SFI Mapping:
 1. **🔒 SQL Injection** - Unsanitized inputs in database queries
@@ -539,7 +555,8 @@ Security issues should have severity "critical" or "warning".`;
                 properties: {
                     files: { type: 'array', description: 'Files to review' },
                     prTitle: { type: 'string', description: 'PR title' },
-                    existingComments: { type: 'string', description: 'Existing comments to avoid' }
+                    existingComments: { type: 'string', description: 'Existing comments to avoid' },
+                    guidelines: { type: 'string', description: 'Repository security guidelines' }
                 },
                 required: ['files', 'prTitle']
             } as const
@@ -551,6 +568,7 @@ Security issues should have severity "critical" or "warning".`;
         async (args: { 
             files: Array<{ path: string; content: string; changeType: string }>;
             prTitle: string;
+            guidelines?: string;
         }, kernel?: Kernel) => {
             const memContext = sk.buildContext();
             
@@ -627,7 +645,8 @@ Include REVIEW_DATA section with [ISSUE] blocks containing full test code in SUG
                 type: 'object',
                 properties: {
                     files: { type: 'array', description: 'Files to generate tests for' },
-                    prTitle: { type: 'string', description: 'PR title' }
+                    prTitle: { type: 'string', description: 'PR title' },
+                    guidelines: { type: 'string', description: 'Repository testing guidelines' }
                 },
                 required: ['files', 'prTitle']
             } as const
@@ -639,6 +658,7 @@ Include REVIEW_DATA section with [ISSUE] blocks containing full test code in SUG
         async (args: { 
             files: Array<{ path: string; content: string; changeType: string }>;
             prTitle: string;
+            guidelines?: string;
         }, kernel?: Kernel) => {
             const memContext = sk.buildContext();
             
@@ -722,7 +742,8 @@ Include REVIEW_DATA section with [ISSUE] blocks containing full refactored code 
                 type: 'object',
                 properties: {
                     files: { type: 'array', description: 'Files to analyze' },
-                    prTitle: { type: 'string', description: 'PR title' }
+                    prTitle: { type: 'string', description: 'PR title' },
+                    guidelines: { type: 'string', description: 'Repository guidelines' }
                 },
                 required: ['files', 'prTitle']
             } as const
