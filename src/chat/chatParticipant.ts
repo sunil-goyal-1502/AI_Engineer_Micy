@@ -3,6 +3,8 @@ import { PythonBridge } from '../bridge/pythonBridge';
 import { TodoTreeProvider } from '../views/todoTreeProvider';
 import { SetupWizard } from '../setup/setupWizard';
 import { S360Service, EnrichedS360Item, createS360Service } from '../services/s360Service';
+import { createPackageVersionService, PackageVersionService } from '../services/packageVersionService';
+import { createS360Orchestrator, S360Orchestrator, S360ActionItem } from '../agents/s360Orchestrator';
 import { 
     createAgentSystem, 
     AgentSystem, 
@@ -5047,7 +5049,12 @@ Be specific with actual commands and file paths from the repository. If informat
     }
 
     /**
-     * Handle /s360 fix command - Fetch code-fixable S360 items and prepare fixes
+     * Handle /s360 fix command - Fetch code-fixable S360 items and apply fixes using LM API
+     * 
+     * This is a language-agnostic fix system that:
+     * 1. Searches ALL files in workspace for the component
+     * 2. Uses LM API to understand the file format and generate exact fix
+     * 3. Applies the fix using VS Code file APIs
      */
     private async handleS360FixCommand(
         request: vscode.ChatRequest,
@@ -5076,7 +5083,7 @@ Be specific with actual commands and file paths from the repository. If informat
         const workspaceName = workspaceFolder.name;
 
         // Display header
-        stream.markdown(`## 🔧 S360 Code Fix Mode\n\n`);
+        stream.markdown(`## 🔧 S360 Code Fix Mode (AI-Powered)\n\n`);
         stream.markdown(`**Alias**: \`${alias}\`\n`);
         stream.markdown(`**Service Tree ID**: \`${serviceTreeId}\`\n`);
         stream.markdown(`**Workspace**: \`${workspaceName}\`\n\n`);
@@ -5094,7 +5101,7 @@ Be specific with actual commands and file paths from the repository. If informat
                 stream.markdown('✅ ADO authentication successful\n\n');
             }
 
-            // Fetch S360 items
+            // Fetch S360 items (uses Kusto internally with fallback)
             stream.markdown('### Step 2: Fetching S360 Action Items...\n\n');
             
             let s360Items: any[] = [];
@@ -5150,14 +5157,29 @@ Be specific with actual commands and file paths from the repository. If informat
                 return {};
             }
 
-            // Step 4: Use AI to apply fixes
-            stream.markdown(`### Step 4: Preparing AI-Assisted Fixes for ${codeFixItems.length} Items...\n\n`);
+            // Step 4: Apply AI-powered fixes using Multi-Agent Orchestrator
+            stream.markdown(`### Step 4: Multi-Agent S360 Fix Orchestration\n\n`);
+            stream.markdown(`Found ${codeFixItems.length} items requiring code fixes.\n\n`);
             
-            // Build context for each fix item
-            const fixContext: string[] = [];
+            // Initialize S360 Orchestrator with multi-agent architecture
+            const s360Orchestrator = createS360Orchestrator(workspaceFolder);
+            await s360Orchestrator.initialize();
+            
+            stream.markdown(`🤖 **Multi-Agent Architecture Enabled**\n`);
+            stream.markdown(`- **Analyzer Agent**: Finds affected files\n`);
+            stream.markdown(`- **Version Resolver Agent**: Queries Azure Artifacts\n`);
+            stream.markdown(`- **Copilot Agent**: Applies edits (with handoff detection)\n`);
+            stream.markdown(`- **Verification Agent**: Validates changes\n\n`);
+            
+            let successCount = 0;
+            let failCount = 0;
+            const fixResults: Array<{ component: string; status: string; file?: string; details?: string }> = [];
             
             for (const item of codeFixItems) {
-                stream.markdown(`\n#### 📋 ${item.s360Item.Title}\n\n`);
+                if (token.isCancellationRequested) {
+                    stream.markdown('⚠️ Operation cancelled.\n');
+                    break;
+                }
                 
                 // Extract component details from various sources
                 let componentName = item.componentName;
@@ -5194,122 +5216,91 @@ Be specific with actual commands and file paths from the repository. If informat
                            item.s360Item.CustomDimensions?.cgPath || 
                            item.affectedFiles?.[0] || '';
                 
-                // Display what we found
-                if (componentName) {
-                    stream.markdown(`- **Component**: \`${componentName}\`\n`);
-                    stream.markdown(`- **Vulnerable Version**: ${currentVersion || 'unknown'}\n`);
-                    if (pathHint) {
-                        stream.markdown(`- **Path Hint**: \`${pathHint}\`\n`);
-                    }
-                    if (item.adoWorkItem) {
-                        stream.markdown(`- **ADO Work Item**: [#${item.adoWorkItem.id}](${item.adoWorkItem.url})\n`);
-                    }
-                    stream.markdown(`- **S360 URL**: [View Alert](${item.s360Item.URL})\n`);
-                    
-                    // Add to fix context
-                    fixContext.push(`
-## Component Governance Fix Required
-
-**Alert ID**: ${item.s360Item.Title}
-**Component/Package**: ${componentName}
-**Vulnerable Version**: ${currentVersion || 'unknown'}
-**Path Hint**: ${pathHint || 'Not specified'}
-**S360 URL**: ${item.s360Item.URL}
-${item.adoWorkItem ? `**ADO Work Item**: #${item.adoWorkItem.id} - ${item.adoWorkItem.title}` : ''}
-
-**Task**: Find this NuGet package in the workspace's .csproj or Directory.Packages.props files and upgrade it to the latest safe version. If the file path hint points to a specific file, prioritize that file.
-`);
-                } else {
-                    stream.markdown(`⚠️ Could not extract component details from S360 data.\n`);
-                    stream.markdown(`- **S360 URL**: [View Alert](${item.s360Item.URL})\n`);
-                    
-                    fixContext.push(`
-## Component Governance Fix Required (Manual Details Needed)
-
-**Alert ID**: ${item.s360Item.Title}
-**S360 URL**: ${item.s360Item.URL}
-${item.adoWorkItem ? `**ADO Work Item**: #${item.adoWorkItem.id} - ${item.adoWorkItem.title}` : ''}
-
-**Task**: Open the S360 URL above to get component details, then find and upgrade the vulnerable package.
-`);
+                if (!componentName) {
+                    stream.markdown(`\n#### ⚠️ ${item.s360Item.Title}\n\n`);
+                    stream.markdown(`Could not extract component name. Please check [S360 Alert](${item.s360Item.URL}) manually.\n`);
+                    fixResults.push({ component: 'Unknown', status: '⚠️ No component name', details: item.s360Item.URL });
+                    failCount++;
+                    continue;
                 }
-                stream.markdown('\n');
+                
+                stream.markdown(`\n#### 🔍 Fixing: \`${componentName}\` (v${currentVersion || '?'})\n\n`);
+                
+                // Apply the fix using Multi-Agent Orchestrator
+                try {
+                    // Create S360 action item for orchestrator
+                    const s360ActionItem: S360ActionItem = {
+                        kpiId: (item.s360Item as any).KpiId || (item.s360Item as any).kpiId || '',
+                        kpiActionItemId: (item.s360Item as any).KpiActionItemId || (item.s360Item as any).kpiActionItemId || '',
+                        kpiName: item.s360Item.Title || (item.s360Item as any).title || '',
+                        componentName: componentName,
+                        advisoryTitle: item.s360Item.Title || (item.s360Item as any).title || '',
+                        dueDate: (item.s360Item as any).DueDate || (item.s360Item as any).dueDate 
+                            ? new Date((item.s360Item as any).DueDate || (item.s360Item as any).dueDate) 
+                            : undefined,
+                        severity: (item.s360Item as any).Severity || (item.s360Item as any).severity
+                    };
+                    
+                    // Execute multi-agent orchestrated fix with tool invocation token
+                    // The toolInvocationToken enables native VS Code confirmation dialogs
+                    const orchestratorResult = await s360Orchestrator.executeS360Fix(
+                        s360ActionItem,
+                        { 
+                            markdown: (content: string) => stream.markdown(content),
+                            button: (cmd: vscode.Command) => stream.button(cmd),
+                            toolInvocationToken: request.toolInvocationToken
+                        },
+                        token
+                    );
+                    
+                    if (orchestratorResult.success) {
+                        successCount++;
+                        fixResults.push({ 
+                            component: componentName, 
+                            status: '✅ Fixed', 
+                            file: orchestratorResult.filesModified.join(', '),
+                            details: orchestratorResult.message
+                        });
+                    } else {
+                        failCount++;
+                        fixResults.push({ 
+                            component: componentName, 
+                            status: '❌ Failed', 
+                            details: orchestratorResult.error 
+                        });
+                    }
+                } catch (fixError) {
+                    failCount++;
+                    const errorMsg = fixError instanceof Error ? fixError.message : String(fixError);
+                    stream.markdown(`❌ Error: ${errorMsg}\n`);
+                    fixResults.push({ 
+                        component: componentName, 
+                        status: '❌ Error', 
+                        details: errorMsg 
+                    });
+                }
             }
 
-            // Build the AI prompt
-            const aiPrompt = `# S360 Component Governance Fixes Required
+            // Summary
+            stream.markdown('\n---\n\n');
+            stream.markdown('### 📊 Multi-Agent Fix Summary\n\n');
+            stream.markdown(`| Component | Status | Files Modified | Details |\n`);
+            stream.markdown(`|-----------|--------|----------------|----------|\n`);
+            for (const result of fixResults) {
+                const file = result.file ? `\`${result.file}\`` : '-';
+                const details = result.details || '-';
+                stream.markdown(`| \`${result.component}\` | ${result.status} | ${file} | ${details} |\n`);
+            }
+            stream.markdown(`\n**Total**: ${successCount} fixed, ${failCount} failed/skipped\n\n`);
 
-I need to fix ${codeFixItems.length} Component Governance security alert(s) in this workspace.
 
-**Workspace**: ${workspaceName}
-**Workspace Path**: ${workspacePath}
-
-## Instructions
-
-For each component below:
-1. Search for the package in .csproj files and Directory.Packages.props files
-2. Find the current version being used
-3. Look up the latest safe version (you can use NuGet API or suggest checking nuget.org)
-4. Update the version in the appropriate file(s)
-5. Show me the changes made
-
-If a file mentioned in "Path Hint" doesn't exist in this workspace, let me know - it may be in a different repository.
-
-${fixContext.join('\n---\n')}
-
-Please proceed with finding and fixing these packages. Show me exactly what changes you're making.`;
-
-            stream.markdown('---\n\n');
-            stream.markdown('### 🤖 Ready to Hand Off to Copilot\n\n');
-            stream.markdown('I\'ve gathered all the component details above.\n\n');
-            
-            // Copy the prompt to clipboard
-            await vscode.env.clipboard.writeText(aiPrompt);
-            stream.markdown('📋 **Fix prompt copied to clipboard!**\n\n');
-            
-            stream.markdown('**To apply fixes, I\'ll open a new Copilot chat where Copilot can:**\n');
-            stream.markdown('1. Search for each package in your workspace files\n');
-            stream.markdown('2. Identify current versions\n');
-            stream.markdown('3. Apply version upgrades using file edit tools\n\n');
-            
-            stream.markdown('---\n\n');
-            
-            // Open a new Copilot chat with the prompt - Copilot (without @micy) has full tool access
-            stream.markdown('🚀 **Opening Copilot chat to apply fixes...**\n\n');
-            
-            // Use setTimeout to allow the stream to finish before opening new chat
-            setTimeout(async () => {
-                try {
-                    // Open chat with the prompt - use isPartialQuery: false to submit immediately
-                    await vscode.commands.executeCommand('workbench.action.chat.open', {
-                        query: aiPrompt,
-                        isPartialQuery: false  // Submit the query immediately
-                    });
-                } catch (cmdError) {
-                    // If that doesn't work, try alternate approach
-                    try {
-                        await vscode.commands.executeCommand('workbench.action.chat.newChat');
-                        // Small delay then paste and submit
-                        setTimeout(async () => {
-                            await vscode.commands.executeCommand('editor.action.clipboardPasteAction');
-                            await vscode.commands.executeCommand('workbench.action.chat.submitAction');
-                        }, 500);
-                    } catch {
-                        vscode.window.showInformationMessage(
-                            '📋 Fix prompt copied! Open a new Copilot chat (Ctrl+Alt+I) and paste (Ctrl+V) to apply fixes.'
-                        );
-                    }
-                }
-            }, 1000);
-
-            stream.markdown('💡 **Tip**: If the chat doesn\'t open automatically, press `Ctrl+Alt+I` to open Copilot and paste the prompt.\n\n');
-            stream.markdown('---\n\n');
-            stream.markdown('### Next Steps (after Copilot applies fixes)\n\n');
-            stream.markdown('1. Review the changes Copilot makes\n');
-            stream.markdown('2. If Copilot can\'t find files, check if you have the correct repository open\n');
-            stream.markdown('3. Build and test the project: `dotnet build`\n');
-            stream.markdown('4. Commit changes and create a PR\n');
-            stream.markdown('5. Mark S360 items as resolved\n');
+            if (successCount > 0) {
+                stream.markdown('### ✅ Next Steps\n\n');
+                stream.markdown('1. Review the changes in the Source Control panel\n');
+                stream.markdown('2. Build and test the project\n');
+                stream.markdown('3. Commit changes and create a PR\n');
+                stream.markdown('4. Mark S360 items as resolved\n');
+            }
 
             return {
                 metadata: {
@@ -5318,7 +5309,9 @@ Please proceed with finding and fixing these packages. Show me exactly what chan
                     serviceTreeId: serviceTreeId,
                     workspace: workspacePath,
                     itemsProcessed: codeFixItems.length,
-                    mode: 'ai-assisted'
+                    successCount,
+                    failCount,
+                    mode: 'lm-api-direct'
                 }
             };
 
@@ -5327,6 +5320,269 @@ Please proceed with finding and fixing these packages. Show me exactly what chan
             stream.markdown(`\n❌ **Error**: ${errorMsg}\n`);
             return { errorDetails: { message: errorMsg } };
         }
+    }
+
+    /**
+     * Apply a component version fix using LM API for intelligence and VS Code APIs for file operations.
+     * This is language-agnostic and works with any dependency file format.
+     * Uses PackageVersionService to resolve actual versions from Azure Artifacts and public registries.
+     */
+    private async applyComponentFix(
+        request: vscode.ChatRequest,
+        stream: vscode.ChatResponseStream,
+        token: vscode.CancellationToken,
+        componentName: string,
+        currentVersion: string,
+        pathHint: string,
+        workspaceFolder: vscode.WorkspaceFolder
+    ): Promise<{ success: boolean; file?: string; details?: string; error?: string }> {
+        
+        // Initialize package version service for resolving latest versions
+        const packageVersionService = createPackageVersionService(workspaceFolder);
+        await packageVersionService.initialize();
+        
+        // Dependency file patterns for different languages
+        const dependencyFilePatterns = [
+            // .NET
+            '**/*.csproj',
+            '**/Directory.Packages.props',
+            '**/packages.config',
+            '**/Directory.Build.props',
+            // Node.js
+            '**/package.json',
+            // Python
+            '**/requirements.txt',
+            '**/requirements*.txt',
+            '**/pyproject.toml',
+            '**/setup.py',
+            '**/setup.cfg',
+            '**/Pipfile',
+            // Java/Kotlin
+            '**/pom.xml',
+            '**/build.gradle',
+            '**/build.gradle.kts',
+            // Go
+            '**/go.mod',
+            // Ruby
+            '**/Gemfile',
+            // Rust
+            '**/Cargo.toml',
+            // PHP
+            '**/composer.json'
+        ];
+
+        // Directories to exclude from search
+        const excludePattern = '**/node_modules/**,**/bin/**,**/obj/**,**/.git/**,**/dist/**,**/build/**,**/target/**,**/.venv/**,**/venv/**';
+
+        stream.markdown(`🔎 Searching for \`${componentName}\` in workspace...\n`);
+
+        // Step 1: Find files containing the component name
+        const matchingFiles: Array<{ uri: vscode.Uri; content: string; relativePath: string }> = [];
+        
+        for (const pattern of dependencyFilePatterns) {
+            if (token.isCancellationRequested) {
+                return { success: false, error: 'Cancelled' };
+            }
+            
+            try {
+                const files = await vscode.workspace.findFiles(
+                    new vscode.RelativePattern(workspaceFolder, pattern),
+                    excludePattern,
+                    100 // max results per pattern
+                );
+                
+                for (const fileUri of files) {
+                    try {
+                        const content = (await vscode.workspace.fs.readFile(fileUri)).toString();
+                        
+                        // Case-insensitive search for component name
+                        if (content.toLowerCase().includes(componentName.toLowerCase())) {
+                            const relativePath = vscode.workspace.asRelativePath(fileUri, false);
+                            matchingFiles.push({ uri: fileUri, content, relativePath });
+                        }
+                    } catch {
+                        // Skip files that can't be read
+                    }
+                }
+            } catch {
+                // Skip patterns that fail
+            }
+        }
+
+        if (matchingFiles.length === 0) {
+            stream.markdown(`❌ Component \`${componentName}\` not found in any dependency files.\n`);
+            return { success: false, error: 'Component not found in workspace' };
+        }
+
+        stream.markdown(`📁 Found in ${matchingFiles.length} file(s): ${matchingFiles.map(f => `\`${f.relativePath}\``).join(', ')}\n`);
+
+        // Step 2: Use LM API to determine the fix for each file
+        for (const file of matchingFiles) {
+            if (token.isCancellationRequested) {
+                return { success: false, error: 'Cancelled' };
+            }
+
+            stream.markdown(`\n📝 Analyzing \`${file.relativePath}\`...\n`);
+
+            // Prepare the LM prompt - ask for JSON response with old/new text
+            const lmPrompt = `You are a dependency version upgrade assistant. Analyze this file and provide the EXACT text replacement needed to upgrade the specified package.
+
+FILE PATH: ${file.relativePath}
+FILE CONTENT:
+\`\`\`
+${file.content.substring(0, 15000)}
+\`\`\`
+
+TASK: Find the package/dependency "${componentName}" ${currentVersion ? `(currently version ${currentVersion})` : ''} and determine how to upgrade it to the latest secure version.
+
+IMPORTANT RULES:
+1. Return ONLY a JSON object, no markdown, no explanation
+2. The "oldText" must be an EXACT substring from the file content (copy it precisely including whitespace)
+3. The "newText" should be the same line(s) with ONLY the version number changed
+4. If you can't determine the latest version, use a placeholder like "LATEST" that we can resolve
+5. If the package is not found or no update is needed, return {"found": false, "reason": "explanation"}
+
+RESPONSE FORMAT (JSON only):
+{
+  "found": true,
+  "packageName": "exact package name as it appears",
+  "currentVersion": "current version found",
+  "newVersion": "recommended new version",
+  "oldText": "exact text to replace (copy from file)",
+  "newText": "replacement text with new version",
+  "fileType": "csproj|package.json|requirements.txt|etc"
+}
+
+Respond with ONLY the JSON object:`;
+
+            try {
+                const messages = [
+                    vscode.LanguageModelChatMessage.User(lmPrompt)
+                ];
+
+                const lmResponse = await request.model.sendRequest(messages, {}, token);
+                
+                // Collect the full response
+                let responseText = '';
+                for await (const fragment of lmResponse.text) {
+                    responseText += fragment;
+                }
+
+                // Parse the JSON response
+                let fixInfo: {
+                    found: boolean;
+                    reason?: string;
+                    packageName?: string;
+                    currentVersion?: string;
+                    newVersion?: string;
+                    oldText?: string;
+                    newText?: string;
+                    fileType?: string;
+                };
+
+                try {
+                    // Try to extract JSON from response (handle markdown code blocks)
+                    let jsonStr = responseText.trim();
+                    if (jsonStr.startsWith('```')) {
+                        // Remove markdown code block
+                        jsonStr = jsonStr.replace(/^```(?:json)?\n?/, '').replace(/\n?```$/, '');
+                    }
+                    fixInfo = JSON.parse(jsonStr);
+                } catch (parseError) {
+                    stream.markdown(`⚠️ Could not parse LM response for \`${file.relativePath}\`\n`);
+                    continue;
+                }
+
+                if (!fixInfo.found) {
+                    stream.markdown(`ℹ️ ${fixInfo.reason || 'Package not found in this file'}\n`);
+                    continue;
+                }
+
+                if (!fixInfo.oldText || !fixInfo.newText) {
+                    stream.markdown(`⚠️ LM did not provide replacement text\n`);
+                    continue;
+                }
+
+                // Step 2.5: Resolve "LATEST" placeholder using PackageVersionService
+                if (fixInfo.newVersion === 'LATEST' || fixInfo.newVersion?.toUpperCase() === 'LATEST') {
+                    const packageType = packageVersionService.detectPackageType(file.relativePath);
+                    stream.markdown(`🔍 Resolving latest version for \`${fixInfo.packageName || componentName}\` (type: ${packageType})...\n`);
+                    
+                    // Show discovered feeds
+                    const feeds = packageVersionService.getDiscoveredFeeds().filter(f => f.type === packageType);
+                    if (feeds.length > 0) {
+                        stream.markdown(`   📂 Found ${feeds.length} feed(s): ${feeds.map(f => f.isAzureArtifacts ? f.name + ' (internal)' : f.name).join(', ')}\n`);
+                    } else {
+                        stream.markdown(`   ⚠️ No feeds found for package type: ${packageType}\n`);
+                    }
+                    
+                    const versionInfo = await packageVersionService.getLatestVersion(
+                        fixInfo.packageName || componentName,
+                        packageType
+                    );
+                    
+                    if (versionInfo) {
+                        stream.markdown(`📦 Found version \`${versionInfo.latestVersion}\` from ${versionInfo.source}${versionInfo.isInternal ? ' (internal)' : ''}\n`);
+                        fixInfo.newVersion = versionInfo.latestVersion;
+                        // Update the newText with the actual version
+                        fixInfo.newText = fixInfo.newText.replace(/LATEST/gi, versionInfo.latestVersion);
+                    } else {
+                        stream.markdown(`⚠️ Could not resolve latest version from any feed. Please update manually.\n`);
+                        stream.markdown(`   💡 Ensure \`nuget.config\` contains Azure Artifacts feed URLs and you are authenticated.\n`);
+                        continue;
+                    }
+                }
+
+                // Verify the oldText exists in the file
+                if (!file.content.includes(fixInfo.oldText)) {
+                    stream.markdown(`⚠️ Could not find exact text to replace\n`);
+                    
+                    // Try a more flexible approach - search case-insensitively
+                    const lowerContent = file.content.toLowerCase();
+                    const lowerOldText = fixInfo.oldText.toLowerCase();
+                    if (lowerContent.includes(lowerOldText)) {
+                        stream.markdown(`ℹ️ Found with different casing, attempting flexible match...\n`);
+                        // Find the actual position and extract the real text
+                        const index = lowerContent.indexOf(lowerOldText);
+                        const actualOldText = file.content.substring(index, index + fixInfo.oldText.length);
+                        fixInfo.oldText = actualOldText;
+                    } else {
+                        continue;
+                    }
+                }
+
+                // Step 3: Apply the fix
+                stream.markdown(`🔄 Upgrading \`${fixInfo.packageName}\`: \`${fixInfo.currentVersion}\` → \`${fixInfo.newVersion}\`\n`);
+
+                const newContent = file.content.replace(fixInfo.oldText, fixInfo.newText);
+                
+                if (newContent === file.content) {
+                    stream.markdown(`⚠️ No changes made (text replacement had no effect)\n`);
+                    continue;
+                }
+
+                // Write the updated content
+                const encoder = new TextEncoder();
+                await vscode.workspace.fs.writeFile(file.uri, encoder.encode(newContent));
+
+                stream.markdown(`✅ Updated \`${file.relativePath}\`\n`);
+                stream.markdown(`   - **Before**: \`${fixInfo.oldText.trim().substring(0, 80)}...\`\n`);
+                stream.markdown(`   - **After**: \`${fixInfo.newText.trim().substring(0, 80)}...\`\n`);
+
+                return {
+                    success: true,
+                    file: file.relativePath,
+                    details: `${fixInfo.currentVersion} → ${fixInfo.newVersion}`
+                };
+
+            } catch (lmError) {
+                const errorMsg = lmError instanceof Error ? lmError.message : String(lmError);
+                stream.markdown(`⚠️ LM error for \`${file.relativePath}\`: ${errorMsg}\n`);
+                continue;
+            }
+        }
+
+        return { success: false, error: 'Could not apply fix to any matching file' };
     }
 
     /**

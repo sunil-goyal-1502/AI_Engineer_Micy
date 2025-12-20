@@ -6,6 +6,7 @@ import { AgentPanelProvider } from './views/agentPanelProvider';
 import { TodoTreeProvider } from './views/todoTreeProvider';
 import { PythonBridge } from './bridge/pythonBridge';
 import { SetupWizard } from './setup/setupWizard';
+import { registerAllAgentTools } from './tools/registerTools';
 
 async function ensurePythonDependencies(context: vscode.ExtensionContext): Promise<boolean> {
     const requirementsPath = path.join(context.extensionPath, 'python', 'requirements.txt');
@@ -91,6 +92,11 @@ export async function activate(context: vscode.ExtensionContext) {
 
     // Initialize Python bridge
     const pythonBridge = new PythonBridge(context);
+    
+    // Register all agent tools (file edit, terminal command, generic confirmation)
+    // These tools use VS Code's native confirmation UI for user approval
+    const agentToolsDisposable = registerAllAgentTools();
+    context.subscriptions.push(agentToolsDisposable);
     
     // Initialize view providers
     const agentPanelProvider = new AgentPanelProvider(context.extensionUri, pythonBridge);

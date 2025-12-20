@@ -147,24 +147,11 @@ export class S360Service {
 
     /**
      * Fetch S360 action items for a service tree ID
-     * API: https://vnext.s360.msftcloudes.com (S360 API Server)
-     * Now supports Kusto direct query as primary method
+     * Uses Kusto SDK only - no REST API fallback
      */
     async fetchS360Items(serviceTreeId: string, assignedTo?: string): Promise<S360ActionItem[]> {
-        // Try Kusto first if enabled
-        if (this.useKusto) {
-            try {
-                const kustoItems = await this.fetchS360ItemsViaKusto(serviceTreeId, assignedTo);
-                if (kustoItems.length > 0) {
-                    return kustoItems;
-                }
-            } catch (kustoError) {
-                console.warn('Kusto query failed, falling back to REST API:', kustoError);
-            }
-        }
-
-        // Fallback to REST API
-        return this.fetchS360ItemsViaApi(serviceTreeId);
+        // Use Kusto SDK directly - no fallback to S360 Portal API
+        return this.fetchS360ItemsViaKusto(serviceTreeId, assignedTo);
     }
 
     /**
