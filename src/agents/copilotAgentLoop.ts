@@ -252,19 +252,26 @@ Think step by step and make the necessary changes.`;
             
             // Process the response stream
             let textContent = '';
-            const toolCalls: Array<{ name: string; input: Record<string, unknown>; callId: string }> = [];
+            const assistantParts: Array<vscode.LanguageModelTextPart | vscode.LanguageModelToolCallPart> = [];
+            const toolCalls: vscode.LanguageModelToolCallPart[] = [];
             
             for await (const part of response.stream) {
                 if (part instanceof vscode.LanguageModelTextPart) {
                     textContent += part.value;
                     stream.markdown(part.value);
+                    assistantParts.push(part);
                 } else if (part instanceof vscode.LanguageModelToolCallPart) {
-                    toolCalls.push({
-                        name: part.name,
-                        input: part.input as Record<string, unknown>,
-                        callId: part.callId
-                    });
+                    toolCalls.push(part);
+                    assistantParts.push(part);
                 }
+            }
+
+            // Persist the assistant response (including tool calls!) into the conversation.
+            // This is required so ToolResultPart messages are a valid response to tool_calls.
+            if (assistantParts.length > 0) {
+                messages.push(vscode.LanguageModelChatMessage.Assistant(assistantParts));
+            } else if (textContent.trim().length > 0) {
+                messages.push(vscode.LanguageModelChatMessage.Assistant(textContent));
             }
             
             // If no tool calls, the LM is done thinking
@@ -275,18 +282,13 @@ Think step by step and make the necessary changes.`;
                 break;
             }
             
-            // Add assistant message with tool calls
-            const assistantMsg = vscode.LanguageModelChatMessage.Assistant('');
-            // Note: We need to track the tool calls in the conversation
-            messages.push(assistantMsg);
-            
             // Process each tool call
             for (const toolCall of toolCalls) {
                 stream.markdown(`\n🔧 **Tool Call: ${toolCall.name}**\n`);
                 
                 const toolResult = await executeToolCall(
                     toolCall.name,
-                    toolCall.input,
+                    toolCall.input as Record<string, unknown>,
                     stream,
                     token
                 );
