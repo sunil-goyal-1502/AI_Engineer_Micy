@@ -1278,7 +1278,7 @@ ${mermaidCode}
                     return await this.handleSetupRepoCommand(request, stream, token);
                 case 's360':
                     return await this.handleS360Command(request, stream, token);
-                case 'build_guidelines':
+                case 'build_code_review_guidelines':
                     return await this.handleBuildGuidelinesCommand(request, stream, token);
                 default:
                     return await this.handleGeneralQuery(request, stream, token);
@@ -1760,9 +1760,9 @@ ${mermaidCode}
     }
 
     /**
-     * Handle /build_guidelines command - Build review guidelines from historical PR comments
+     * Handle /build_code_review_guidelines command - Build review guidelines from historical PR comments
      * 
-     * Usage: /build_guidelines [repo-url] [--prs=N]
+     * Usage: /build_code_review_guidelines [repo-url] [--prs=N]
      * - repo-url: Optional ADO repository URL. If not provided, uses configured repo.
      * - --prs=N: Number of recent PRs to analyze (default: 20)
      */
@@ -1815,7 +1815,7 @@ ${mermaidCode}
             } else {
                 // Provide guidance for non-ADO workspaces
                 stream.markdown('> 💡 **Tip**: Your current workspace is not an Azure DevOps repository.\n');
-                stream.markdown('> Provide an explicit ADO repo URL: `/build_guidelines <ADO-REPO-URL> --prs=N`\n\n');
+                stream.markdown('> Provide an explicit ADO repo URL: `/build_code_review_guidelines <ADO-REPO-URL> --prs=N`\n\n');
             }
         }
 
@@ -1839,7 +1839,7 @@ ${mermaidCode}
 
         if (!repoName) {
             stream.markdown(`> ⚠️ **Note**: No specific repository detected. Analyzing PRs from all repositories in the project.\n`);
-            stream.markdown(`> To target a specific repo, use: \`/build_guidelines <ADO-REPO-URL> --prs=N\`\n\n`);
+            stream.markdown(`> To target a specific repo, use: \`/build_code_review_guidelines <ADO-REPO-URL> --prs=N\`\n\n`);
         }
 
         stream.progress(`Fetching last ${prCount} completed PRs${repoName ? ` from ${repoName}` : ''}...`);
@@ -1950,7 +1950,7 @@ ${mermaidCode}
 
             return {
                 metadata: {
-                    command: 'build_guidelines',
+                    command: 'build_code_review_guidelines',
                     status: 'success',
                     prsAnalyzed: result.stats.prsAnalyzed,
                     commentsAnalyzed: result.stats.commentsAnalyzed,
@@ -6114,10 +6114,13 @@ Respond with ONLY the JSON object:`;
         stream.markdown('- **`/setup`** - Configure Azure DevOps connection\n');
         stream.markdown('- **`/bug <ADO-BUG-ID>`** - Fetch bug details, analyze, and prepare a fix\n');
         stream.markdown('- **`/review <ADO-PR-URL>`** - Review code in a Pull Request\n');
+        stream.markdown('- **`/review_local`** - Review your uncommitted local changes\n');
         stream.markdown('- **`/analyze <ADO-REPO-URL>`** - Analyze an ADO repository in detail\n');
         stream.markdown('- **`/task <description>`** - Plan and execute complex tasks\n');
+        stream.markdown('- **`/setup_repo <url>`** - Setup from any documentation URL\n');
         stream.markdown('- **`/s360`** - Fetch and analyze S360 action items\n');
-        stream.markdown('- **`/s360 fix`** - Auto-fix code-related S360 items in current repo\n\n');
+        stream.markdown('- **`/s360 fix`** - Auto-fix code-related S360 items in current repo\n');
+        stream.markdown('- **`/build_code_review_guidelines`** - Learn review guidelines from PR history\n\n');
 
         // Show configuration status
         if (!SetupWizard.isConfigured()) {

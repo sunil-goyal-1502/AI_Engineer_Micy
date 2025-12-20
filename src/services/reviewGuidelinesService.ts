@@ -15,13 +15,15 @@ import * as path from 'path';
 import * as fs from 'fs';
 
 /**
- * A guideline item with optional example
+ * A guideline item with optional example and must-have flag
  */
 export interface GuidelineItem {
     /** The guideline text */
     text: string;
-    /** Optional concrete code example */
+    /** Optional concrete code example from actual reviews */
     example?: string;
+    /** Whether this is a MUST HAVE guideline (critical, strictly enforced) */
+    isMustHave?: boolean;
     /** Severity: critical (must follow), warning (should follow), suggestion */
     severity?: 'critical' | 'warning' | 'suggestion';
 }
@@ -33,11 +35,7 @@ export interface ReviewGuidelines {
     /** Raw markdown content of the guidelines file */
     rawContent: string;
     
-    // === MUST HAVE GUIDELINES (Critical - Strictly Enforced) ===
-    /** Critical guidelines that must always be followed */
-    mustHaveGuidelines: GuidelineItem[];
-    
-    // === CORE CATEGORIES ===
+    // === CORE CATEGORIES (each may contain must-have items marked with isMustHave: true) ===
     /** Parsed coding standards */
     codingStandards: GuidelineItem[];
     /** Parsed security guidelines */
@@ -376,9 +374,18 @@ export class ReviewGuidelinesService {
                         items.push(currentItem);
                     }
                     
-                    const bulletContent = trimmed.substring(1).trim();
+                    let bulletContent = trimmed.substring(1).trim();
                     if (bulletContent && !bulletContent.startsWith('<!--') && !bulletContent.startsWith('*No patterns')) {
-                        currentItem = { text: bulletContent };
+                        // Check if this is a MUST HAVE item (marked with 🚨 [MUST HAVE] or similar)
+                        const isMustHave = bulletContent.includes('[MUST HAVE]') || bulletContent.includes('🚨');
+                        
+                        // Clean up the text by removing the markers
+                        bulletContent = bulletContent
+                            .replace(/🚨\s*/g, '')
+                            .replace(/\*?\*?\[MUST HAVE\]\*?\*?\s*/g, '')
+                            .trim();
+                        
+                        currentItem = { text: bulletContent, isMustHave };
                     } else {
                         currentItem = null;
                     }
@@ -390,50 +397,6 @@ export class ReviewGuidelinesService {
                 items.push(currentItem);
             }
             
-            return items;
-        };
-
-        /**
-         * Extract must-have guidelines (special format with ### headers)
-         */
-        const extractMustHaveGuidelines = (): GuidelineItem[] => {
-            const startMarker = '<!-- MUST_HAVE_START -->';
-            const endMarker = '<!-- MUST_HAVE_END -->';
-            const startIdx = content.indexOf(startMarker);
-            const endIdx = content.indexOf(endMarker);
-            
-            if (startIdx === -1 || endIdx === -1 || startIdx >= endIdx) {
-                // Fall back to extracting from section header
-                return extractSection('MUST HAVE');
-            }
-
-            const section = content.substring(startIdx + startMarker.length, endIdx);
-            const items: GuidelineItem[] = [];
-            
-            // Parse ### headers as individual must-have rules
-            const ruleRegex = /###\s*\d+\.\s*🚫?\s*(.+?)(?=###|\n\n\*\*Example|\n\n---|\n*$)/gs;
-            const exampleRegex = /\*\*Example:\*\*\n```[\s\S]*?```/g;
-            
-            let ruleMatch;
-            while ((ruleMatch = ruleRegex.exec(section)) !== null) {
-                const text = ruleMatch[1].trim();
-                if (text && !text.startsWith('*No')) {
-                    items.push({ text });
-                }
-            }
-            
-            // Also extract simple bullet points
-            const lines = section.split('\n');
-            for (const line of lines) {
-                const trimmed = line.trim();
-                if ((trimmed.startsWith('-') || trimmed.startsWith('*')) && !trimmed.startsWith('*No')) {
-                    const bulletContent = trimmed.substring(1).trim();
-                    if (bulletContent && !items.find(i => i.text === bulletContent)) {
-                        items.push({ text: bulletContent });
-                    }
-                }
-            }
-
             return items;
         };
 
@@ -468,9 +431,7 @@ export class ReviewGuidelinesService {
 
         return {
             rawContent: content,
-            // Must-have guidelines
-            mustHaveGuidelines: extractMustHaveGuidelines(),
-            // Core categories
+            // Core categories (may contain isMustHave items)
             codingStandards: extractSection('Coding Standards'),
             securityGuidelines: extractSection('Security'),
             namingConventions: extractSection('Naming'),
@@ -684,7 +645,7 @@ Or respond with just: NO_NEW_PATTERNS`;
 
     /**
      * Get a formatted string of guidelines for use in review prompts
-     * Enhanced version with all categories and must-have emphasis
+     * Enhanced version with all categories and must-have items integrated
      */
     getGuidelinesForPrompt(): string {
         if (!this.cachedGuidelines) {
@@ -693,21 +654,25 @@ Or respond with just: NO_NEW_PATTERNS`;
 
         const sections: string[] = [];
 
-        // Helper to format guideline items
+        /**
+         * Helper to format guideline items with must-have emphasis
+         */
         const formatItems = (items: GuidelineItem[]): string => {
-            return items.map(item => {
-                let line = `- ${item.text}`;
+            // Sort: must-have items first
+            const sorted = [...items].sort((a, b) => {
+                if (a.isMustHave && !b.isMustHave) return -1;
+                if (!a.isMustHave && b.isMustHave) return 1;
+                return 0;
+            });
+
+            return sorted.map(item => {
+                let line = item.isMustHave ? `- 🚨 [MUST HAVE] ${item.text}` : `- ${item.text}`;
                 if (item.example) {
-                    line += ` (Example: ${item.example.replace(/\\n/g, ' ')})`;
+                    line += ` (Example: ${item.example.replace(/\\n/g, ' ').substring(0, 100)}...)`;
                 }
                 return line;
             }).join('\n');
         };
-
-        // MUST HAVE guidelines - emphasized at the top
-        if (this.cachedGuidelines.mustHaveGuidelines.length > 0) {
-            sections.push(`🚨 **MUST HAVE (Critical - Strictly Enforced):**\n${formatItems(this.cachedGuidelines.mustHaveGuidelines)}`);
-        }
 
         if (this.cachedGuidelines.codingStandards.length > 0) {
             sections.push(`**Coding Standards:**\n${formatItems(this.cachedGuidelines.codingStandards)}`);
@@ -851,22 +816,22 @@ Or respond with just: NO_NEW_PATTERNS`;
     }
 
     /**
-     * Enhanced pattern result with examples and severity
+     * Enhanced pattern result with examples and isMustHave flag
+     * Must-have items are integrated into each category, not separate
      */
     private createEnhancedPatternResult() {
         return {
-            mustHaveGuidelines: [] as Array<{ text: string; example?: string }>,
-            codingStandards: [] as Array<{ text: string; example?: string }>,
-            securityGuidelines: [] as Array<{ text: string; example?: string }>,
-            namingConventions: [] as Array<{ text: string; example?: string }>,
-            testingRequirements: [] as Array<{ text: string; example?: string }>,
-            architecturalGuidelines: [] as Array<{ text: string; example?: string }>,
-            performanceGuidelines: [] as Array<{ text: string; example?: string }>,
-            telemetryGuidelines: [] as Array<{ text: string; example?: string }>,
-            modularityGuidelines: [] as Array<{ text: string; example?: string }>,
-            documentationGuidelines: [] as Array<{ text: string; example?: string }>,
-            errorHandlingGuidelines: [] as Array<{ text: string; example?: string }>,
-            learnedPatterns: [] as Array<{ text: string; example?: string }>
+            codingStandards: [] as Array<{ text: string; example?: string; isMustHave?: boolean }>,
+            securityGuidelines: [] as Array<{ text: string; example?: string; isMustHave?: boolean }>,
+            namingConventions: [] as Array<{ text: string; example?: string; isMustHave?: boolean }>,
+            testingRequirements: [] as Array<{ text: string; example?: string; isMustHave?: boolean }>,
+            architecturalGuidelines: [] as Array<{ text: string; example?: string; isMustHave?: boolean }>,
+            performanceGuidelines: [] as Array<{ text: string; example?: string; isMustHave?: boolean }>,
+            telemetryGuidelines: [] as Array<{ text: string; example?: string; isMustHave?: boolean }>,
+            modularityGuidelines: [] as Array<{ text: string; example?: string; isMustHave?: boolean }>,
+            documentationGuidelines: [] as Array<{ text: string; example?: string; isMustHave?: boolean }>,
+            errorHandlingGuidelines: [] as Array<{ text: string; example?: string; isMustHave?: boolean }>,
+            learnedPatterns: [] as Array<{ text: string; example?: string; isMustHave?: boolean }>
         };
     }
 
@@ -951,30 +916,31 @@ ${commentsText}
 
 Extract REUSABLE patterns that should become team guidelines. For each guideline:
 1. Create a clear, actionable rule
-2. Provide a concrete code example when possible
-3. Identify MUST-HAVE guidelines (critical issues that appeared frequently or were emphasized strongly)
+2. **EXTRACT CONCRETE CODE EXAMPLES directly from the review comments when available** - copy actual code snippets mentioned in comments
+3. Mark guidelines as "isMustHave: true" if they are CRITICAL (comments with "always", "never", "must", "required", "blocking", or repeated across multiple comments)
 
-## CATEGORIES TO EXTRACT:
+## CATEGORIES TO EXTRACT (each category can have must-have items):
 
-1. **MUST HAVE Guidelines** (Critical - for comments showing blocking issues, repeated mistakes, or strong emphasis like "always", "never", "must", "required")
-2. **Coding Standards**: Code style, formatting, best practices
-3. **Security Guidelines**: Vulnerabilities, auth, data protection, secrets
-4. **Naming Conventions**: Variable/function/class naming patterns
-5. **Testing Requirements**: Unit tests, coverage, test quality
-6. **Architectural Guidelines**: Design patterns, architecture, code organization
-7. **Performance Guidelines**: Optimization, efficiency, resource usage, N+1 queries, caching
-8. **Telemetry & Logging**: Logging practices, metrics, tracing, observability
-9. **Code Modularity**: Reusability, dependencies, coupling, SOLID principles
-10. **Documentation**: Comments, docs, README, API documentation
-11. **Error Handling**: Exception handling, resilience, retry logic, cleanup
-12. **Other Patterns**: Any other recurring themes
+1. **Coding Standards**: Code style, formatting, best practices - mark critical ones as isMustHave
+2. **Security Guidelines**: Vulnerabilities, auth, data protection, secrets - mark critical ones as isMustHave
+3. **Naming Conventions**: Variable/function/class naming patterns - mark critical ones as isMustHave
+4. **Testing Requirements**: Unit tests, coverage, test quality - mark critical ones as isMustHave
+5. **Architectural Guidelines**: Design patterns, architecture, code organization - mark critical ones as isMustHave
+6. **Performance Guidelines**: Optimization, efficiency, N+1 queries, caching - mark critical ones as isMustHave
+7. **Telemetry & Logging**: Logging practices, metrics, tracing - mark critical ones as isMustHave
+8. **Code Modularity**: Reusability, dependencies, SOLID principles - mark critical ones as isMustHave
+9. **Documentation**: Comments, docs, README, API docs - mark critical ones as isMustHave
+10. **Error Handling**: Exception handling, resilience, retry logic - mark critical ones as isMustHave
+11. **Other Patterns**: Any other recurring themes
 
 ## RESPONSE FORMAT (JSON):
 
 {
-    "mustHaveGuidelines": [{"text": "rule", "example": "code example or null"}],
-    "codingStandards": [{"text": "rule", "example": "code example or null"}],
-    "securityGuidelines": [],
+    "codingStandards": [
+        {"text": "Use early returns to reduce nesting", "example": "// BAD:\\nif (condition) {\\n  doSomething();\\n}\\n// GOOD:\\nif (!condition) return;\\ndoSomething();", "isMustHave": false},
+        {"text": "Never use var, always use const or let", "example": "// BAD: var x = 1;\\n// GOOD: const x = 1;", "isMustHave": true}
+    ],
+    "securityGuidelines": [{"text": "...", "example": "actual code from review", "isMustHave": true/false}],
     "namingConventions": [],
     "testingRequirements": [],
     "architecturalGuidelines": [],
@@ -986,7 +952,11 @@ Extract REUSABLE patterns that should become team guidelines. For each guideline
     "learnedPatterns": []
 }
 
-Extract 1-3 guidelines per category where patterns exist in THIS BATCH. Leave category empty [] if no relevant comments.
+IMPORTANT:
+- Extract ACTUAL CODE from the review comments as examples when reviewers mentioned specific code patterns
+- Set "isMustHave": true for critical/blocking guidelines within each category
+- Extract 1-3 guidelines per category where patterns exist in THIS BATCH
+- Leave category empty [] if no relevant comments
 RESPOND ONLY WITH THE JSON OBJECT, no additional text.`;
 
         try {
@@ -1024,20 +994,24 @@ RESPOND ONLY WITH THE JSON OBJECT, no additional text.`;
 
     /**
      * Normalize parsed JSON to our pattern result format
+     * Now includes isMustHave flag for each item
      */
     private normalizePatternResult(parsed: any): ReturnType<typeof this.createEnhancedPatternResult> {
-        const normalizeItems = (items: any[]): Array<{ text: string; example?: string }> => {
+        const normalizeItems = (items: any[]): Array<{ text: string; example?: string; isMustHave?: boolean }> => {
             if (!Array.isArray(items)) return [];
             return items.map(item => {
                 if (typeof item === 'string') {
-                    return { text: item };
+                    return { text: item, isMustHave: false };
                 }
-                return { text: item.text || String(item), example: item.example };
+                return { 
+                    text: item.text || String(item), 
+                    example: item.example,
+                    isMustHave: item.isMustHave === true
+                };
             }).filter(item => item.text && item.text.length > 0);
         };
 
         return {
-            mustHaveGuidelines: normalizeItems(parsed.mustHaveGuidelines),
             codingStandards: normalizeItems(parsed.codingStandards),
             securityGuidelines: normalizeItems(parsed.securityGuidelines),
             namingConventions: normalizeItems(parsed.namingConventions),
@@ -1061,7 +1035,6 @@ RESPOND ONLY WITH THE JSON OBJECT, no additional text.`;
         const merged = this.createEnhancedPatternResult();
 
         for (const batch of batchResults) {
-            merged.mustHaveGuidelines.push(...batch.mustHaveGuidelines);
             merged.codingStandards.push(...batch.codingStandards);
             merged.securityGuidelines.push(...batch.securityGuidelines);
             merged.namingConventions.push(...batch.namingConventions);
@@ -1083,6 +1056,7 @@ RESPOND ONLY WITH THE JSON OBJECT, no additional text.`;
 
     /**
      * Consolidate and deduplicate patterns from multiple batches using LLM
+     * Updated to preserve isMustHave flags within each category
      */
     private async consolidatePatterns(
         patterns: ReturnType<typeof this.createEnhancedPatternResult>,
@@ -1097,14 +1071,13 @@ RESPOND ONLY WITH THE JSON OBJECT, no additional text.`;
             return patterns;
         }
 
-        // Build a summary of all patterns for consolidation
-        const formatCategory = (name: string, items: Array<{ text: string; example?: string }>): string => {
+        // Build a summary of all patterns for consolidation, including isMustHave info
+        const formatCategory = (name: string, items: Array<{ text: string; example?: string; isMustHave?: boolean }>): string => {
             if (items.length === 0) return '';
-            return `## ${name}\n${items.map((item, i) => `${i + 1}. ${item.text}`).join('\n')}`;
+            return `## ${name}\n${items.map((item, i) => `${i + 1}. ${item.isMustHave ? '[MUST HAVE] ' : ''}${item.text}${item.example ? ` (example: ${item.example.substring(0, 100)}...)` : ''}`).join('\n')}`;
         };
 
         const patternsSummary = [
-            formatCategory('MUST HAVE', patterns.mustHaveGuidelines),
             formatCategory('Coding Standards', patterns.codingStandards),
             formatCategory('Security', patterns.securityGuidelines),
             formatCategory('Naming Conventions', patterns.namingConventions),
@@ -1120,7 +1093,7 @@ RESPOND ONLY WITH THE JSON OBJECT, no additional text.`;
 
         const prompt = `You are consolidating code review guidelines extracted from multiple batches of PR comments.
 
-## RAW PATTERNS (may have duplicates and overlaps):
+## RAW PATTERNS (may have duplicates and overlaps - items marked [MUST HAVE] are critical):
 
 ${patternsSummary}
 
@@ -1128,15 +1101,18 @@ ${patternsSummary}
 
 1. **Deduplicate**: Merge similar or overlapping guidelines
 2. **Prioritize**: Keep the most important 3-5 guidelines per category
-3. **Refine**: Make guidelines clear, concise, and actionable
-4. **Preserve examples**: Keep the best code examples where available
+3. **Preserve MUST HAVE**: Keep isMustHave: true for critical guidelines (marked [MUST HAVE] above)
+4. **Preserve examples**: Keep the best concrete code examples
+5. **Refine**: Make guidelines clear, concise, and actionable
 
 ## RESPONSE FORMAT (JSON):
 
 {
-    "mustHaveGuidelines": [{"text": "consolidated rule", "example": "best example or null"}],
-    "codingStandards": [{"text": "...", "example": "..."}],
-    "securityGuidelines": [],
+    "codingStandards": [
+        {"text": "consolidated rule", "example": "code example", "isMustHave": true},
+        {"text": "another rule", "example": null, "isMustHave": false}
+    ],
+    "securityGuidelines": [{"text": "...", "example": "...", "isMustHave": true/false}],
     "namingConventions": [],
     "testingRequirements": [],
     "architecturalGuidelines": [],
@@ -1148,7 +1124,10 @@ ${patternsSummary}
     "learnedPatterns": []
 }
 
-Keep max 5 guidelines per category. Prioritize quality over quantity.
+IMPORTANT:
+- Keep max 5 guidelines per category
+- Preserve isMustHave: true for critical/blocking guidelines
+- Keep the best code examples from actual reviews
 RESPOND ONLY WITH THE JSON OBJECT, no additional text.`;
 
         try {
@@ -1192,37 +1171,42 @@ RESPOND ONLY WITH THE JSON OBJECT, no additional text.`;
     ): string {
         const today = new Date().toISOString().split('T')[0];
         const totalPatterns = Object.values(patterns).flat().length;
-        const mustHaveCount = patterns.mustHaveGuidelines.length;
+        
+        // Count must-have items across all categories
+        const mustHaveCount = Object.values(patterns).flat().filter(item => item.isMustHave).length;
 
         /**
-         * Format a section with guidelines and optional examples
+         * Format a section with guidelines, examples, and must-have emphasis
+         * Must-have items are shown first with special formatting
          */
-        const formatSection = (items: Array<{ text: string; example?: string }>): string => {
+        const formatSection = (items: Array<{ text: string; example?: string; isMustHave?: boolean }>): string => {
             if (items.length === 0) {
                 return '*No patterns identified yet*';
             }
-            return items.map(item => {
-                let formatted = `- ${item.text}`;
+
+            // Sort: must-have items first
+            const sorted = [...items].sort((a, b) => {
+                if (a.isMustHave && !b.isMustHave) return -1;
+                if (!a.isMustHave && b.isMustHave) return 1;
+                return 0;
+            });
+
+            return sorted.map(item => {
+                let formatted = '';
+                
+                if (item.isMustHave) {
+                    // Must-have items get special emphasis
+                    formatted = `- 🚨 **[MUST HAVE]** ${item.text}`;
+                } else {
+                    formatted = `- ${item.text}`;
+                }
+                
                 if (item.example) {
                     // Add example as a code block
-                    formatted += `\n  \`\`\`\n  ${item.example.replace(/\\n/g, '\n  ')}\n  \`\`\``;
+                    const exampleCode = item.example.replace(/\\n/g, '\n');
+                    formatted += `\n  \`\`\`\n  ${exampleCode.split('\n').join('\n  ')}\n  \`\`\``;
                 }
-                return formatted;
-            }).join('\n\n');
-        };
-
-        /**
-         * Format must-have guidelines with extra emphasis
-         */
-        const formatMustHave = (items: Array<{ text: string; example?: string }>): string => {
-            if (items.length === 0) {
-                return '*No critical guidelines defined yet. Add must-have rules here or let Micy learn them from reviews.*';
-            }
-            return items.map((item, index) => {
-                let formatted = `### ${index + 1}. 🚫 ${item.text}`;
-                if (item.example) {
-                    formatted += `\n\n**Example:**\n\`\`\`\n${item.example.replace(/\\n/g, '\n')}\n\`\`\``;
-                }
+                
                 return formatted;
             }).join('\n\n');
         };
@@ -1234,18 +1218,8 @@ RESPOND ONLY WITH THE JSON OBJECT, no additional text.`;
 > These guidelines were automatically generated by analyzing **${totalComments}** review comments
 > from **${totalPRs}** pull requests in this repository.
 > 
+> Items marked with 🚨 **[MUST HAVE]** are critical and must be strictly followed.
 > Micy will continue to update this file with learned patterns from future code reviews.
-
----
-
-## 🚨 MUST HAVE Guidelines (Critical - Strictly Enforced)
-
-> ⚠️ These guidelines are **mandatory** and must be followed in every code review.
-> Violations of these guidelines should block PR approval.
-
-<!-- MUST_HAVE_START -->
-${formatMustHave(patterns.mustHaveGuidelines)}
-<!-- MUST_HAVE_END -->
 
 ---
 
@@ -1253,37 +1227,55 @@ ${formatMustHave(patterns.mustHaveGuidelines)}
 
 ${formatSection(patterns.codingStandards)}
 
+---
+
 ## 🔒 Security Guidelines
 
 ${formatSection(patterns.securityGuidelines)}
+
+---
 
 ## ⚡ Performance Guidelines
 
 ${formatSection(patterns.performanceGuidelines)}
 
+---
+
 ## 📊 Telemetry & Logging Guidelines
 
 ${formatSection(patterns.telemetryGuidelines)}
+
+---
 
 ## 📦 Code Modularity Guidelines
 
 ${formatSection(patterns.modularityGuidelines)}
 
+---
+
 ## 📝 Naming Conventions
 
 ${formatSection(patterns.namingConventions)}
+
+---
 
 ## 🧪 Testing Requirements
 
 ${formatSection(patterns.testingRequirements)}
 
+---
+
 ## 🏗️ Architectural Guidelines
 
 ${formatSection(patterns.architecturalGuidelines)}
 
+---
+
 ## 📖 Documentation Guidelines
 
 ${formatSection(patterns.documentationGuidelines)}
+
+---
 
 ## 🛡️ Error Handling Guidelines
 
@@ -1318,7 +1310,7 @@ ${patterns.learnedPatterns.length > 0
 
 ---
 
-*💡 Tip: Review and customize these guidelines based on your team's specific needs. Micy will continue learning from future code reviews and update the "Learned Patterns" section automatically.*
+*💡 Tip: Review and customize these guidelines based on your team's specific needs. Items marked 🚨 [MUST HAVE] are critical rules that should block PR approval if violated. Micy will continue learning from future code reviews and update the sections automatically.*
 `;
     }
 
