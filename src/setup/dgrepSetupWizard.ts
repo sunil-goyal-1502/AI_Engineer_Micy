@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { storeSecret, deleteSecret } from '../services/secretStorage';
+import { probeDGrepAuthChallenge } from '../services/dgrepAuthProbe';
 
 const DGREP_TOKEN_SECRET_KEY = 'micy.dgrep.accessToken';
 
@@ -119,11 +120,47 @@ export class DGrepSetupWizard {
 
         if (authMode.value === 'sso' || authMode.value === 'auto') {
             const currentScopes = config.get<string[]>('dgrep.ssoScopes', []) || [];
+
+            const probe = await vscode.window.showInformationMessage(
+                'Optional: try to detect DGrep AAD resource/scope from the endpoint (best-effort).',
+                { modal: false },
+                'Detect Now',
+                'Skip'
+            );
+
+            let suggestedScopes: string[] = [];
+            if (probe === 'Detect Now') {
+                const info = await vscode.window.withProgress({
+                    location: vscode.ProgressLocation.Notification,
+                    title: 'Probing DGrep endpoint authentication challenge...',
+                    cancellable: true
+                }, async (_progress, cancellationToken) => {
+                    return await probeDGrepAuthChallenge(endpoint.trim(), cancellationToken);
+                });
+
+                if (info.wwwAuthenticate) {
+                    const details: string[] = [];
+                    details.push(`Status: ${info.status ?? 'unknown'}`);
+                    if (info.authorizationUri) details.push(`authorization_uri: ${info.authorizationUri}`);
+                    if (info.resourceId) details.push(`resource_id: ${info.resourceId}`);
+                    if (info.suggestedScopes?.length) details.push(`suggestedScopes: ${info.suggestedScopes.join(' ')}`);
+
+                    suggestedScopes = info.suggestedScopes ?? [];
+                    vscode.window.showInformationMessage(
+                        `DGrep auth challenge detected. ${details.join(' | ')}`
+                    );
+                } else {
+                    vscode.window.showWarningMessage(
+                        'Could not detect a WWW-Authenticate challenge from the DGrep endpoint. You may need to get scopes from your monitoring/SRE team.'
+                    );
+                }
+            }
+
             const scopesRaw = await vscode.window.showInputBox({
                 title: 'DGrep SSO scope(s)',
                 prompt: 'Enter DGrep AAD scope(s) (space or comma separated). This is environment-specific (ask your monitoring/SRE team).',
                 placeHolder: 'api://<app-id>/.default',
-                value: currentScopes.join(' '),
+                value: (currentScopes.length ? currentScopes : suggestedScopes).join(' '),
                 ignoreFocusOut: true
             });
             if (scopesRaw === undefined) return false;
