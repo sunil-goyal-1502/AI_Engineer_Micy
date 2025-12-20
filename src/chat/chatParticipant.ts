@@ -7,7 +7,7 @@ import { createPackageVersionService, PackageVersionService } from '../services/
 import { createS360Orchestrator, S360Orchestrator, S360ActionItem } from '../agents/s360Orchestrator';
 import { getReviewGuidelinesService, ReviewGuidelinesService, ReviewGuidelines } from '../services/reviewGuidelinesService';
 import { planDGrepQueryFromNaturalLanguage } from '../services/dgrepNlPlanner';
-import { runDGrepQueryRowSet, getDGrepConfig } from '../services/dgrepService';
+import { runDGrepQueryRowSet, getDGrepConfig, hasDGrepAccessToken } from '../services/dgrepService';
 import { 
     createAgentSystem, 
     AgentSystem, 
@@ -5571,6 +5571,16 @@ Be specific with actual commands and file paths from the repository. If informat
             return {};
         }
 
+        // Token can be stored in SecretStorage or provided via env var.
+        if (!(await hasDGrepAccessToken())) {
+            stream.markdown('DGrep access token is missing. Run setup to store it securely, or set env var `MICY_DGREP_ACCESS_TOKEN`.\n');
+            stream.button({
+                title: 'Run DGrep Setup',
+                command: 'micy.setupDGrep'
+            });
+            return {};
+        }
+
         stream.markdown('## Logs (Natural Language to DGrep)\n\n');
         stream.markdown(`**Request:** ${nl}\n\n`);
         stream.progress('Planning DGrep query from natural language...');
@@ -5665,6 +5675,12 @@ Be specific with actual commands and file paths from the repository. If informat
         } catch (error) {
             const msg = error instanceof Error ? error.message : String(error);
             stream.markdown(`\nError: ${msg}\n`);
+            if (/Missing DGrep access token/i.test(msg)) {
+                stream.button({
+                    title: 'Run DGrep Setup',
+                    command: 'micy.setupDGrep'
+                });
+            }
             return { errorDetails: { message: msg } };
         }
     }

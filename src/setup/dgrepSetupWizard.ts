@@ -73,8 +73,7 @@ export class DGrepSetupWizard {
                 if (!v?.trim()) return 'NamespaceRegex is required';
                 try {
                     // Basic regex validation
-                    // eslint-disable-next-line no-new
-                    new RegExp(v);
+                    RegExp(v);
                     return null;
                 } catch {
                     return 'Invalid regex';

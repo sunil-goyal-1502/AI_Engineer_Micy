@@ -59,6 +59,15 @@ export function getDGrepConfig(): DGrepRuntimeConfig {
     };
 }
 
+export async function hasDGrepAccessToken(): Promise<boolean> {
+    try {
+        const token = await resolveDGrepAccessToken();
+        return !!token?.trim();
+    } catch {
+        return false;
+    }
+}
+
 async function resolveDGrepAccessToken(): Promise<string> {
     const secret = (await getSecret(DGREP_TOKEN_SECRET_KEY))?.trim();
     if (secret) return secret;
