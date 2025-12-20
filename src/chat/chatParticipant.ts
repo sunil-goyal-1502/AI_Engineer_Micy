@@ -1498,15 +1498,25 @@ ${mermaidCode}
         stream: vscode.ChatResponseStream,
         token: vscode.CancellationToken
     ): Promise<vscode.ChatResult> {
-        const scope = request.prompt.trim().toLowerCase() || 'all';
-        
-        // Validate scope parameter
-        if (scope && !['staged', 'unstaged', 'all'].includes(scope)) {
-            stream.markdown('⚠️ Invalid scope. Usage: `/review_local [staged|unstaged|all]`\n\n');
-            stream.markdown('- `staged` - Review only staged changes\n');
-            stream.markdown('- `unstaged` - Review only unstaged changes\n');
-            stream.markdown('- `all` - Review all changes (default)\n');
-            return {};
+        // Parse parameters: [staged|unstaged|all] [--guidelines=path]
+        const args = request.prompt.trim().split(/\s+/);
+        let scope = 'all';
+        let customGuidelinesPath: string | undefined;
+
+        for (const arg of args) {
+            if (arg.startsWith('--guidelines=')) {
+                customGuidelinesPath = arg.substring('--guidelines='.length);
+            } else if (['staged', 'unstaged', 'all'].includes(arg.toLowerCase())) {
+                scope = arg.toLowerCase();
+            } else if (arg && !arg.startsWith('--')) {
+                // Unknown positional argument - check if it could be a scope
+                stream.markdown('⚠️ Invalid scope. Usage: `/review_local [staged|unstaged|all] [--guidelines=path/to/file.md]`\n\n');
+                stream.markdown('- `staged` - Review only staged changes\n');
+                stream.markdown('- `unstaged` - Review only unstaged changes\n');
+                stream.markdown('- `all` - Review all changes (default)\n');
+                stream.markdown('- `--guidelines=path` - Use custom guidelines file\n');
+                return {};
+            }
         }
 
         const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
@@ -1517,6 +1527,9 @@ ${mermaidCode}
 
         stream.markdown(`# 🔍 Local Code Review\n\n`);
         stream.markdown(`*Reviewing ${scope === 'all' ? 'all' : scope} local changes before PR*\n\n`);
+        if (customGuidelinesPath) {
+            stream.markdown(`📋 **Using custom guidelines**: \`${customGuidelinesPath}\`\n\n`);
+        }
         stream.progress('Fetching local git changes...');
 
         try {
@@ -1577,26 +1590,36 @@ ${mermaidCode}
             let guidelines: ReviewGuidelines | null = null;
             try {
                 const guidelinesService = this.getReviewGuidelinesService();
-                guidelines = await guidelinesService.loadGuidelines();
                 
-                if (guidelines.isNewlyCreated) {
-                    stream.markdown(`📚 **Created review guidelines file**: \`.micy/review-guidelines.md\`\n`);
-                    stream.markdown(`> Customize this file with your team's review standards.\n\n`);
+                // Use custom guidelines path if specified
+                if (customGuidelinesPath) {
+                    guidelines = await guidelinesService.loadGuidelinesFromPath(customGuidelinesPath);
+                    stream.markdown(`📚 **Loaded custom guidelines** from \`${customGuidelinesPath}\`\n\n`);
                 } else {
-                    const guidelinesCount = guidelines.codingStandards.length + 
-                        guidelines.securityGuidelines.length + 
-                        guidelines.namingConventions.length +
-                        guidelines.testingRequirements.length +
-                        guidelines.architecturalGuidelines.length;
-                    if (guidelinesCount > 0) {
-                        stream.markdown(`📚 **Loaded ${guidelinesCount} review guidelines** from repository\n`);
-                    }
-                    if (guidelines.learnedPatterns.length > 0) {
-                        stream.markdown(`🧠 **${guidelines.learnedPatterns.length} learned patterns** from previous reviews\n\n`);
+                    guidelines = await guidelinesService.loadGuidelines();
+                    
+                    if (guidelines.isNewlyCreated) {
+                        stream.markdown(`📚 **Created review guidelines file**: \`.micy/review-guidelines.md\`\n`);
+                        stream.markdown(`> Customize this file with your team's review standards.\n\n`);
+                    } else {
+                        const guidelinesCount = guidelines.codingStandards.length + 
+                            guidelines.securityGuidelines.length + 
+                            guidelines.namingConventions.length +
+                            guidelines.testingRequirements.length +
+                            guidelines.architecturalGuidelines.length;
+                        if (guidelinesCount > 0) {
+                            stream.markdown(`📚 **Loaded ${guidelinesCount} review guidelines** from repository\n`);
+                        }
+                        if (guidelines.learnedPatterns.length > 0) {
+                            stream.markdown(`🧠 **${guidelines.learnedPatterns.length} learned patterns** from previous reviews\n\n`);
+                        }
                     }
                 }
             } catch (error) {
                 console.warn('Could not load review guidelines:', error);
+                if (customGuidelinesPath) {
+                    stream.markdown(`⚠️ **Could not load custom guidelines**: ${error instanceof Error ? error.message : 'Unknown error'}\n\n`);
+                }
             }
 
             let reviewComments: ReviewComment[] = [];
@@ -2392,14 +2415,31 @@ ${mermaidCode}
         stream: vscode.ChatResponseStream,
         token: vscode.CancellationToken
     ): Promise<vscode.ChatResult> {
-        const prUrl = request.prompt.trim();
+        // Parse parameters: <PR-URL> [--guidelines=path]
+        const args = request.prompt.trim().split(/\s+/);
+        let prUrl = '';
+        let customGuidelinesPath: string | undefined;
+
+        for (const arg of args) {
+            if (arg.startsWith('--guidelines=')) {
+                customGuidelinesPath = arg.substring('--guidelines='.length);
+            } else if (arg) {
+                // First non-option argument is the PR URL
+                if (!prUrl) {
+                    prUrl = arg;
+                }
+            }
+        }
         
         if (!prUrl) {
-            stream.markdown('⚠️ Please provide an ADO PR URL. Usage: `/review <ADO-PR-URL>`');
+            stream.markdown('⚠️ Please provide an ADO PR URL. Usage: `/review <ADO-PR-URL> [--guidelines=path/to/file.md]`');
             return {};
         }
 
         stream.markdown(`🔍 **Reviewing PR: ${prUrl}**\n\n`);
+        if (customGuidelinesPath) {
+            stream.markdown(`📋 **Using custom guidelines**: \`${customGuidelinesPath}\`\n\n`);
+        }
         stream.progress('Fetching PR details from Azure DevOps...');
 
         // Check if ADO is configured
@@ -2414,26 +2454,36 @@ ${mermaidCode}
         let guidelines: ReviewGuidelines | null = null;
         try {
             const guidelinesService = this.getReviewGuidelinesService();
-            guidelines = await guidelinesService.loadGuidelines();
             
-            if (guidelines.isNewlyCreated) {
-                stream.markdown(`📚 **Created review guidelines file**: \`.micy/review-guidelines.md\`\n`);
-                stream.markdown(`> Customize this file with your team's review standards.\n\n`);
+            // Use custom guidelines path if specified
+            if (customGuidelinesPath) {
+                guidelines = await guidelinesService.loadGuidelinesFromPath(customGuidelinesPath);
+                stream.markdown(`📚 **Loaded custom guidelines** from \`${customGuidelinesPath}\`\n\n`);
             } else {
-                const guidelinesCount = guidelines.codingStandards.length + 
-                    guidelines.securityGuidelines.length + 
-                    guidelines.namingConventions.length +
-                    guidelines.testingRequirements.length +
-                    guidelines.architecturalGuidelines.length;
-                if (guidelinesCount > 0) {
-                    stream.markdown(`📚 **Loaded ${guidelinesCount} review guidelines** from repository\n`);
-                }
-                if (guidelines.learnedPatterns.length > 0) {
-                    stream.markdown(`🧠 **${guidelines.learnedPatterns.length} learned patterns** from previous reviews\n\n`);
+                guidelines = await guidelinesService.loadGuidelines();
+                
+                if (guidelines.isNewlyCreated) {
+                    stream.markdown(`📚 **Created review guidelines file**: \`.micy/review-guidelines.md\`\n`);
+                    stream.markdown(`> Customize this file with your team's review standards.\n\n`);
+                } else {
+                    const guidelinesCount = guidelines.codingStandards.length + 
+                        guidelines.securityGuidelines.length + 
+                        guidelines.namingConventions.length +
+                        guidelines.testingRequirements.length +
+                        guidelines.architecturalGuidelines.length;
+                    if (guidelinesCount > 0) {
+                        stream.markdown(`📚 **Loaded ${guidelinesCount} review guidelines** from repository\n`);
+                    }
+                    if (guidelines.learnedPatterns.length > 0) {
+                        stream.markdown(`🧠 **${guidelines.learnedPatterns.length} learned patterns** from previous reviews\n\n`);
+                    }
                 }
             }
         } catch (error) {
             console.warn('Could not load review guidelines:', error);
+            if (customGuidelinesPath) {
+                stream.markdown(`⚠️ **Could not load custom guidelines**: ${error instanceof Error ? error.message : 'Unknown error'}\n\n`);
+            }
             // Continue without guidelines
         }
 

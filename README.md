@@ -1,6 +1,6 @@
 # AI Engineer Micy - VS Code Extension
 
-An AI-powered full-stack engineering assistant that integrates directly with VS Code chat interface. Micy can fix bugs, review code (both PRs and local changes), and plan complex tasks using Azure DevOps integration and Semantic Kernel multi-agent orchestration.
+An AI-powered full-stack engineering assistant that integrates directly with VS Code chat interface. Micy can fix bugs, review code (both PRs and local changes), build custom review guidelines, and plan complex tasks using Azure DevOps integration and Semantic Kernel multi-agent orchestration.
 
 ## Features
 
@@ -12,6 +12,7 @@ An AI-powered full-stack engineering assistant that integrates directly with VS 
 
 ### 👀 Code Review (`/review`)
 - Review PRs from Azure DevOps
+- **Custom Guidelines Support**: Use `--guidelines=path/to/file.md` to specify custom review rules
 - **SK Multi-Agent Review System:**
   - 🐛 **Bugs & Quality Agent**: Logic errors, code quality, performance issues
   - 🔒 **Security Agent**: Vulnerabilities with Microsoft SFI (Secure Future Initiative) mapping
@@ -24,15 +25,40 @@ An AI-powered full-stack engineering assistant that integrates directly with VS 
 - **Inline Ignore Buttons**: Exclude specific comments from being posted
 - Support for multiple languages (TypeScript, Python, C#, Java, Go, Rust, etc.)
 
-### 🔍 Local Code Review (`/review_local`) - NEW!
+### 🔍 Local Code Review (`/review_local`)
 - Review local uncommitted changes before raising a PR
 - Same powerful SK multi-agent review as PR review
+- **Custom Guidelines Support**: Use `--guidelines=path/to/file.md` for custom rules
 - **Scope options:**
   - `staged` - Review only staged changes
   - `unstaged` - Review only unstaged changes  
   - `all` - Review all changes (default)
 - **Apply Fix Buttons**: Apply suggested fixes directly to your files
 - **Bulk Actions**: Apply all fixes at once or review one-by-one
+
+### 📚 Build Code Review Guidelines (`/build_code_review_guidelines`) - NEW!
+- Automatically generate review guidelines from your team's PR history
+- Analyzes comments from recent PRs to extract patterns
+- Creates `.micy/review-guidelines.md` with:
+  - **Must-Have Rules**: Critical guidelines that must always be followed (marked with 🚨)
+  - **Coding Standards**: Code style, formatting, best practices
+  - **Security Guidelines**: Vulnerabilities, auth, data protection
+  - **Performance Guidelines**: Optimization patterns
+  - **Telemetry & Logging**: Observability practices
+  - **Code Modularity**: Reusability and SOLID principles
+  - **And more categories...**
+- Includes concrete code examples extracted from actual review comments
+- Learning loop: Guidelines improve with each review
+
+### 🛠️ Setup Repository (`/setup_repo`) - NEW!
+- Setup development environment from any documentation URL
+- Supports: GitHub, npm, PyPI, and general web pages
+- Automatically extracts and executes setup steps
+
+### 📊 S360 Integration (`/s360`)
+- Fetch and analyze S360 action items
+- Auto-fix code-related S360 items with `/s360 fix`
+- Configure service tree mapping with `/s360 configure`
 
 ### 🔬 Repository Analysis (`/analyze`)
 - Analyze any Azure DevOps repository in detail
@@ -165,6 +191,10 @@ or with visualstudio.com format:
 ```
 @micy /review https://org.visualstudio.com/project/_git/repo/pullrequest/789
 ```
+With custom guidelines:
+```
+@micy /review https://dev.azure.com/org/project/_git/repo/pullrequest/789 --guidelines=docs/review-rules.md
+```
 **Note**: The project is automatically extracted from the URL - works across any project!
 
 This will:
@@ -191,12 +221,61 @@ or with scope:
 @micy /review_local unstaged
 @micy /review_local all
 ```
+With custom guidelines:
+```
+@micy /review_local staged --guidelines=.github/CODE_REVIEW.md
+```
 This will:
 1. Get your local git changes (staged, unstaged, or all)
 2. Run the same SK multi-agent review as PR review
 3. Display findings with severity levels
 4. Provide "Apply Fix" buttons to apply suggestions directly
 5. Option to apply all fixes at once
+
+#### Build Code Review Guidelines (NEW!)
+```
+@micy /build_code_review_guidelines
+```
+or with options:
+```
+@micy /build_code_review_guidelines --prs=30
+```
+This will:
+1. Fetch recent completed PRs from your Azure DevOps project
+2. Extract review comments from all PRs
+3. Use AI to categorize patterns into guidelines
+4. Generate `.micy/review-guidelines.md` with:
+   - Must-have rules (marked with 🚨)
+   - Coding standards, security, performance, etc.
+   - Concrete code examples from actual reviews
+5. Future `/review` and `/review_local` commands will use these guidelines
+
+#### Setup Repository (NEW!)
+```
+@micy /setup_repo https://github.com/some-org/some-library
+```
+or any documentation URL:
+```
+@micy /setup_repo https://www.npmjs.com/package/some-package
+```
+This will:
+1. Fetch the documentation from the URL
+2. Extract setup instructions
+3. Create a step-by-step execution plan
+4. Optionally execute setup commands
+
+#### S360 Analysis
+```
+@micy /s360
+```
+Configure service tree mapping:
+```
+@micy /s360 configure
+```
+Auto-fix code-related S360 items:
+```
+@micy /s360 fix
+```
 
 #### Analyze a Repository
 ```

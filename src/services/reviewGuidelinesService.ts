@@ -254,6 +254,36 @@ export class ReviewGuidelinesService {
     }
 
     /**
+     * Load guidelines from a specific file path
+     * 
+     * @param customPath Path to the custom guidelines file (relative to workspace or absolute)
+     * @returns Parsed review guidelines
+     */
+    async loadGuidelinesFromPath(customPath: string): Promise<ReviewGuidelines> {
+        if (!this.workspaceFolder) {
+            throw new Error('No workspace folder available');
+        }
+
+        // Resolve path (relative to workspace or absolute)
+        const fullPath = path.isAbsolute(customPath) 
+            ? customPath 
+            : path.join(this.workspaceFolder, customPath);
+
+        if (!fs.existsSync(fullPath)) {
+            throw new Error(`Guidelines file not found: ${customPath}`);
+        }
+
+        const content = fs.readFileSync(fullPath, 'utf-8');
+        const guidelines = this.parseGuidelines(content, fullPath, false);
+        
+        // Cache the loaded guidelines
+        this.cachedGuidelines = guidelines;
+        this.guidelinesFilePath = fullPath;
+
+        return guidelines;
+    }
+
+    /**
      * Load guidelines from the workspace
      * 
      * This method:

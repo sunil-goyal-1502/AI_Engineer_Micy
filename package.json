@@ -2,7 +2,7 @@
   "name": "ai-engineer-micy",
   "displayName": "AI Engineer Micy",
   "description": "AI-powered engineering assistant with chat capabilities for bug fixing, code review, and task planning",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "publisher": "sungoyal",
   "license": "MIT",
   "repository": {
@@ -146,11 +146,11 @@
           },
           {
             "name": "review",
-            "description": "Review code from an Azure DevOps PR. Usage: /review <ADO-PR-URL>"
+            "description": "Review code from an Azure DevOps PR. Usage: /review <ADO-PR-URL> [--guidelines=path/to/guidelines.md]"
           },
           {
             "name": "review_local",
-            "description": "Review local uncommitted changes before raising PR. Usage: /review_local [staged|unstaged|all]"
+            "description": "Review local uncommitted changes. Usage: /review_local [staged|unstaged|all] [--guidelines=path/to/guidelines.md]"
           },
           {
             "name": "analyze",
