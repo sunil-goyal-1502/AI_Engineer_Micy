@@ -410,6 +410,20 @@
           "type": "string",
           "default": "",
           "description": "Optional tenant id used by DGrep (environment-dependent)"
+        },
+        "micy.dgrep.authMode": {
+          "type": "string",
+          "default": "auto",
+          "enum": ["auto", "sso", "secret", "env"],
+          "description": "How DGrep access token is acquired: auto (secret/env/SSO), SSO (Microsoft), SecretStorage, or env var"
+        },
+        "micy.dgrep.ssoScopes": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "description": "Microsoft SSO scopes to request for DGrep access token (environment-specific). Example: api://<app-id>/.default"
         }
       }
     }

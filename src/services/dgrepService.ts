@@ -4,6 +4,7 @@ import * as vscode from 'vscode';
 import { getSecret } from './secretStorage';
 
 const DGREP_TOKEN_SECRET_KEY = 'micy.dgrep.accessToken';
+type DGrepAuthMode = 'auto' | 'sso' | 'secret' | 'env';
 
 export interface DGrepQueryInput {
     startTimeUtc: string;
@@ -61,21 +62,109 @@ export function getDGrepConfig(): DGrepRuntimeConfig {
 
 export async function hasDGrepAccessToken(): Promise<boolean> {
     try {
-        const token = await resolveDGrepAccessToken();
+        const token = await tryResolveDGrepAccessTokenNonInteractive();
         return !!token?.trim();
     } catch {
         return false;
     }
 }
 
-async function resolveDGrepAccessToken(): Promise<string> {
-    const secret = (await getSecret(DGREP_TOKEN_SECRET_KEY))?.trim();
-    if (secret) return secret;
+function getDGrepAuthConfig(): { authMode: DGrepAuthMode; ssoScopes: string[] } {
+    const config = vscode.workspace.getConfiguration('micy');
+    const authModeRaw = (config.get<string>('dgrep.authMode', 'auto') || 'auto').trim().toLowerCase();
+    const authMode: DGrepAuthMode = (authModeRaw === 'sso' || authModeRaw === 'secret' || authModeRaw === 'env' || authModeRaw === 'auto')
+        ? authModeRaw
+        : 'auto';
+    const ssoScopes = (config.get<string[]>('dgrep.ssoScopes', []) || []).map(s => s.trim()).filter(Boolean);
+    return { authMode, ssoScopes };
+}
 
+export function getDGrepAuthSettings(): { authMode: DGrepAuthMode; ssoScopes: string[] } {
+    return getDGrepAuthConfig();
+}
+
+async function tryGetTokenFromSecretStorage(): Promise<string | undefined> {
+    const secret = (await getSecret(DGREP_TOKEN_SECRET_KEY))?.trim();
+    return secret || undefined;
+}
+
+function tryGetTokenFromEnv(): string | undefined {
     const env = process.env.MICY_DGREP_ACCESS_TOKEN?.trim();
+    return env || undefined;
+}
+
+async function tryGetTokenFromSso(createIfNone: boolean): Promise<string | undefined> {
+    const { ssoScopes } = getDGrepAuthConfig();
+    if (!ssoScopes.length) {
+        return undefined;
+    }
+
+    const session = await vscode.authentication.getSession(
+        'microsoft',
+        ssoScopes,
+        { createIfNone }
+    );
+    const token = session?.accessToken?.trim();
+    return token || undefined;
+}
+
+async function tryResolveDGrepAccessTokenNonInteractive(): Promise<string | undefined> {
+    const { authMode } = getDGrepAuthConfig();
+
+    if (authMode === 'secret') {
+        return await tryGetTokenFromSecretStorage();
+    }
+    if (authMode === 'env') {
+        return tryGetTokenFromEnv();
+    }
+    if (authMode === 'sso') {
+        return await tryGetTokenFromSso(false);
+    }
+
+    // auto: secret -> env -> sso (non-interactive)
+    return (await tryGetTokenFromSecretStorage())
+        ?? tryGetTokenFromEnv()
+        ?? (await tryGetTokenFromSso(false));
+}
+
+async function resolveDGrepAccessTokenInteractive(): Promise<string> {
+    const { authMode, ssoScopes } = getDGrepAuthConfig();
+
+    if (authMode === 'secret') {
+        const t = await tryGetTokenFromSecretStorage();
+        if (t) return t;
+        throw new Error('DGrep token not found in SecretStorage. Run `micy.setupDGrep` or switch auth mode.');
+    }
+
+    if (authMode === 'env') {
+        const t = tryGetTokenFromEnv();
+        if (t) return t;
+        throw new Error('Missing env var `MICY_DGREP_ACCESS_TOKEN` (DGrep auth mode is env).');
+    }
+
+    if (authMode === 'sso') {
+        if (!ssoScopes.length) {
+            throw new Error('DGrep SSO is enabled but `micy.dgrep.ssoScopes` is empty. Run `micy.setupDGrep` and provide the DGrep AAD scope(s).');
+        }
+        const t = await tryGetTokenFromSso(true);
+        if (t) return t;
+        throw new Error('Failed to acquire DGrep token via Microsoft SSO.');
+    }
+
+    // auto: secret -> env -> sso (interactive as last resort)
+    const secret = await tryGetTokenFromSecretStorage();
+    if (secret) return secret;
+    const env = tryGetTokenFromEnv();
     if (env) return env;
 
-    throw new Error('Missing DGrep access token. Run command `micy.setupDGrep` or set env var `MICY_DGREP_ACCESS_TOKEN`.');
+    if (!ssoScopes.length) {
+        throw new Error('Missing DGrep access token. Configure Microsoft SSO scopes via `micy.setupDGrep`, or set env var `MICY_DGREP_ACCESS_TOKEN`.');
+    }
+
+    const sso = await tryGetTokenFromSso(true);
+    if (sso) return sso;
+
+    throw new Error('Missing DGrep access token. Configure SSO via `micy.setupDGrep`, store a token in SecretStorage, or set env var `MICY_DGREP_ACCESS_TOKEN`.');
 }
 
 function getHelperCsprojPath(): string {
@@ -90,7 +179,7 @@ function getHelperCsprojPath(): string {
 export async function runDGrepQueryRowSet(input: DGrepQueryInput, token: vscode.CancellationToken): Promise<DGrepQueryResult> {
     const cfg = getDGrepConfig();
     const csproj = getHelperCsprojPath();
-    const accessToken = await resolveDGrepAccessToken();
+    const accessToken = await resolveDGrepAccessTokenInteractive();
 
     const maxRows = typeof input.maxRows === 'number' && input.maxRows > 0 ? input.maxRows : 2000;
 

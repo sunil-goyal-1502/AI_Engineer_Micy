@@ -99,22 +99,62 @@ export class DGrepSetupWizard {
         });
         if (tenantId === undefined) return false;
 
-        const tokenChoice = await vscode.window.showQuickPick(
+        const authMode = await vscode.window.showQuickPick(
             [
-                { label: 'Store access token securely (recommended)', value: 'store' },
-                { label: 'Keep using env var MICY_DGREP_ACCESS_TOKEN', value: 'env' },
-                { label: 'Clear stored token', value: 'clear' }
+                { label: 'Microsoft SSO (recommended)', value: 'sso', detail: 'Use your signed-in Microsoft account to get a DGrep token' },
+                { label: 'Store token in VS Code SecretStorage', value: 'secret', detail: 'Paste a token once; stored securely' },
+                { label: 'Use environment variable', value: 'env', detail: 'Read token from MICY_DGREP_ACCESS_TOKEN' },
+                { label: 'Auto (try SecretStorage, env, then SSO)', value: 'auto', detail: 'Best-effort fallback order' }
             ],
-            { title: 'DGrep access token', ignoreFocusOut: true }
+            { title: 'DGrep authentication', ignoreFocusOut: true }
         );
-        if (!tokenChoice) return false;
+        if (!authMode) return false;
 
         await config.update('dgrep.endpoint', endpoint.trim(), targetPick.target);
         await config.update('dgrep.mdsEndpoint', mdsEndpoint.trim(), targetPick.target);
         await config.update('dgrep.namespaceRegex', namespaceRegex.trim(), targetPick.target);
         await config.update('dgrep.tenantId', tenantId.trim(), targetPick.target);
 
-        if (tokenChoice.value === 'store') {
+        await config.update('dgrep.authMode', authMode.value, targetPick.target);
+
+        if (authMode.value === 'sso' || authMode.value === 'auto') {
+            const currentScopes = config.get<string[]>('dgrep.ssoScopes', []) || [];
+            const scopesRaw = await vscode.window.showInputBox({
+                title: 'DGrep SSO scope(s)',
+                prompt: 'Enter DGrep AAD scope(s) (space or comma separated). This is environment-specific (ask your monitoring/SRE team).',
+                placeHolder: 'api://<app-id>/.default',
+                value: currentScopes.join(' '),
+                ignoreFocusOut: true
+            });
+            if (scopesRaw === undefined) return false;
+
+            const scopes = scopesRaw
+                .split(/[\s,]+/g)
+                .map(s => s.trim())
+                .filter(Boolean);
+
+            await config.update('dgrep.ssoScopes', scopes, targetPick.target);
+
+            if (authMode.value === 'sso' && scopes.length) {
+                const trySignIn = await vscode.window.showInformationMessage(
+                    'Try Microsoft SSO sign-in now to validate scopes?',
+                    { modal: false },
+                    'Sign in',
+                    'Skip'
+                );
+                if (trySignIn === 'Sign in') {
+                    try {
+                        await vscode.authentication.getSession('microsoft', scopes, { createIfNone: true });
+                        vscode.window.showInformationMessage('Microsoft SSO token acquired successfully.');
+                    } catch (e) {
+                        const msg = e instanceof Error ? e.message : String(e);
+                        vscode.window.showWarningMessage(`Could not acquire token via SSO yet: ${msg}`);
+                    }
+                }
+            }
+        }
+
+        if (authMode.value === 'secret') {
             const accessToken = await vscode.window.showInputBox({
                 title: 'DGrep access token',
                 prompt: 'Paste a DGrep access token. It will be stored in VS Code SecretStorage.',
@@ -127,8 +167,22 @@ export class DGrepSetupWizard {
             });
             if (accessToken === undefined) return false;
             await storeSecret(DGREP_TOKEN_SECRET_KEY, accessToken.trim());
-        } else if (tokenChoice.value === 'clear') {
-            await deleteSecret(DGREP_TOKEN_SECRET_KEY);
+        } else if (authMode.value === 'env') {
+            // nothing to store
+        }
+
+        // If user switched away from SecretStorage, don't force-delete, but offer to clear.
+        if (authMode.value !== 'secret') {
+            const clear = await vscode.window.showQuickPick(
+                [
+                    { label: 'Keep any stored token', value: 'keep' },
+                    { label: 'Clear stored token', value: 'clear' }
+                ],
+                { title: 'SecretStorage token', ignoreFocusOut: true }
+            );
+            if (clear?.value === 'clear') {
+                await deleteSecret(DGREP_TOKEN_SECRET_KEY);
+            }
         }
 
         vscode.window.showInformationMessage('DGrep configuration saved. You can now use /logs.');

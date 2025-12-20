@@ -7,7 +7,7 @@ import { createPackageVersionService, PackageVersionService } from '../services/
 import { createS360Orchestrator, S360Orchestrator, S360ActionItem } from '../agents/s360Orchestrator';
 import { getReviewGuidelinesService, ReviewGuidelinesService, ReviewGuidelines } from '../services/reviewGuidelinesService';
 import { planDGrepQueryFromNaturalLanguage } from '../services/dgrepNlPlanner';
-import { runDGrepQueryRowSet, getDGrepConfig, hasDGrepAccessToken } from '../services/dgrepService';
+import { runDGrepQueryRowSet, getDGrepConfig, hasDGrepAccessToken, getDGrepAuthSettings } from '../services/dgrepService';
 import { 
     createAgentSystem, 
     AgentSystem, 
@@ -5550,6 +5550,16 @@ Be specific with actual commands and file paths from the repository. If informat
         if (!nl) {
             stream.markdown('Warning: please provide a log query in natural language. Usage: `/logs <what you want to find>`\n');
             stream.markdown('Example: `/logs spikes in 500s for service X in last 2 hours; include correlated requestId`\n');
+
+            // Also offer one-time setup from the empty-command path.
+            stream.button({
+                title: 'Run DGrep Setup',
+                command: 'micy.setupDGrep'
+            });
+            stream.button({
+                title: 'Open Micy Settings',
+                command: 'micy.configure'
+            });
             return {};
         }
 
@@ -5571,14 +5581,39 @@ Be specific with actual commands and file paths from the repository. If informat
             return {};
         }
 
-        // Token can be stored in SecretStorage or provided via env var.
-        if (!(await hasDGrepAccessToken())) {
-            stream.markdown('DGrep access token is missing. Run setup to store it securely, or set env var `MICY_DGREP_ACCESS_TOKEN`.\n');
-            stream.button({
-                title: 'Run DGrep Setup',
-                command: 'micy.setupDGrep'
-            });
-            return {};
+        // Auth preflight:
+        // - In SSO mode: allow interactive sign-in later; only require configured scopes.
+        // - In env/secret mode: require an existing token.
+        // - In auto mode: if no token AND no scopes, prompt setup.
+        const auth = getDGrepAuthSettings();
+        if (auth.authMode === 'sso') {
+            if (!auth.ssoScopes.length) {
+                stream.markdown('DGrep auth is set to Microsoft SSO, but no SSO scopes are configured. Run setup and provide the DGrep AAD scope(s).\n');
+                stream.button({
+                    title: 'Run DGrep Setup',
+                    command: 'micy.setupDGrep'
+                });
+                return {};
+            }
+        } else if (auth.authMode === 'secret' || auth.authMode === 'env') {
+            if (!(await hasDGrepAccessToken())) {
+                stream.markdown('DGrep access token is missing. Run setup to store it securely, or set env var `MICY_DGREP_ACCESS_TOKEN`.\n');
+                stream.button({
+                    title: 'Run DGrep Setup',
+                    command: 'micy.setupDGrep'
+                });
+                return {};
+            }
+        } else {
+            // auto
+            if (!(await hasDGrepAccessToken()) && !auth.ssoScopes.length) {
+                stream.markdown('DGrep access token is missing and SSO scopes are not configured. Run setup or set env var `MICY_DGREP_ACCESS_TOKEN`.\n');
+                stream.button({
+                    title: 'Run DGrep Setup',
+                    command: 'micy.setupDGrep'
+                });
+                return {};
+            }
         }
 
         stream.markdown('## Logs (Natural Language to DGrep)\n\n');
