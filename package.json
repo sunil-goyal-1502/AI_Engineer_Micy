@@ -27,7 +27,7 @@
       {
         "name": "micy_fileEdit",
         "displayName": "Micy File Edit",
-        "description": "Edit a file with user confirmation. Shows the proposed change and asks for approval.",
+        "userDescription": "Edit a file with user confirmation. Shows the proposed change and asks for approval.",
         "modelDescription": "Use this tool to edit files when the user has approved the change. Shows before/after preview.",
         "canBeReferencedInPrompt": false,
         "icon": "$(edit)",
@@ -63,9 +63,64 @@
         }
       },
       {
+        "name": "micy_fileEditV2",
+        "displayName": "Micy File Edit (V2)",
+        "userDescription": "Edit a file with user confirmation using either exact replace or a line-range replace.",
+        "modelDescription": "Use this tool when exact oldText matching is brittle. Prefer line-range edits when the exact text is unknown.",
+        "canBeReferencedInPrompt": false,
+        "icon": "$(edit)",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "filePath": {
+              "type": "string",
+              "description": "Absolute path to the file to edit"
+            },
+            "mode": {
+              "type": "string",
+              "enum": ["replace", "lineRange"],
+              "description": "Edit mode"
+            },
+            "description": {
+              "type": "string",
+              "description": "Description of what the edit does"
+            },
+            "oldText": {
+              "type": "string",
+              "description": "(mode=replace) Exact text to find and replace"
+            },
+            "newText": {
+              "type": "string",
+              "description": "(mode=replace) Replacement text"
+            },
+            "startLine": {
+              "type": "number",
+              "description": "(mode=lineRange) 1-based start line"
+            },
+            "endLine": {
+              "type": "number",
+              "description": "(mode=lineRange) 1-based end line (inclusive)"
+            },
+            "replacementText": {
+              "type": "string",
+              "description": "(mode=lineRange) Replacement text for the line range"
+            },
+            "packageName": {
+              "type": "string",
+              "description": "Optional: Name of the package being updated"
+            },
+            "newVersion": {
+              "type": "string",
+              "description": "Optional: New version being applied"
+            }
+          },
+          "required": ["filePath", "mode", "description"]
+        }
+      },
+      {
         "name": "micy_runCommand",
         "displayName": "Micy Run Command",
-        "description": "Run a terminal command with user confirmation",
+        "userDescription": "Run a terminal command with user confirmation",
         "modelDescription": "Use this tool to run terminal commands. User must approve before execution.",
         "canBeReferencedInPrompt": false,
         "icon": "$(terminal)",
@@ -99,7 +154,7 @@
       {
         "name": "micy_confirm",
         "displayName": "Micy Confirm Action",
-        "description": "Request user confirmation for any action",
+        "userDescription": "Request user confirmation for any action",
         "modelDescription": "Use this tool to get user confirmation before performing sensitive actions.",
         "canBeReferencedInPrompt": false,
         "icon": "$(question)",
@@ -129,6 +184,42 @@
             }
           },
           "required": ["actionType", "title", "description", "actionData"]
+        }
+      },
+      {
+        "name": "micy_handoffComplete",
+        "displayName": "Micy Handoff Complete",
+        "userDescription": "Notify Micy that Copilot Chat has completed the handoff work.",
+        "modelDescription": "Use this tool at the end of a Copilot Chat session to notify Micy to resume its workflow.",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(arrow-right)",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "handoffId": {
+              "type": "string",
+              "description": "The handoff ID provided by Micy"
+            },
+            "status": {
+              "type": "string",
+              "enum": ["success", "partial", "failed"],
+              "description": "Status of the work"
+            },
+            "summary": {
+              "type": "string",
+              "description": "Brief description of changes made"
+            },
+            "filesModified": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "List of modified files"
+            },
+            "errorMessage": {
+              "type": "string",
+              "description": "Optional error details if not success"
+            }
+          },
+          "required": ["handoffId", "status", "summary", "filesModified"]
         }
       }
     ],

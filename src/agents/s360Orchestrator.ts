@@ -25,6 +25,7 @@ import { createPackageVersionService, PackageVersionService } from '../services/
 import { invokeFileEditWithConfirmation, FileEditInput } from '../tools/fileEditTool';
 import { invokeTerminalCommandWithConfirmation } from '../tools/terminalCommandTool';
 import { runCopilotAgentLoop, AgentTask } from './copilotAgentLoop';
+import { registerHandoffCallback, clearHandoffCallback, getHandoffInstructions, HandoffCompleteInput } from '../tools/handoffCompleteTool';
 
 /**
  * S360 Action Item from Kusto
@@ -98,7 +99,16 @@ export class S360Orchestrator {
     async executeS360Fix(
         item: S360ActionItem,
         stream: ChatStream,
-        token: vscode.CancellationToken
+        token: vscode.CancellationToken,
+        options?: {
+            /**
+             * agentLoop: Use extension-hosted Copilot agent loop (default)
+             * copilotChat: Hand off to Copilot Chat UI and wait for micy_handoffComplete
+             */
+            mode?: 'agentLoop' | 'copilotChat';
+            /** How long to wait for Copilot Chat handoff completion */
+            handoffTimeoutMs?: number;
+        }
     ): Promise<HandoffResult> {
         const startTime = Date.now();
         
@@ -120,9 +130,11 @@ export class S360Orchestrator {
                 };
             }
             
-            // Step 2: Copilot Agent - Hand off to Copilot for fixes with retries
-            stream.markdown(`\n### 2️⃣ Copilot Agent (with Retry)\n`);
-            const copilotResult = await this.copilotAgentWithRetry(fixPlan, item, stream, token);
+            // Step 2: Copilot Agent
+            const mode = options?.mode ?? 'agentLoop';
+            const copilotResult = mode === 'copilotChat'
+                ? await this.copilotChatHandoffFix(fixPlan, item, stream, token, options?.handoffTimeoutMs)
+                : await this.copilotAgentWithRetry(fixPlan, item, stream, token);
             
             if (!copilotResult.success) {
                 return {
@@ -346,6 +358,126 @@ Target version (if specified): ${plan.targetVersion || 'Determine the latest saf
             success: result.success,
             filesModified: result.filesModified,
             error: result.error
+        };
+    }
+
+    private async copilotChatHandoffFix(
+        plan: FixPlan,
+        item: S360ActionItem,
+        stream: ChatStream,
+        token: vscode.CancellationToken,
+        handoffTimeoutMs: number | undefined
+    ): Promise<{ success: boolean; filesModified: string[]; error?: string }> {
+        stream.markdown(`\n### 2️⃣ Copilot Chat Handoff\n`);
+        stream.markdown(`Opening Copilot Chat with a prepared prompt and waiting for completion signal...\n\n`);
+
+        const timeoutMs = handoffTimeoutMs ?? 30 * 60 * 1000;
+
+        let resolved = false;
+        let timeoutHandle: NodeJS.Timeout | undefined;
+
+        const handoffPromise = new Promise<HandoffCompleteInput>((resolve) => {
+            const handoffId = registerHandoffCallback(async (result) => {
+                if (resolved) return;
+                resolved = true;
+                if (timeoutHandle) {
+                    clearTimeout(timeoutHandle);
+                }
+                resolve(result);
+            });
+
+            timeoutHandle = setTimeout(() => {
+                if (resolved) return;
+                resolved = true;
+                clearHandoffCallback(handoffId);
+                resolve({
+                    handoffId,
+                    status: 'failed',
+                    summary: 'Timed out waiting for Copilot Chat handoff completion',
+                    filesModified: [],
+                    errorMessage: `Timed out after ${Math.round(timeoutMs / 60000)} minutes`
+                });
+            }, timeoutMs);
+
+            const workspaceRoot = this.workspaceFolder.uri.fsPath;
+            const relativeFiles = plan.targetFiles
+                .map(f => vscode.workspace.asRelativePath(vscode.Uri.file(f)))
+                .slice(0, 20);
+
+            const prompt = `You are GitHub Copilot Chat. Help fix an S360 security advisory in this local VS Code workspace.
+
+WORKSPACE ROOT:
+${workspaceRoot}
+
+TASK:
+- Package/component: ${item.componentName}
+- Advisory: ${item.advisoryTitle}
+- KPI: ${item.kpiName}
+- Current version (if known): ${plan.currentVersion || 'Unknown'}
+
+REQUIREMENTS:
+1) Update the dependency reference for ${item.componentName} to a safe/patched version.
+2) Prefer the smallest change that resolves the advisory.
+3) Ensure build/restore/install succeeds if applicable.
+
+LIKELY FILES TO EDIT (not exhaustive):
+${relativeFiles.map(f => `- ${f}`).join('\n')}
+
+IMPORTANT: When you are done, notify the Micy extension by calling the tool exactly once:
+#micy_handoffComplete handoffId="${handoffId}" status="success" summary="<what you changed>" filesModified=["<paths>"]
+
+If you cannot complete the fix, still call:
+#micy_handoffComplete handoffId="${handoffId}" status="failed" summary="<what you tried>" filesModified=[] errorMessage="<why>"
+
+${getHandoffInstructions()}
+`;
+
+            // Provide UI affordances
+            stream.markdown(`**Handoff ID:** \`${handoffId}\`\n\n`);
+            stream.button?.({
+                title: 'Open Copilot Chat (auto-send)',
+                command: 'workbench.action.chat.open',
+                arguments: [{ query: prompt, isPartialQuery: false }]
+            });
+            stream.button?.({
+                title: 'Copy Handoff Prompt',
+                command: 'micy.copyToClipboard',
+                arguments: [prompt]
+            });
+            stream.markdown(`\nWaiting for Copilot to call \`#micy_handoffComplete\`...\n\n`);
+
+            // Best-effort: open chat and auto-submit
+            setTimeout(async () => {
+                try {
+                    await vscode.commands.executeCommand('workbench.action.chat.open', {
+                        query: prompt,
+                        isPartialQuery: false
+                    });
+                } catch {
+                    try {
+                        await vscode.env.clipboard.writeText(prompt);
+                    } catch {
+                        // ignore
+                    }
+                }
+            }, 250);
+        });
+
+        const handoffResult = await handoffPromise;
+        stream.markdown(`\n🤝 **Handoff Result:** ${handoffResult.status}\n`);
+        stream.markdown(`**Summary:** ${handoffResult.summary}\n\n`);
+
+        if (handoffResult.status === 'success' || handoffResult.status === 'partial') {
+            return {
+                success: true,
+                filesModified: handoffResult.filesModified || []
+            };
+        }
+
+        return {
+            success: false,
+            filesModified: handoffResult.filesModified || [],
+            error: handoffResult.errorMessage || handoffResult.summary || 'Copilot Chat handoff failed'
         };
     }
     

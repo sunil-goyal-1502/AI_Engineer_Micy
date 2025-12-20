@@ -7,8 +7,10 @@
 
 import * as vscode from 'vscode';
 import { registerFileEditTool } from './fileEditTool';
+import { registerFileEditV2Tool } from './fileEditV2Tool.js';
 import { registerTerminalCommandTool } from './terminalCommandTool';
 import { registerGenericConfirmationTool } from './genericConfirmationTool';
+import { registerHandoffCompleteTool } from './handoffCompleteTool';
 
 /**
  * Register all agent tools with VS Code
@@ -24,6 +26,14 @@ export function registerAllAgentTools(): vscode.Disposable {
         console.log('Registered micy_fileEdit tool');
     } catch (error) {
         console.error('Failed to register micy_fileEdit tool:', error);
+    }
+
+    // Register file edit tool v2 (supports line-range edits)
+    try {
+        disposables.push(registerFileEditV2Tool());
+        console.log('Registered micy_fileEditV2 tool');
+    } catch (error) {
+        console.error('Failed to register micy_fileEditV2 tool:', error);
     }
     
     // Register terminal command tool
@@ -41,6 +51,14 @@ export function registerAllAgentTools(): vscode.Disposable {
     } catch (error) {
         console.error('Failed to register micy_confirm tool:', error);
     }
+
+    // Register handoff complete tool (Copilot Chat -> Micy callback)
+    try {
+        disposables.push(registerHandoffCompleteTool());
+        console.log('Registered micy_handoffComplete tool');
+    } catch (error) {
+        console.error('Failed to register micy_handoffComplete tool:', error);
+    }
     
     console.log(`Registered ${disposables.length} agent tools`);
     
@@ -52,6 +70,8 @@ export function registerAllAgentTools(): vscode.Disposable {
  */
 export const TOOL_NAMES = {
     FILE_EDIT: 'micy_fileEdit',
+    FILE_EDIT_V2: 'micy_fileEditV2',
     RUN_COMMAND: 'micy_runCommand',
-    CONFIRM: 'micy_confirm'
+    CONFIRM: 'micy_confirm',
+    HANDOFF_COMPLETE: 'micy_handoffComplete'
 } as const;

@@ -111,6 +111,11 @@ export async function activate(context: vscode.ExtensionContext) {
 
     // Register commands
     context.subscriptions.push(
+        vscode.commands.registerCommand('micy.copyToClipboard', async (text: unknown) => {
+            const str = typeof text === 'string' ? text : JSON.stringify(text, null, 2);
+            await vscode.env.clipboard.writeText(str);
+            vscode.window.showInformationMessage('Copied to clipboard');
+        }),
         vscode.commands.registerCommand('micy.showAgentPanel', () => {
             vscode.commands.executeCommand('workbench.view.extension.micy-agents');
         }),

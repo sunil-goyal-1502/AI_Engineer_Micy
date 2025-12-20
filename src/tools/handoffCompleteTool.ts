@@ -12,6 +12,8 @@ import * as vscode from 'vscode';
  * Input schema for the handoff complete tool
  */
 export interface HandoffCompleteInput {
+    /** The handoff ID provided by Micy when initiating the handoff */
+    handoffId: string;
     /** Status of the work - 'success', 'partial', or 'failed' */
     status: 'success' | 'partial' | 'failed';
     /** Summary of what was done */
@@ -34,18 +36,12 @@ export type HandoffCompleteCallback = (result: HandoffCompleteInput) => Promise<
 const pendingHandoffs = new Map<string, HandoffCompleteCallback>();
 
 /**
- * Current active handoff ID (only one at a time)
- */
-let currentHandoffId: string | null = null;
-
-/**
  * Register a callback for when a handoff completes
  * @returns The handoff ID to include in the prompt
  */
 export function registerHandoffCallback(callback: HandoffCompleteCallback): string {
     const handoffId = `handoff_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
     pendingHandoffs.set(handoffId, callback);
-    currentHandoffId = handoffId;
     console.log(`[Micy] Registered handoff callback: ${handoffId}`);
     return handoffId;
 }
@@ -55,9 +51,6 @@ export function registerHandoffCallback(callback: HandoffCompleteCallback): stri
  */
 export function clearHandoffCallback(handoffId: string): void {
     pendingHandoffs.delete(handoffId);
-    if (currentHandoffId === handoffId) {
-        currentHandoffId = null;
-    }
     console.log(`[Micy] Cleared handoff callback: ${handoffId}`);
 }
 
@@ -70,16 +63,17 @@ class HandoffCompleteTool implements vscode.LanguageModelTool<HandoffCompleteInp
         options: vscode.LanguageModelToolInvocationOptions<HandoffCompleteInput>,
         _token: vscode.CancellationToken
     ): Promise<vscode.LanguageModelToolResult> {
-        const { status, summary, filesModified, errorMessage } = options.input;
+        const { handoffId, status, summary, filesModified, errorMessage } = options.input;
         
-        console.log(`[Micy] Handoff complete tool invoked: status=${status}, files=${filesModified.length}`);
+        console.log(`[Micy] Handoff complete tool invoked: handoffId=${handoffId}, status=${status}, files=${filesModified.length}`);
         
         // Find and execute the callback
-        if (currentHandoffId && pendingHandoffs.has(currentHandoffId)) {
-            const callback = pendingHandoffs.get(currentHandoffId)!;
+        if (handoffId && pendingHandoffs.has(handoffId)) {
+            const callback = pendingHandoffs.get(handoffId)!;
             
             try {
                 await callback({
+                    handoffId,
                     status,
                     summary,
                     filesModified,
@@ -87,7 +81,7 @@ class HandoffCompleteTool implements vscode.LanguageModelTool<HandoffCompleteInp
                 });
                 
                 // Clear the callback after successful invocation
-                clearHandoffCallback(currentHandoffId);
+                clearHandoffCallback(handoffId);
                 
                 return new vscode.LanguageModelToolResult([
                     new vscode.LanguageModelTextPart(
@@ -109,7 +103,7 @@ class HandoffCompleteTool implements vscode.LanguageModelTool<HandoffCompleteInp
             console.warn(`[Micy] No pending handoff found for callback`);
             return new vscode.LanguageModelToolResult([
                 new vscode.LanguageModelTextPart(
-                    `ℹ️ No pending Micy handoff to complete. This may have already been processed or timed out.`
+                    `ℹ️ No pending Micy handoff found for handoffId="${handoffId}". This may have already been processed or timed out.`
                 )
             ]);
         }
@@ -119,14 +113,15 @@ class HandoffCompleteTool implements vscode.LanguageModelTool<HandoffCompleteInp
         options: vscode.LanguageModelToolInvocationPrepareOptions<HandoffCompleteInput>,
         _token: vscode.CancellationToken
     ): Promise<vscode.PreparedToolInvocation> {
-        const { status, filesModified } = options.input;
+        const { handoffId, status, filesModified } = options.input;
         
         // Show confirmation before invoking
         return {
-            invocationMessage: `Micy: Completing handoff (${status}, ${filesModified.length} files)`,
+            invocationMessage: `Micy: Completing handoff ${handoffId} (${status}, ${filesModified.length} files)`,
             confirmationMessages: {
                 title: 'Notify Micy of Completion',
                 message: new vscode.MarkdownString(
+                    `**Handoff ID:** \`${handoffId}\`\n\n` +
                     `Copilot is reporting that the S360 fix work is **${status}**.\n\n` +
                     `**Files modified:** ${filesModified.length > 0 ? filesModified.join(', ') : 'None'}\n\n` +
                     `This will trigger Micy to continue with verification and PR creation.`
@@ -156,13 +151,14 @@ export function getHandoffInstructions(): string {
 After completing the edits, you MUST use the #micy_handoffComplete tool to notify Micy.
 
 Use #micy_handoffComplete with these parameters:
+- handoffId: The handoff ID provided by Micy (required)
 - status: "success" | "partial" | "failed"
 - summary: Brief description of changes made
 - filesModified: Array of modified file paths
 - errorMessage: (optional) Error details if not success
 
 Example usage:
-#micy_handoffComplete status="success" summary="Updated package version to 27.4.0" filesModified=["Directory.Build.props"]
+#micy_handoffComplete handoffId="handoff_123" status="success" summary="Updated package version to 27.4.0" filesModified=["Directory.Build.props"]
 
 DO NOT SKIP THIS STEP - Micy is waiting to continue the workflow!
 `;

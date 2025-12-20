@@ -113,6 +113,24 @@ export async function runCopilotAgentLoop(
             }
         },
         {
+            name: 'micy_fileEditV2',
+            description: 'Edit a file with user confirmation using either exact replace or a line-range replace (more robust). Prefer this when oldText matching is brittle.',
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    filePath: { type: 'string', description: 'Absolute path to the file' },
+                    mode: { type: 'string', enum: ['replace', 'lineRange'], description: 'Edit mode' },
+                    description: { type: 'string', description: 'What this edit does' },
+                    oldText: { type: 'string', description: '(mode=replace) Exact text to find and replace' },
+                    newText: { type: 'string', description: '(mode=replace) Replacement text' },
+                    startLine: { type: 'number', description: '(mode=lineRange) 1-based start line' },
+                    endLine: { type: 'number', description: '(mode=lineRange) 1-based end line (inclusive)' },
+                    replacementText: { type: 'string', description: '(mode=lineRange) Replacement text for the line range' }
+                },
+                required: ['filePath', 'mode', 'description']
+            }
+        },
+        {
             name: 'micy_runCommand',
             description: 'Run a terminal command. Use this for dotnet restore, npm install, build commands, etc.',
             inputSchema: {
@@ -127,13 +145,41 @@ export async function runCopilotAgentLoop(
         },
         {
             name: 'micy_readFile',
-            description: 'Read the contents of a file to understand its structure',
+            description: 'Read the contents of a file to understand its structure. Use this before editing if you need more context.',
             inputSchema: {
                 type: 'object',
                 properties: {
-                    filePath: { type: 'string', description: 'Absolute path to the file' }
+                    filePath: { type: 'string', description: 'Absolute path to the file' },
+                    maxBytes: { type: 'number', description: 'Optional: max bytes to return (default 10000)' }
                 },
                 required: ['filePath']
+            }
+        },
+        {
+            name: 'micy_findFiles',
+            description: 'Find files in the workspace by glob pattern (e.g. **/package.json). Use this to discover where dependencies are declared.',
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    pattern: { type: 'string', description: 'Glob pattern relative to workspace (e.g. **/*.csproj)' },
+                    exclude: { type: 'string', description: 'Optional exclude glob (e.g. **/node_modules/**)' },
+                    maxResults: { type: 'number', description: 'Max results to return (default 50)' }
+                },
+                required: ['pattern']
+            }
+        },
+        {
+            name: 'micy_grep',
+            description: 'Search for text in workspace files. Use this to locate the exact dependency line/version to change.',
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    query: { type: 'string', description: 'Text or regex to search for' },
+                    isRegex: { type: 'boolean', description: 'Whether query is a regex (default false)' },
+                    include: { type: 'string', description: 'Optional include glob (e.g. **/*.csproj)' },
+                    maxResults: { type: 'number', description: 'Max matches to return (default 50)' }
+                },
+                required: ['query']
             }
         },
         {
@@ -150,7 +196,7 @@ export async function runCopilotAgentLoop(
         }
     ];
     
-    // Build the initial prompt
+    // Build the initial prompt (seed with a small amount of context; agent can use tools to discover more)
     const fileContents = await loadFileContents(task.targetFiles);
     
     const systemPrompt = `You are an expert code editor agent. Your task is to:
@@ -167,8 +213,10 @@ File contents:
 ${fileContents}
 
 You have access to tools for editing files and running commands. 
-Use micy_readFile if you need to read more files.
-Use micy_fileEdit to make changes (user will be asked for confirmation).
+Use micy_findFiles and micy_grep to locate the right files/lines.
+Use micy_readFile if you need to read more file context.
+Prefer micy_fileEditV2 when exact oldText matching is brittle.
+Use micy_fileEdit or micy_fileEditV2 to make changes (user will be asked for confirmation).
 Use micy_runCommand to run any necessary commands (user will be asked for confirmation).
 When you're done, call micy_taskComplete with a summary.
 
@@ -364,6 +412,55 @@ async function executeToolCall(
                 return { success: false, error: errMsg };
             }
         }
+
+        case 'micy_fileEditV2': {
+            const filePath = input.filePath as string;
+            const mode = input.mode as string;
+            const description = (input.description as string) || 'Edit file';
+
+            stream.markdown(`   📝 Editing (V2): ${vscode.workspace.asRelativePath(filePath)}\n`);
+            stream.markdown(`   ${description}\n`);
+
+            try {
+                const result = await vscode.lm.invokeTool('micy_fileEditV2', {
+                    input: {
+                        filePath,
+                        mode,
+                        description,
+                        oldText: input.oldText,
+                        newText: input.newText,
+                        startLine: input.startLine,
+                        endLine: input.endLine,
+                        replacementText: input.replacementText,
+                        packageName: input.packageName,
+                        newVersion: input.newVersion
+                    },
+                    toolInvocationToken: stream.toolInvocationToken
+                }, token);
+
+                for (const part of result.content) {
+                    if (part instanceof vscode.LanguageModelTextPart) {
+                        const parsed = JSON.parse(part.value);
+                        if (parsed.success) {
+                            stream.markdown(`   ✅ Edit applied\n`);
+                            return { success: true, filesModified: [filePath], message: 'Edit applied' };
+                        } else {
+                            stream.markdown(`   ❌ Edit failed: ${parsed.error}\n`);
+                            return { success: false, error: parsed.error || 'Edit failed' };
+                        }
+                    }
+                }
+                return { success: false, error: 'No result from tool' };
+            } catch (error) {
+                const errMsg = error instanceof Error ? error.message : String(error);
+                if (errMsg.includes('denied') || errMsg.includes('cancelled')) {
+                    stream.markdown(`   ⏭️ Skipped by user\n`);
+                    return { success: false, error: 'User denied' };
+                }
+                stream.markdown(`   ❌ Error: ${errMsg}\n`);
+                return { success: false, error: errMsg };
+            }
+        }
         
         case 'micy_runCommand': {
             const command = input.command as string;
@@ -411,22 +508,117 @@ async function executeToolCall(
         
         case 'micy_readFile': {
             const filePath = input.filePath as string;
+            const maxBytes = typeof input.maxBytes === 'number' ? input.maxBytes : 10000;
             stream.markdown(`   📖 Reading: ${vscode.workspace.asRelativePath(filePath)}\n`);
             
             try {
                 const content = (await vscode.workspace.fs.readFile(vscode.Uri.file(filePath))).toString();
-                const truncated = content.substring(0, 10000);
+                const truncated = content.substring(0, Math.max(1, maxBytes));
                 stream.markdown(`   ✅ Read ${content.length} bytes\n`);
                 return { 
                     success: true, 
                     content: truncated,
-                    message: `File content (${content.length > 10000 ? 'truncated' : 'full'})`
+                    message: `File content (${content.length > maxBytes ? 'truncated' : 'full'})`
                 };
             } catch (error) {
                 const errMsg = error instanceof Error ? error.message : String(error);
                 stream.markdown(`   ❌ Could not read: ${errMsg}\n`);
                 return { success: false, error: errMsg };
             }
+        }
+
+        case 'micy_findFiles': {
+            const pattern = input.pattern as string;
+            const exclude = (input.exclude as string) || '**/node_modules/**';
+            const maxResults = typeof input.maxResults === 'number' ? input.maxResults : 50;
+
+            stream.markdown(`   🔎 Finding files: \`${pattern}\`\n`);
+
+            const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
+            if (!workspaceFolder) {
+                return { success: false, error: 'No workspace folder open' };
+            }
+
+            const uris = await vscode.workspace.findFiles(
+                new vscode.RelativePattern(workspaceFolder, pattern),
+                exclude,
+                maxResults
+            );
+
+            const files = uris.map(u => u.fsPath);
+            return {
+                success: true,
+                message: JSON.stringify({ count: files.length, files }, null, 2)
+            };
+        }
+
+        case 'micy_grep': {
+            const query = input.query as string;
+            const isRegex = typeof input.isRegex === 'boolean' ? input.isRegex : false;
+            const include = (input.include as string) || '**/*';
+            const maxResults = typeof input.maxResults === 'number' ? input.maxResults : 50;
+
+            stream.markdown(`   🔍 Searching: ${isRegex ? 'regex' : 'text'} \`${query}\`\n`);
+
+            const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
+            if (!workspaceFolder) {
+                return { success: false, error: 'No workspace folder open' };
+            }
+
+            const results: Array<{ filePath: string; line: number; preview: string }> = [];
+            const includePattern = new vscode.RelativePattern(workspaceFolder, include);
+            const defaultExclude = new vscode.RelativePattern(
+                workspaceFolder,
+                '**/{node_modules,out,dist,build,.git,.vscode-test}/**'
+            );
+
+            // VS Code typings in this repo do not include workspace.findTextInFiles,
+            // so implement a lightweight grep using findFiles + fs.readFile.
+            const uris = await vscode.workspace.findFiles(includePattern, defaultExclude);
+            const decoder = new TextDecoder('utf-8');
+            const maxFileBytes = 1_000_000; // avoid scanning very large files
+            const lowerNeedle = query.toLowerCase();
+            const regex = isRegex ? new RegExp(query, 'i') : undefined;
+
+            for (const uri of uris) {
+                if (results.length >= maxResults) break;
+
+                let bytes: Uint8Array;
+                try {
+                    bytes = await vscode.workspace.fs.readFile(uri);
+                } catch {
+                    continue;
+                }
+
+                if (bytes.byteLength > maxFileBytes) continue;
+
+                // Skip likely-binary files (simple NUL byte heuristic)
+                if (bytes.includes(0)) continue;
+
+                const text = decoder.decode(bytes);
+                const lines = text.split(/\r?\n/);
+                for (let i = 0; i < lines.length; i++) {
+                    if (results.length >= maxResults) break;
+                    const lineText = lines[i];
+
+                    const matched = regex
+                        ? regex.test(lineText)
+                        : lineText.toLowerCase().includes(lowerNeedle);
+
+                    if (!matched) continue;
+
+                    results.push({
+                        filePath: uri.fsPath,
+                        line: i + 1,
+                        preview: lineText.trim()
+                    });
+                }
+            }
+
+            return {
+                success: true,
+                message: JSON.stringify({ count: results.length, results }, null, 2)
+            };
         }
         
         case 'micy_taskComplete': {

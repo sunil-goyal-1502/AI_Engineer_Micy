@@ -20,6 +20,10 @@ export {
     FileEditResult 
 } from './fileEditTool';
 
+export {
+    registerFileEditV2Tool
+} from './fileEditV2Tool.js';
+
 export { 
     registerTerminalCommandTool,
     invokeTerminalCommandWithConfirmation,

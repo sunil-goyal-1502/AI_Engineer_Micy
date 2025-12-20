@@ -5623,6 +5623,9 @@ Be specific with actual commands and file paths from the repository. If informat
         stream: vscode.ChatResponseStream,
         token: vscode.CancellationToken
     ): Promise<vscode.ChatResult> {
+        const fixArgs = request.prompt.trim().toLowerCase();
+        const preferCopilotChat = fixArgs.includes('copilot') || fixArgs.includes('chat');
+
         // Get stored configuration
         const alias = this.context.globalState.get<string>(S360_ALIAS_KEY);
         const serviceTreeId = this.context.globalState.get<string>(S360_SERVICE_TREE_ID_KEY);
@@ -5649,6 +5652,12 @@ Be specific with actual commands and file paths from the repository. If informat
         stream.markdown(`**Alias**: \`${alias}\`\n`);
         stream.markdown(`**Service Tree ID**: \`${serviceTreeId}\`\n`);
         stream.markdown(`**Workspace**: \`${workspaceName}\`\n\n`);
+
+        if (preferCopilotChat) {
+            stream.markdown(`**Fix Mode**: Copilot Chat handoff (best-effort auto-send)\n\n`);
+        } else {
+            stream.markdown(`**Fix Mode**: Extension-hosted agent loop\n\n`);
+        }
 
         try {
             // Create S360 service and authenticate
@@ -5812,7 +5821,8 @@ Be specific with actual commands and file paths from the repository. If informat
                             button: (cmd: vscode.Command) => stream.button(cmd),
                             toolInvocationToken: request.toolInvocationToken
                         },
-                        token
+                        token,
+                        preferCopilotChat ? { mode: 'copilotChat' } : { mode: 'agentLoop' }
                     );
                     
                     if (orchestratorResult.success) {
