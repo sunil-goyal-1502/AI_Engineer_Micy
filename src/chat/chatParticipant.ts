@@ -6313,20 +6313,10 @@ Be specific with actual commands and file paths from the repository. If informat
         }
 
         // Auth preflight:
-        // - In SSO mode: allow interactive sign-in later; only require configured scopes.
+        // - In SSO/auto mode: allow transparent scope discovery and interactive sign-in at runtime.
         // - In env/secret mode: require an existing token.
-        // - In auto mode: if no token AND no scopes, prompt setup.
         const auth = getDGrepAuthSettings();
-        if (auth.authMode === 'sso') {
-            if (!auth.ssoScopes.length) {
-                stream.markdown('DGrep auth is set to Microsoft SSO, but no SSO scopes are configured. Run setup and provide the DGrep AAD scope(s).\n');
-                stream.button({
-                    title: 'Run DGrep Setup',
-                    command: 'micy.setupDGrep'
-                });
-                return {};
-            }
-        } else if (auth.authMode === 'secret' || auth.authMode === 'env') {
+        if (auth.authMode === 'secret' || auth.authMode === 'env') {
             if (!(await hasDGrepAccessToken())) {
                 stream.markdown('DGrep access token is missing. Run setup to store it securely, or set env var `MICY_DGREP_ACCESS_TOKEN`.\n');
                 stream.button({
@@ -6336,15 +6326,8 @@ Be specific with actual commands and file paths from the repository. If informat
                 return {};
             }
         } else {
-            // auto
-            if (!(await hasDGrepAccessToken()) && !auth.ssoScopes.length) {
-                stream.markdown('DGrep access token is missing and SSO scopes are not configured. Run setup or set env var `MICY_DGREP_ACCESS_TOKEN`.\n');
-                stream.button({
-                    title: 'Run DGrep Setup',
-                    command: 'micy.setupDGrep'
-                });
-                return {};
-            }
+            // SSO/auto: continue even if scopes are not configured.
+            // We'll attempt to infer scopes from the DGrep endpoints and then trigger Microsoft SSO.
         }
 
         stream.markdown('## Logs (Natural Language to DGrep)\n\n');

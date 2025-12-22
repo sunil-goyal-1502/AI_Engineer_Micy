@@ -99,13 +99,47 @@ async function tryGetTokenFromSso(createIfNone: boolean): Promise<string | undef
 
     let effectiveScopes = ssoScopes;
     if (!effectiveScopes.length) {
-        // Silent scopes discovery: best-effort probe of the DGrep endpoint challenge.
+        // Silent scopes discovery: best-effort probe of the DGrep endpoints.
+        // Some deployments challenge on the DGrep endpoint, others on the MDS endpoint.
         try {
             const cfg = getDGrepConfig();
             const cts = new vscode.CancellationTokenSource();
             try {
-                const info = await probeDGrepAuthChallenge(cfg.endpoint, cts.token);
-                effectiveScopes = (info.suggestedScopes ?? []).map(s => s.trim()).filter(Boolean);
+                const candidatePaths = ['', '/', '/api', '/api/query', '/query', '/v1/query', '/v2/query'];
+
+                const buildProbeUrls = (baseUrl: string): string[] => {
+                    try {
+                        const u = new URL(baseUrl);
+                        // Normalize by removing any trailing slash in the base pathname
+                        const origin = u.origin;
+                        const basePath = u.pathname.replace(/\/+$/, '');
+
+                        const urls = candidatePaths.map(p => {
+                            const suffix = p === '' ? '' : p;
+                            const path = `${basePath}${suffix}`.replace(/\/+$/, '') || '/';
+                            return `${origin}${path}`;
+                        });
+                        // Also probe the exact baseUrl as-is (in case it includes a required path)
+                        urls.unshift(baseUrl);
+                        return Array.from(new Set(urls));
+                    } catch {
+                        return [baseUrl];
+                    }
+                };
+
+                const endpointsToProbe = [cfg.endpoint, cfg.mdsEndpoint]
+                    .map(s => s.trim())
+                    .filter(Boolean)
+                    .flatMap(buildProbeUrls);
+
+                for (const ep of endpointsToProbe) {
+                    const info = await probeDGrepAuthChallenge(ep, cts.token);
+                    const suggested = (info.suggestedScopes ?? []).map(s => s.trim()).filter(Boolean);
+                    if (suggested.length) {
+                        effectiveScopes = suggested;
+                        break;
+                    }
+                }
             } finally {
                 cts.dispose();
             }

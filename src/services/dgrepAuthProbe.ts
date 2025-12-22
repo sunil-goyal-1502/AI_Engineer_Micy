@@ -4,6 +4,7 @@ export interface DGrepAuthChallengeInfo {
     url: string;
     status?: number;
     wwwAuthenticate?: string;
+    redirectLocation?: string;
     authorizationUri?: string;
     resourceId?: string;
     tenantId?: string;
@@ -11,14 +12,68 @@ export interface DGrepAuthChallengeInfo {
     error?: string;
 }
 
-function extractQuotedValue(input: string, key: string): string | undefined {
-    const regex = new RegExp(`${key}="([^"]+)"`, 'i');
+function extractAuthHeaderParam(input: string, key: string): string | undefined {
+    // Handles both quoted and unquoted forms:
+    //   key="value"  OR  key=value
+    const regex = new RegExp(`${key}\s*=\s*(?:"([^"]+)"|([^,\s]+))`, 'i');
     const match = input.match(regex);
-    return match?.[1];
+    return (match?.[1] ?? match?.[2])?.trim();
 }
 
 function looksLikeGuid(value: string): boolean {
     return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+}
+
+function looksLikeAadAuthorizeUrl(url: string): boolean {
+    return /https?:\/\/login\.microsoftonline\.com\//i.test(url) && /\/oauth2\/v2\.0\/authorize/i.test(url);
+}
+
+function extractTenantIdFromAadAuthorizeUrl(url: string): string | undefined {
+    try {
+        const u = new URL(url);
+        const parts = u.pathname.split('/').filter(Boolean);
+        // Expected: /{tenant}/oauth2/v2.0/authorize
+        const tenant = parts[0];
+        return tenant ? decodeURIComponent(tenant) : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+function extractScopesFromAadAuthorizeUrl(url: string): string[] | undefined {
+    try {
+        const u = new URL(url);
+        const rawScope = u.searchParams.get('scope');
+        if (!rawScope) return undefined;
+        const scopes = rawScope
+            .split(/[\s+]/g)
+            .map(s => s.trim())
+            .filter(Boolean);
+        return scopes.length ? scopes : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+function extractAadAuthorizeUrlFromText(input: string): string | undefined {
+    const match = input.match(/https?:\/\/login\.microsoftonline\.com\/[^\s"'<>]+\/oauth2\/v2\.0\/authorize[^\s"'<>]*/i);
+    return match?.[0];
+}
+
+async function tryExtractAadAuthorizeUrlFromResponse(res: Response): Promise<string | undefined> {
+    // Only read the body if it looks reasonably small.
+    const contentLengthRaw = res.headers.get('content-length');
+    const contentLength = contentLengthRaw ? Number(contentLengthRaw) : NaN;
+    if (Number.isFinite(contentLength) && contentLength > 300_000) {
+        return undefined;
+    }
+
+    try {
+        const text = await res.text();
+        return extractAadAuthorizeUrlFromText(text);
+    } catch {
+        return undefined;
+    }
 }
 
 /**
@@ -29,6 +84,7 @@ export async function probeDGrepAuthChallenge(endpoint: string, token: vscode.Ca
     const url = endpoint.trim();
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 10_000);
+    token.onCancellationRequested(() => controller.abort());
 
     try {
         const res = await fetch(url, {
@@ -36,25 +92,58 @@ export async function probeDGrepAuthChallenge(endpoint: string, token: vscode.Ca
             redirect: 'manual',
             signal: controller.signal,
             headers: {
-                'Accept': 'text/plain, */*'
+                'Accept': 'text/html, text/plain, */*'
             }
         });
 
         const wwwAuthenticate = res.headers.get('www-authenticate') ?? undefined;
+        const redirectLocation = res.headers.get('location') ?? undefined;
+        const contentType = res.headers.get('content-type') ?? undefined;
         const info: DGrepAuthChallengeInfo = {
             url,
             status: res.status,
-            wwwAuthenticate
+            wwwAuthenticate,
+            redirectLocation
         };
+
+        // Some services respond with 302/307 to AAD authorize instead of a 401 + WWW-Authenticate.
+        if (redirectLocation && looksLikeAadAuthorizeUrl(redirectLocation)) {
+            info.authorizationUri = redirectLocation;
+            info.tenantId = extractTenantIdFromAadAuthorizeUrl(redirectLocation);
+            info.suggestedScopes = extractScopesFromAadAuthorizeUrl(redirectLocation);
+            return info;
+        }
+
+        // Some stacks respond with a 200 HTML login page instead of 302/401.
+        if (!wwwAuthenticate) {
+            const maybeAadUrl = (
+                (contentType && /text\/html/i.test(contentType))
+                    ? await tryExtractAadAuthorizeUrlFromResponse(res)
+                    : await tryExtractAadAuthorizeUrlFromResponse(res)
+            );
+
+            if (maybeAadUrl && looksLikeAadAuthorizeUrl(maybeAadUrl)) {
+                info.authorizationUri = maybeAadUrl;
+                info.tenantId = extractTenantIdFromAadAuthorizeUrl(maybeAadUrl);
+                info.suggestedScopes = extractScopesFromAadAuthorizeUrl(maybeAadUrl);
+                return info;
+            }
+        }
 
         if (wwwAuthenticate) {
             // Common AAD Bearer challenge fields
-            info.authorizationUri = extractQuotedValue(wwwAuthenticate, 'authorization_uri');
-            info.resourceId = extractQuotedValue(wwwAuthenticate, 'resource_id') ?? extractQuotedValue(wwwAuthenticate, 'resource');
+            info.authorizationUri = extractAuthHeaderParam(wwwAuthenticate, 'authorization_uri');
+            info.resourceId = extractAuthHeaderParam(wwwAuthenticate, 'resource_id') ?? extractAuthHeaderParam(wwwAuthenticate, 'resource');
 
-            const realm = extractQuotedValue(wwwAuthenticate, 'realm');
+            const realm = extractAuthHeaderParam(wwwAuthenticate, 'realm');
             if (realm && looksLikeGuid(realm)) {
                 info.tenantId = realm;
+            }
+
+            // If the challenge includes an AAD authorize URL, prefer deriving scopes from it.
+            if (info.authorizationUri && looksLikeAadAuthorizeUrl(info.authorizationUri)) {
+                info.suggestedScopes = extractScopesFromAadAuthorizeUrl(info.authorizationUri) ?? info.suggestedScopes;
+                info.tenantId = info.tenantId ?? extractTenantIdFromAadAuthorizeUrl(info.authorizationUri);
             }
 
             // Suggest scope shapes without asserting correctness.
