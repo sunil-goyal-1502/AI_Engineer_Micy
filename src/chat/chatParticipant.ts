@@ -5809,8 +5809,18 @@ Be specific with actual commands and file paths from the repository. If informat
         stream: vscode.ChatResponseStream,
         token: vscode.CancellationToken
     ): Promise<vscode.ChatResult> {
-        const fixArgs = request.prompt.trim().toLowerCase();
-        const preferCopilotChat = fixArgs.includes('copilot') || fixArgs.includes('chat');
+        const fixArgsRaw = request.prompt.trim();
+        const fixArgs = fixArgsRaw.toLowerCase();
+
+        // Fix mode selection:
+        // - Historically this was implicit (type "copilot" or "chat"), which is easy to miss.
+        // - Prefer Copilot Chat handoff by default because quality tends to be better.
+        let fixMode: 'copilotChat' | 'agentLoop' | undefined;
+        if (fixArgs.includes('copilot') || fixArgs.includes('chat') || fixArgs.includes('handoff')) {
+            fixMode = 'copilotChat';
+        } else if (fixArgs.includes('agent') || fixArgs.includes('loop') || fixArgs.includes('local')) {
+            fixMode = 'agentLoop';
+        }
 
         // Get stored configuration
         const alias = this.context.globalState.get<string>(S360_ALIAS_KEY);
@@ -5839,11 +5849,37 @@ Be specific with actual commands and file paths from the repository. If informat
         stream.markdown(`**Service Tree ID**: \`${serviceTreeId}\`\n`);
         stream.markdown(`**Workspace**: \`${workspaceName}\`\n\n`);
 
-        if (preferCopilotChat) {
-            stream.markdown(`**Fix Mode**: Copilot Chat handoff (best-effort auto-send)\n\n`);
-        } else {
-            stream.markdown(`**Fix Mode**: Extension-hosted agent loop\n\n`);
+        if (!fixMode) {
+            const pick = await vscode.window.showQuickPick(
+                [
+                    {
+                        label: 'Copilot Chat handoff (recommended)',
+                        description: 'Higher-quality reasoning; Copilot applies changes; Micy waits for completion tool',
+                        value: 'copilotChat' as const
+                    },
+                    {
+                        label: 'Extension-hosted agent loop',
+                        description: 'Runs via VS Code LM API + Micy tools inside the extension host',
+                        value: 'agentLoop' as const
+                    }
+                ],
+                {
+                    title: 'Choose S360 fix mode',
+                    placeHolder: 'Select how you want Micy to apply S360 fixes',
+                    ignoreFocusOut: true
+                }
+            );
+            if (!pick) {
+                stream.markdown('⚠️ S360 fix cancelled (no mode selected).\n');
+                return {};
+            }
+            fixMode = pick.value;
         }
+
+        const preferCopilotChat = fixMode === 'copilotChat';
+
+        stream.markdown(`**Fix Mode**: ${preferCopilotChat ? 'Copilot Chat handoff (recommended)' : 'Extension-hosted agent loop'}\n\n`);
+        stream.markdown('Tip: you can force a mode with `/s360 fix copilot` or `/s360 fix agent`.\n\n');
 
         try {
             // Create S360 service and authenticate
@@ -6069,7 +6105,7 @@ Be specific with actual commands and file paths from the repository. If informat
                     itemsProcessed: codeFixItems.length,
                     successCount,
                     failCount,
-                    mode: 'lm-api-direct'
+                    mode: preferCopilotChat ? 'copilotChat' : 'agentLoop'
                 }
             };
 

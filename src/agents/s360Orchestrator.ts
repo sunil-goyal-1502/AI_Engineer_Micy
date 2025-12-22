@@ -279,11 +279,36 @@ export class S360Orchestrator {
         } catch {
             // Version extraction failed
         }
+
+        // Resolve the target version deterministically (do not ask the LM to guess).
+        // This is the key difference between Copilot Chat “magic” and VS LM API usage:
+        // the LM API will often hallucinate the “next” version unless we provide ground truth.
+        let targetVersion: string | undefined;
+        try {
+            const typeHintFile = targetFiles[0];
+            const packageType = this.packageVersionService.detectPackageType(typeHintFile);
+
+            if (packageType !== 'unknown') {
+                stream.markdown(`   🔍 Resolving latest version for \`${item.componentName}\` (type: ${packageType})...\n`);
+                const versionInfo = await this.packageVersionService.getLatestVersion(item.componentName, packageType);
+                if (versionInfo?.latestVersion) {
+                    targetVersion = versionInfo.latestVersion;
+                    stream.markdown(`   ✅ Latest version: \`${targetVersion}\` (source: ${versionInfo.source})\n`);
+                } else {
+                    stream.markdown(`   ⚠️ Could not resolve latest version from configured feeds/registries.\n`);
+                }
+            } else {
+                stream.markdown(`   ℹ️ Could not infer package ecosystem from files; skipping auto version resolution.\n`);
+            }
+        } catch {
+            stream.markdown(`   ⚠️ Version lookup failed; continuing without a resolved target version.\n`);
+        }
         
         return {
             componentName: item.componentName,
             targetFiles,
             currentVersion,
+            targetVersion,
             changeDescription: item.advisoryTitle || `Upgrade ${item.componentName} to latest version`,
             confidence: targetFiles.length === 1 ? 'high' : 'medium'
         };
@@ -325,7 +350,11 @@ You need to:
 3. Ensure the project still builds correctly
 
 Current version (if known): ${plan.currentVersion || 'Unknown'}
-Target version (if specified): ${plan.targetVersion || 'Determine the latest safe version'}`,
+Target version (resolved): ${plan.targetVersion || 'NOT RESOLVED'}
+
+VERSION RULES:
+- If Target version (resolved) is present: update the dependency to EXACTLY that version. Do not guess alternatives.
+- If Target version is NOT RESOLVED: do not invent a version. Either determine it by querying the package registry/feed (e.g., dotnet list package --outdated / nuget / npm view / pip index) or report that it could not be determined.`,
             
             targetFiles: plan.targetFiles,
             context: plan.changeDescription
@@ -369,7 +398,8 @@ Target version (if specified): ${plan.targetVersion || 'Determine the latest saf
         handoffTimeoutMs: number | undefined
     ): Promise<{ success: boolean; filesModified: string[]; error?: string }> {
         stream.markdown(`\n### 2️⃣ Copilot Chat Handoff\n`);
-        stream.markdown(`Opening Copilot Chat with a prepared prompt and waiting for completion signal...\n\n`);
+        stream.markdown(`We'll open a **new Copilot Chat session** with a prepared prompt and wait for the completion signal.\n\n`);
+        stream.markdown(`Note: the handoff must run in **Copilot Chat (not @micy)** because the current @micy request is still executing.\n\n`);
 
         const timeoutMs = handoffTimeoutMs ?? 30 * 60 * 1000;
 
@@ -414,11 +444,16 @@ TASK:
 - Advisory: ${item.advisoryTitle}
 - KPI: ${item.kpiName}
 - Current version (if known): ${plan.currentVersion || 'Unknown'}
+- Target version (resolved): ${plan.targetVersion || 'NOT RESOLVED'}
 
 REQUIREMENTS:
 1) Update the dependency reference for ${item.componentName} to a safe/patched version.
 2) Prefer the smallest change that resolves the advisory.
 3) Ensure build/restore/install succeeds if applicable.
+
+VERSION RULES:
+- If Target version (resolved) is present: update to EXACTLY that version.
+- If Target version is NOT RESOLVED: do NOT guess. Determine it from the feed/registry, or report inability.
 
 LIKELY FILES TO EDIT (not exhaustive):
 ${relativeFiles.map(f => `- ${f}`).join('\n')}
@@ -435,24 +470,25 @@ ${getHandoffInstructions()}
             // Provide UI affordances
             stream.markdown(`**Handoff ID:** \`${handoffId}\`\n\n`);
             stream.button?.({
-                title: 'Open Copilot Chat (auto-send)',
-                command: 'workbench.action.chat.open',
-                arguments: [{ query: prompt, isPartialQuery: false }]
+                title: 'Open NEW Copilot Chat (handoff)',
+                command: 'micy.openCopilotHandoffChat',
+                arguments: [prompt]
             });
             stream.button?.({
                 title: 'Copy Handoff Prompt',
                 command: 'micy.copyToClipboard',
                 arguments: [prompt]
             });
+            stream.markdown(`**Steps:**\n`);
+            stream.markdown(`1. Click **Open NEW Copilot Chat (handoff)**\n`);
+            stream.markdown(`2. In that new chat, send the prompt (it will be prefilled)\n`);
+            stream.markdown(`3. After fixing, Copilot must call **\`#micy_handoffComplete\`**\n\n`);
             stream.markdown(`\nWaiting for Copilot to call \`#micy_handoffComplete\`...\n\n`);
 
-            // Best-effort: open chat and auto-submit
+            // Best-effort: open a *new* Copilot chat session and prefill the prompt.
             setTimeout(async () => {
                 try {
-                    await vscode.commands.executeCommand('workbench.action.chat.open', {
-                        query: prompt,
-                        isPartialQuery: false
-                    });
+                    await vscode.commands.executeCommand('micy.openCopilotHandoffChat', prompt);
                 } catch {
                     try {
                         await vscode.env.clipboard.writeText(prompt);

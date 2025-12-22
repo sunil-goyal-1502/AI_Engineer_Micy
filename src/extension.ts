@@ -151,6 +151,40 @@ export async function activate(context: vscode.ExtensionContext) {
                 // Marker doesn't exist
             }
             await ensurePythonDependencies(context);
+        }),
+        vscode.commands.registerCommand('micy.openCopilotHandoffChat', async (prompt: unknown) => {
+            const query = typeof prompt === 'string' ? prompt : '';
+            if (!query.trim()) {
+                vscode.window.showWarningMessage('Micy: No handoff prompt provided.');
+                return;
+            }
+
+            // Best-effort sequence:
+            // 1) Ensure Chat UI is open
+            // 2) Create a new chat session (if supported)
+            // 3) Prefill the prompt
+            try {
+                await vscode.commands.executeCommand('workbench.action.chat.open');
+            } catch {
+                // ignore
+            }
+
+            try {
+                await vscode.commands.executeCommand('workbench.action.chat.newChat');
+            } catch {
+                // Some VS Code builds may not expose this command.
+            }
+
+            try {
+                await vscode.commands.executeCommand('workbench.action.chat.open', {
+                    query,
+                    isPartialQuery: false
+                });
+            } catch {
+                // Fall back to clipboard if we can't prefill.
+                await vscode.env.clipboard.writeText(query);
+                vscode.window.showInformationMessage('Micy: Handoff prompt copied to clipboard. Paste it into a new Copilot Chat.');
+            }
         })
     );
 
