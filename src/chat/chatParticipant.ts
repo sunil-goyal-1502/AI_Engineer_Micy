@@ -84,8 +84,50 @@ interface PRReviewData {
     title?: string;
 }
 
+interface PRAddressReviewEdit {
+    filePath: string; // repo-relative path (may start with '/'), not absolute
+    description: string;
+    mode: 'replace';
+    oldText: string;
+    newText: string;
+}
+
+interface PRAddressReviewItem {
+    threadId: number;
+    commentId: number;
+    author: string;
+    content: string;
+    filePath?: string;
+    line?: number;
+    status: string;
+
+    decision: 'fix' | 'skip' | 'needs-info';
+    reasoning: string;
+    replySuggestion?: string;
+    edits?: PRAddressReviewEdit[];
+}
+
+interface PRAddressReviewData {
+    prUrl: string;
+    organization: string;
+    project: string;
+    repoId: string;
+    prId: string;
+    title: string;
+    sourceRefName: string; // refs/heads/...
+    targetRefName: string; // refs/heads/...
+    sourceBranch: string;  // without refs/heads
+    targetBranch: string;  // without refs/heads
+    items: PRAddressReviewItem[];
+    // aggregated edits (only those with decision=fix)
+    edits: PRAddressReviewEdit[];
+}
+
 // Global storage for the last review (to enable posting comments)
 let lastReviewData: PRReviewData | null = null;
+
+// Global storage for last PR review-addressing run
+let lastAddressReviewData: PRAddressReviewData | null = null;
 
 // Global storage for the last Mermaid diagram (PR flow)
 let lastMermaidDiagram: string | null = null;
@@ -268,6 +310,14 @@ export class MicyChatParticipant implements vscode.Disposable {
         // Register command to apply all local fixes
         context.subscriptions.push(
             vscode.commands.registerCommand('micy.applyAllLocalFixes', () => this.applyAllLocalFixes())
+        );
+
+        // Register commands for addressing PR review comments
+        context.subscriptions.push(
+            vscode.commands.registerCommand('micy.addressPrReview.applyFixes', () => this.applyAddressPrReviewFixes())
+        );
+        context.subscriptions.push(
+            vscode.commands.registerCommand('micy.addressPrReview.createPr', () => this.createPRFromAddressReviewFixes())
         );
 
         // Register command to open Mermaid diagram
@@ -1270,6 +1320,8 @@ ${mermaidCode}
                     return await this.handleReviewCommand(request, stream, token);
                 case 'review_local':
                     return await this.handleReviewLocalCommand(request, stream, token);
+                case 'address_pr_review':
+                    return await this.handleAddressPrReviewCommand(request, stream, token);
                 case 'task':
                     return await this.handleTaskCommand(request, stream, token);
                 case 'analyze':
@@ -1783,6 +1835,578 @@ ${mermaidCode}
         } catch (error) {
             stream.markdown(`❌ **Error**: ${error instanceof Error ? error.message : 'Unknown error occurred'}\n`);
             return { errorDetails: { message: String(error) } };
+        }
+    }
+
+    private async handleAddressPrReviewCommand(
+        request: vscode.ChatRequest,
+        stream: vscode.ChatResponseStream,
+        token: vscode.CancellationToken
+    ): Promise<vscode.ChatResult> {
+        const prUrl = request.prompt.trim().split(/\s+/)[0] || '';
+        if (!prUrl) {
+            stream.markdown('⚠️ Please provide an ADO PR URL. Usage: `/address_pr_review <ADO-PR-URL>`\n');
+            return {};
+        }
+
+        if (!SetupWizard.isConfigured()) {
+            stream.markdown('⚠️ **Azure DevOps not configured**\n\n');
+            stream.markdown('Please run `/setup` first to configure your ADO connection.\n');
+            return {};
+        }
+
+        stream.markdown(`# 🧩 Address PR Review Comments\n\n`);
+        stream.markdown(`**PR:** ${prUrl}\n\n`);
+        stream.progress('Fetching PR details and review comments...');
+
+        const prData = await this.fetchPRData(prUrl);
+        if (!prData.success || !prData.prId || !prData.repoId || !prData.organization || !prData.project) {
+            const error = prData.error || 'Failed to fetch PR details.';
+            stream.markdown(`❌ **Error**: ${error}\n`);
+            return { errorDetails: { message: error } };
+        }
+
+        // Fetch threads/comments (these are the review comments we want to address)
+        const existingComments = await this.fetchExistingPRComments(
+            prData.repoId,
+            prData.prId,
+            prData.organization,
+            prData.project
+        );
+
+        const actionable = existingComments
+            .filter(c => (c.status || '').toLowerCase() !== 'closed')
+            .filter(c => (c.content || '').trim().length > 0);
+
+        stream.markdown(`### PR #${prData.prId}: ${prData.title || ''}\n\n`);
+        stream.markdown(`**Branch:** ${prData.sourceBranch || ''} → ${prData.targetBranch || ''}\n\n`);
+        stream.markdown(`**Active review comments found:** ${actionable.length}\n\n`);
+
+        if (actionable.length === 0) {
+            stream.markdown('✅ No active review comments to address.\n');
+            return {};
+        }
+
+        // Build a file content map for files referenced by comments
+        stream.progress('Fetching file contents for commented files...');
+        const uniqueFilePaths = Array.from(new Set(actionable.map(c => c.filePath).filter(Boolean) as string[]));
+        const fileContents = new Map<string, string>();
+        for (const filePath of uniqueFilePaths) {
+            if (token.isCancellationRequested) {
+                return {};
+            }
+            const content = await this.getFileContentForPR(
+                prData.organization,
+                prData.project,
+                prData.repoId,
+                filePath,
+                prData.sourceRefNameFull || `refs/heads/${prData.sourceBranch}`
+            );
+            if (content) {
+                fileContents.set(filePath, content);
+            }
+        }
+
+        // Get language model
+        const model = request.model ?? (await vscode.lm.selectChatModels({ vendor: 'copilot', family: 'gpt-4o' }))[0];
+        if (!model) {
+            stream.markdown('❌ No language model available. Please ensure GitHub Copilot is active.\n');
+            return {};
+        }
+
+        stream.progress('Generating fix suggestions for review comments...');
+
+        const items: PRAddressReviewItem[] = [];
+        const edits: PRAddressReviewEdit[] = [];
+
+        // Group comments by file to reduce prompt size
+        const commentsByFile = new Map<string, typeof actionable>();
+        for (const c of actionable) {
+            const key = c.filePath || '__no_file__';
+            if (!commentsByFile.has(key)) {
+                commentsByFile.set(key, []);
+            }
+            commentsByFile.get(key)!.push(c);
+        }
+
+        const MAX_COMMENTS_PER_FILE = 8;
+
+        for (const [filePath, comments] of commentsByFile) {
+            if (token.isCancellationRequested) {
+                return {};
+            }
+
+            const fileContent = filePath !== '__no_file__' ? (fileContents.get(filePath) || '') : '';
+            const chunk = comments.slice(0, MAX_COMMENTS_PER_FILE);
+            if (comments.length > MAX_COMMENTS_PER_FILE) {
+                stream.markdown(`⚠️ ${filePath}: ${comments.length} comments found; addressing first ${MAX_COMMENTS_PER_FILE} for this run.\n\n`);
+            }
+
+            const prompt = this.buildAddressPrReviewPrompt(filePath === '__no_file__' ? undefined : filePath, fileContent, chunk);
+            const messages = [vscode.LanguageModelChatMessage.User(prompt)];
+
+            let responseText = '';
+            const response = await model.sendRequest(messages, {}, token);
+            for await (const part of response.text) {
+                responseText += part;
+            }
+
+            const parsed = this.tryParseAddressPrReviewJson(responseText);
+            if (!parsed) {
+                // If parsing fails, mark as needs-info
+                for (const c of chunk) {
+                    items.push({
+                        threadId: c.threadId,
+                        commentId: c.id,
+                        author: c.author,
+                        content: c.content,
+                        filePath: c.filePath,
+                        line: c.line,
+                        status: c.status,
+                        decision: 'needs-info',
+                        reasoning: 'Could not parse fix suggestion output. Please re-run or address manually.',
+                        replySuggestion: 'Could you clarify the expected change? I can then implement it.'
+                    });
+                }
+                continue;
+            }
+
+            for (const r of parsed) {
+                const original = chunk.find(c => c.id === r.commentId);
+                if (!original) {
+                    continue;
+                }
+
+                const item: PRAddressReviewItem = {
+                    threadId: original.threadId,
+                    commentId: original.id,
+                    author: original.author,
+                    content: original.content,
+                    filePath: original.filePath,
+                    line: original.line,
+                    status: original.status,
+                    decision: r.decision,
+                    reasoning: r.reasoning,
+                    replySuggestion: r.replySuggestion,
+                    edits: (r.edits || []).map(e => ({
+                        filePath: e.filePath,
+                        description: e.description,
+                        mode: 'replace' as const,
+                        oldText: e.oldText,
+                        newText: e.newText
+                    }))
+                };
+
+                items.push(item);
+                if (item.decision === 'fix' && item.edits) {
+                    edits.push(...item.edits);
+                }
+            }
+        }
+
+        // Store state for follow-up actions
+        lastAddressReviewData = {
+            prUrl,
+            organization: prData.organization,
+            project: prData.project,
+            repoId: prData.repoId,
+            prId: prData.prId,
+            title: prData.title || `PR ${prData.prId}`,
+            sourceRefName: prData.sourceRefNameFull || `refs/heads/${prData.sourceBranch || ''}`,
+            targetRefName: prData.targetRefNameFull || `refs/heads/${prData.targetBranch || ''}`,
+            sourceBranch: prData.sourceBranch || '',
+            targetBranch: prData.targetBranch || '',
+            items,
+            edits
+        };
+
+        // Render summary
+        const fixCount = items.filter(i => i.decision === 'fix').length;
+        const skipCount = items.filter(i => i.decision === 'skip').length;
+        const needsInfoCount = items.filter(i => i.decision === 'needs-info').length;
+
+        stream.markdown('---\n\n');
+        stream.markdown(`### Suggested Actions\n\n`);
+        stream.markdown(`- ✅ Fix: **${fixCount}**\n`);
+        stream.markdown(`- 🟦 Skip (with rationale): **${skipCount}**\n`);
+        stream.markdown(`- ❓ Needs info: **${needsInfoCount}**\n\n`);
+
+        stream.markdown('| Comment | Decision | Notes |\n');
+        stream.markdown('|---|---|---|\n');
+        for (const i of items) {
+            const loc = i.filePath ? `${i.filePath}${i.line ? `:${i.line}` : ''}` : '(general)';
+            const decisionLabel = i.decision === 'fix' ? '✅ Fix' : i.decision === 'skip' ? '🟦 Skip' : '❓ Needs info';
+            const notes = (i.reasoning || '').replace(/\r?\n/g, ' ');
+            stream.markdown(`| ${loc} | ${decisionLabel} | ${notes} |\n`);
+        }
+
+        stream.markdown('\n');
+
+        stream.button({
+            title: `✨ Apply ${edits.length} fix edit(s) locally`,
+            command: 'micy.addressPrReview.applyFixes'
+        });
+
+        stream.button({
+            title: '🚀 Create new PR with fixes',
+            command: 'micy.addressPrReview.createPr'
+        });
+
+        stream.markdown('\n');
+        stream.markdown('Tip: If any suggestion looks unnecessary, keep the rationale and reply politely in the PR thread.\n');
+
+        return {
+            metadata: {
+                command: 'address_pr_review',
+                prId: prData.prId,
+                repoId: prData.repoId,
+                commentCount: actionable.length,
+                fixCount,
+                skipCount,
+                needsInfoCount
+            }
+        };
+    }
+
+    private buildAddressPrReviewPrompt(
+        filePath: string | undefined,
+        fileContent: string,
+        comments: ExistingPRComment[]
+    ): string {
+        const safeFilePath = filePath || '(general)';
+        const trimmedContent = (fileContent || '').length > 25000
+            ? (fileContent.substring(0, 25000) + '\n... (truncated)')
+            : (fileContent || '');
+
+        const commentsPayload = comments.map(c => ({
+            commentId: c.id,
+            threadId: c.threadId,
+            author: c.author,
+            filePath: c.filePath,
+            line: c.line,
+            content: c.content
+        }));
+
+        return `You are a senior engineer. Your job is to address existing PR review comments.
+
+You will be given:
+- A file path (may be "(general)")
+- The current file content (may be empty if general)
+- A list of review comments from Azure DevOps threads
+
+For each review comment:
+1) Decide one of: "fix", "skip", "needs-info".
+2) Provide concise reasoning.
+3) If "skip", provide a polite replySuggestion that explains why no change is needed.
+4) If "needs-info", ask for the missing info.
+5) If "fix", propose zero or more code edits.
+
+IMPORTANT EDIT RULES:
+- Only propose edits when you can quote EXACT oldText that exists verbatim in the provided file content.
+- Each edit MUST include oldText and newText; oldText must be a direct substring of the file content.
+- Prefer small, surgical edits. Do NOT rewrite entire files.
+- If the file content is empty or you cannot find an exact snippet to edit, use decision="needs-info".
+- Keep newText formatting consistent.
+
+OUTPUT FORMAT: Return ONLY valid JSON (no markdown) as an array of objects:
+[
+  {
+    "commentId": 123,
+    "decision": "fix"|"skip"|"needs-info",
+    "reasoning": "...",
+    "replySuggestion": "...",
+    "edits": [
+      {
+        "filePath": "/path/from/repo",
+        "description": "...",
+        "oldText": "...",
+        "newText": "..."
+      }
+    ]
+  }
+]
+
+FilePath: ${safeFilePath}
+
+FileContent:
+${trimmedContent ? '-----\n' + trimmedContent + '\n-----' : '(no file content provided)'}
+
+ReviewCommentsJSON:
+${JSON.stringify(commentsPayload, null, 2)}
+`;
+    }
+
+    private tryParseAddressPrReviewJson(text: string): Array<{
+        commentId: number;
+        decision: 'fix' | 'skip' | 'needs-info';
+        reasoning: string;
+        replySuggestion?: string;
+        edits?: Array<{ filePath: string; description: string; oldText: string; newText: string }>;
+    }> | null {
+        const trimmed = text.trim();
+
+        // Try to find the first JSON array in the response
+        const start = trimmed.indexOf('[');
+        const end = trimmed.lastIndexOf(']');
+        if (start === -1 || end === -1 || end <= start) {
+            return null;
+        }
+
+        const jsonText = trimmed.slice(start, end + 1);
+        try {
+            const parsed = JSON.parse(jsonText);
+            if (!Array.isArray(parsed)) {
+                return null;
+            }
+            // Minimal shape validation
+            return parsed
+                .filter(x => x && typeof x.commentId === 'number' && typeof x.decision === 'string' && typeof x.reasoning === 'string')
+                .map(x => ({
+                    commentId: x.commentId,
+                    decision: x.decision,
+                    reasoning: x.reasoning,
+                    replySuggestion: x.replySuggestion,
+                    edits: Array.isArray(x.edits) ? x.edits.map((e: any) => ({
+                        filePath: String(e.filePath || ''),
+                        description: String(e.description || ''),
+                        oldText: String(e.oldText || ''),
+                        newText: String(e.newText || '')
+                    })).filter((e: any) => e.filePath && e.oldText) : []
+                }));
+        } catch {
+            return null;
+        }
+    }
+
+    private async getFileContentForPR(
+        organization: string,
+        project: string,
+        repoId: string,
+        repoPath: string,
+        versionRef: string
+    ): Promise<string> {
+        // Prefer local workspace file content when possible
+        const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+        if (workspaceFolder) {
+            try {
+                const path = require('path');
+                const normalized = repoPath.startsWith('/') ? repoPath.substring(1) : repoPath;
+                const localPath = path.join(workspaceFolder, normalized);
+                const uri = vscode.Uri.file(localPath);
+                const bytes = await vscode.workspace.fs.readFile(uri);
+                const text = bytes.toString();
+                return text.length > 30000 ? text.substring(0, 30000) + '\n... (truncated)' : text;
+            } catch {
+                // fall back to ADO
+            }
+        }
+
+        try {
+            const headers = await getADOAuthHeaders();
+            if (!headers) {
+                return '';
+            }
+
+            const encodedPath = encodeURIComponent(repoPath);
+            const ref = versionRef.startsWith('refs/heads/') ? versionRef.replace('refs/heads/', '') : versionRef;
+
+            const url = `${organization}/${encodeURIComponent(project)}/_apis/git/repositories/${encodeURIComponent(repoId)}/items?path=${encodedPath}&includeContent=true&versionDescriptor.versionType=branch&versionDescriptor.version=${encodeURIComponent(ref)}&api-version=7.1`;
+            const response = await fetch(url, { headers });
+            if (!response.ok) {
+                return '';
+            }
+            const data = await response.json() as { content?: string };
+            const content = (data.content || '').toString();
+            return content.length > 30000 ? content.substring(0, 30000) + '\n... (truncated)' : content;
+        } catch {
+            return '';
+        }
+    }
+
+    private async applyAddressPrReviewFixes(): Promise<void> {
+        if (!lastAddressReviewData) {
+            vscode.window.showWarningMessage('No PR address-review data available. Run @micy /address_pr_review <PR-URL> first.');
+            return;
+        }
+
+        const edits = lastAddressReviewData.edits || [];
+        if (edits.length === 0) {
+            vscode.window.showInformationMessage('No fix edits to apply.');
+            return;
+        }
+
+        const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+        if (!workspaceFolder) {
+            vscode.window.showWarningMessage('No workspace folder open.');
+            return;
+        }
+
+        const confirm = await vscode.window.showWarningMessage(
+            `Apply ${edits.length} suggested edit(s) to your workspace?`,
+            { modal: true, detail: 'This will modify files locally. Review diffs before committing.' },
+            'Apply'
+        );
+        if (confirm !== 'Apply') {
+            return;
+        }
+
+        const path = require('path');
+        const editsByFile = new Map<string, PRAddressReviewEdit[]>();
+        for (const e of edits) {
+            const relative = e.filePath.startsWith('/') ? e.filePath.substring(1) : e.filePath;
+            const abs = path.join(workspaceFolder, relative);
+            if (!editsByFile.has(abs)) {
+                editsByFile.set(abs, []);
+            }
+            editsByFile.get(abs)!.push(e);
+        }
+
+        let applied = 0;
+        let failed = 0;
+        const failures: string[] = [];
+
+        for (const [absFile, fileEdits] of editsByFile) {
+            try {
+                const uri = vscode.Uri.file(absFile);
+                const original = (await vscode.workspace.fs.readFile(uri)).toString();
+                let updated = original;
+
+                for (const e of fileEdits) {
+                    const occurrences = updated.split(e.oldText).length - 1;
+                    if (occurrences === 0) {
+                        failed++;
+                        failures.push(`${e.filePath}: could not find oldText for edit "${e.description}"`);
+                        continue;
+                    }
+                    if (occurrences > 1) {
+                        failed++;
+                        failures.push(`${e.filePath}: oldText matched multiple times for edit "${e.description}" (ambiguous)`);
+                        continue;
+                    }
+                    updated = updated.replace(e.oldText, e.newText);
+                    applied++;
+                }
+
+                if (updated !== original) {
+                    await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(updated));
+                }
+            } catch (err) {
+                failed += fileEdits.length;
+                failures.push(`${absFile}: ${err instanceof Error ? err.message : String(err)}`);
+            }
+        }
+
+        if (failed > 0) {
+            vscode.window.showWarningMessage(`Applied ${applied} edit(s), ${failed} failed. See output for details.`);
+            console.warn('Address PR review apply failures:', failures);
+        } else {
+            vscode.window.showInformationMessage(`✅ Applied ${applied} edit(s).`);
+        }
+    }
+
+    private async createPRFromAddressReviewFixes(): Promise<void> {
+        if (!lastAddressReviewData) {
+            vscode.window.showWarningMessage('No PR address-review data available. Run @micy /address_pr_review <PR-URL> first.');
+            return;
+        }
+
+        const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+        if (!workspaceFolder) {
+            vscode.window.showWarningMessage('No workspace folder open. Open the repo workspace before creating a PR.');
+            return;
+        }
+
+        const confirm = await vscode.window.showWarningMessage(
+            `Create a new PR with the applied fixes?`,
+            { modal: true, detail: 'This will run git commands (fetch/checkout/commit/push) and then create a PR in Azure DevOps.' },
+            'Continue'
+        );
+        if (confirm !== 'Continue') {
+            return;
+        }
+
+        // Best-effort: create a new branch off the PR head, commit changes, push, then create PR.
+        const cp = require('child_process');
+        const exec = (cmd: string) => new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+            cp.exec(cmd, { cwd: workspaceFolder }, (error: any, stdout: string, stderr: string) => {
+                if (error) {
+                    reject(new Error(stderr || stdout || error.message));
+                    return;
+                }
+                resolve({ stdout, stderr });
+            });
+        });
+
+        const prId = lastAddressReviewData.prId;
+        const branchName = `micy/address-pr-review/pr${prId}-${new Date().toISOString().replace(/[:.]/g, '').slice(0, 15)}`;
+
+        try {
+            // Ensure git repo
+            await exec('git rev-parse --show-toplevel');
+
+            // Fetch PR head into a new local branch (ADO supports refs/pull/<id>/head)
+            try {
+                await exec(`git fetch origin refs/pull/${prId}/head:${branchName}`);
+            } catch {
+                // If fetch fails, fall back to branching from current HEAD
+                await exec(`git checkout -b ${branchName}`);
+            }
+
+            // Checkout branch
+            await exec(`git checkout ${branchName}`);
+
+            // Check if there are changes
+            const status = await exec('git status --porcelain');
+            if (!status.stdout.trim()) {
+                vscode.window.showInformationMessage('No local changes to commit. Apply fixes first, then create PR.');
+                return;
+            }
+
+            await exec('git add -A');
+            await exec(`git commit -m "Address PR review comments for PR ${prId}"`);
+            await exec(`git push -u origin ${branchName}`);
+
+            // Create PR via ADO API
+            const headers = await getADOAuthHeaders();
+            if (!headers) {
+                vscode.window.showErrorMessage('Failed to authenticate to Azure DevOps. Please run /setup.');
+                return;
+            }
+
+            const body = {
+                sourceRefName: `refs/heads/${branchName}`,
+                targetRefName: lastAddressReviewData.targetRefName,
+                title: `Address review comments: ${lastAddressReviewData.title}`,
+                description: `Created by Micy to address review comments for: ${lastAddressReviewData.prUrl}`
+            };
+
+            const url = `${lastAddressReviewData.organization}/${encodeURIComponent(lastAddressReviewData.project)}/_apis/git/repositories/${encodeURIComponent(lastAddressReviewData.repoId)}/pullrequests?api-version=7.1`;
+            const response = await fetch(url, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify(body)
+            });
+
+            if (!response.ok) {
+                const text = await response.text();
+                vscode.window.showErrorMessage(`Failed to create PR: ${response.status} ${response.statusText} ${text}`);
+                return;
+            }
+
+            const created = await response.json() as any;
+            const webUrl = created?._links?.web?.href || created?.url;
+
+            if (webUrl) {
+                vscode.window.showInformationMessage('✅ PR created successfully', 'Open PR').then(choice => {
+                    if (choice === 'Open PR') {
+                        vscode.env.openExternal(vscode.Uri.parse(webUrl));
+                    }
+                });
+            } else {
+                vscode.window.showInformationMessage('✅ PR created successfully');
+            }
+        } catch (error) {
+            vscode.window.showErrorMessage(`Failed to create PR: ${error instanceof Error ? error.message : String(error)}`);
         }
     }
 
@@ -4067,6 +4691,8 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
         author?: string;
         sourceBranch?: string;
         targetBranch?: string;
+        sourceRefNameFull?: string;
+        targetRefNameFull?: string;
         files?: Array<{ path: string; changeType: string; content?: string }>;
         totalFiles?: number;
         truncated?: boolean;
@@ -4221,6 +4847,8 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
                 author: prDetails.createdBy?.displayName || 'Unknown',
                 sourceBranch: prDetails.sourceRefName?.replace('refs/heads/', '') || '',
                 targetBranch: prDetails.targetRefName?.replace('refs/heads/', '') || '',
+                sourceRefNameFull: prDetails.sourceRefName,
+                targetRefNameFull: prDetails.targetRefName,
                 files,
                 totalFiles: files.length,
                 truncated: false
@@ -6397,11 +7025,13 @@ Respond with ONLY the JSON object:`;
         stream.markdown('- **`/bug <ADO-BUG-ID>`** - Fetch bug details, analyze, and prepare a fix\n');
         stream.markdown('- **`/review <ADO-PR-URL>`** - Review code in a Pull Request\n');
         stream.markdown('- **`/review_local`** - Review your uncommitted local changes\n');
+        stream.markdown('- **`/address_pr_review <ADO-PR-URL>`** - Address existing PR review comments (suggest/apply fixes, optionally create a new PR)\n');
         stream.markdown('- **`/analyze <ADO-REPO-URL>`** - Analyze an ADO repository in detail\n');
         stream.markdown('- **`/task <description>`** - Plan and execute complex tasks\n');
         stream.markdown('- **`/setup_repo <url>`** - Setup from any documentation URL\n');
         stream.markdown('- **`/s360`** - Fetch and analyze S360 action items\n');
         stream.markdown('- **`/s360 fix`** - Auto-fix code-related S360 items in current repo\n');
+        stream.markdown('- **`/logs <query>`** - Query logs using DGrep (natural language)\n');
         stream.markdown('- **`/build_code_review_guidelines`** - Learn review guidelines from PR history\n\n');
 
         // Show configuration status
