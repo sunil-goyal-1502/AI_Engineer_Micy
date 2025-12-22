@@ -1418,7 +1418,7 @@ ${mermaidCode}
                 headers,
                 query,
                 token,
-                { maxResults: 12, perProjectPrLimit: 200, maxAgeDays: 730 }
+                { maxResults: 12, perProjectPrLimit: 500, maxAgeDays: 730 }
             );
         } catch (e) {
             const msg = e instanceof Error ? e.message : String(e);

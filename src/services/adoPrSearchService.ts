@@ -391,29 +391,66 @@ async function listProjectPullRequests(
     searchText?: string
 ): Promise<AdoPullRequestRef[]> {
     const org = normalizeOrgUrl(organization);
-    // Keep payload bounded. We rely on ranking + querying (searchText) to pull relevant PRs.
-    const top = Math.max(1, Math.min(perProjectLimit, 100));
+    const hardLimit = Math.max(1, Math.min(perProjectLimit, 1000));
+    const pageSize = Math.max(1, Math.min(100, hardLimit));
 
-    const fetchOnce = async (text?: string) => {
+    const fetchPage = async (skip: number, text?: string) => {
         const url = new URL(`${org}/${encodeURIComponent(project)}/_apis/git/pullrequests`);
-        url.searchParams.set('api-version', '7.0');
+        // Use a preview API when using searchText (some tenants gate this).
+        const apiVersion = (text && text.trim()) ? '7.1-preview.1' : '7.0';
+        url.searchParams.set('api-version', apiVersion);
         url.searchParams.set('searchCriteria.status', 'all');
-        url.searchParams.set('searchCriteria.top', String(top));
+        url.searchParams.set('searchCriteria.top', String(pageSize));
+        url.searchParams.set('searchCriteria.skip', String(Math.max(0, skip)));
         if (text && text.trim()) {
-            // Best-effort server-side filtering. If unsupported in the tenant/route,
-            // the caller will fall back to the broad listing.
             url.searchParams.set('searchCriteria.searchText', text.trim());
         }
         return await fetchJson<{ value?: any[] }>(url.toString(), headers, token);
     };
 
-    let data: { value?: any[] };
-    try {
-        data = await fetchOnce(searchText);
-    } catch {
-        // Fallback to broad listing if searchText isn't supported.
-        data = await fetchOnce(undefined);
+    // First try paged search using searchText (higher recall for relevant PRs). If unsupported, fall back.
+    let useSearchText = Boolean(searchText && searchText.trim());
+    let skipSupported = true;
+
+    const allRaw: any[] = [];
+    for (let skip = 0; allRaw.length < hardLimit; skip += pageSize) {
+        let page: { value?: any[] };
+        try {
+            page = await fetchPage(skip, useSearchText ? searchText : undefined);
+        } catch {
+            // If skip or searchText not supported, degrade gracefully.
+            if (useSearchText) {
+                useSearchText = false;
+                skip = -pageSize; // restart loop at 0
+                allRaw.length = 0;
+                continue;
+            }
+            if (skipSupported) {
+                skipSupported = false;
+                // Try once without skip (single page only).
+                try {
+                    const url = new URL(`${org}/${encodeURIComponent(project)}/_apis/git/pullrequests`);
+                    url.searchParams.set('api-version', '7.0');
+                    url.searchParams.set('searchCriteria.status', 'all');
+                    url.searchParams.set('searchCriteria.top', String(pageSize));
+                    const once = await fetchJson<{ value?: any[] }>(url.toString(), headers, token);
+                    page = once;
+                } catch {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        const items = page.value ?? [];
+        allRaw.push(...items);
+
+        if (!skipSupported) break;
+        if (items.length < pageSize) break;
     }
+
+    const data = { value: allRaw.slice(0, hardLimit) };
 
     const prs: AdoPullRequestRef[] = [];
     for (const pr of data.value ?? []) {
@@ -447,7 +484,7 @@ async function listProjectPullRequests(
 
     // Newest first.
     prs.sort((a, b) => (Date.parse(b.creationDate ?? '') || 0) - (Date.parse(a.creationDate ?? '') || 0));
-    return prs.slice(0, Math.max(1, perProjectLimit));
+    return prs.slice(0, Math.max(1, hardLimit));
 }
 
 export async function searchPullRequestsAcrossProjects(
@@ -466,12 +503,14 @@ export async function searchPullRequestsAcrossProjects(
     const { all: queryTokens, strong: strongTokens } = buildSearchTokens(query);
     const searchText = buildSearchTextFromTokens(strongTokens.length ? strongTokens : queryTokens);
 
-    const allProjects = await listProjects(organization, headers, token);
+    const seedOrg = normalizeOrgUrl(organization);
+    const allProjects = await listProjects(seedOrg, headers, token);
     const projects = typeof maxProjects === 'number' ? allProjects.slice(0, Math.max(1, maxProjects)) : allProjects;
+    const orgProjectPairs = projects.map(p => ({ org: seedOrg, project: p.name }));
 
-    const perProject = await runPool(projects, 5, async (p) => {
+    const perProject = await runPool(orgProjectPairs, 5, async (p) => {
         try {
-            return await listProjectPullRequests(organization, p.name, headers, token, perProjectPrLimit, searchText);
+            return await listProjectPullRequests(p.org, p.project, headers, token, perProjectPrLimit, searchText);
         } catch {
             return [] as AdoPullRequestRef[];
         }
