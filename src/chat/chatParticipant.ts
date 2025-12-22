@@ -2210,11 +2210,34 @@ ${JSON.stringify(commentsPayload, null, 2)}
             const encodedPath = encodeURIComponent(repoPath);
             const ref = versionRef.startsWith('refs/heads/') ? versionRef.replace('refs/heads/', '') : versionRef;
 
-            const url = `${organization}/${encodeURIComponent(project)}/_apis/git/repositories/${encodeURIComponent(repoId)}/items?path=${encodedPath}&includeContent=true&versionDescriptor.versionType=branch&versionDescriptor.version=${encodeURIComponent(ref)}&api-version=7.1`;
-            const response = await fetch(url, { headers });
+            // NOTE:
+            // The ADO Git Items API can return either JSON (with `content`) or raw text depending on parameters/content-type.
+            // If we always call response.json(), we'll fail for raw text and mistakenly treat it as "no content".
+            // Prefer $format=text and read as text first.
+            const baseUrl = `${organization}/${encodeURIComponent(project)}/_apis/git/repositories/${encodeURIComponent(repoId)}/items`;
+            const textUrl = `${baseUrl}?path=${encodedPath}&versionDescriptor.versionType=branch&versionDescriptor.version=${encodeURIComponent(ref)}&api-version=7.1&$format=text`;
+
+            const textResponse = await fetch(textUrl, { headers });
+            if (textResponse.ok) {
+                const text = await textResponse.text();
+                if (text && text.trim().length > 0) {
+                    return text.length > 30000 ? text.substring(0, 30000) + '\n... (truncated)' : text;
+                }
+            }
+
+            // Fallback: try JSON with includeContent=true
+            const jsonUrl = `${baseUrl}?path=${encodedPath}&includeContent=true&versionDescriptor.versionType=branch&versionDescriptor.version=${encodeURIComponent(ref)}&api-version=7.1`;
+            const response = await fetch(jsonUrl, { headers });
             if (!response.ok) {
                 return '';
             }
+
+            const contentType = response.headers.get('content-type') || '';
+            if (!contentType.toLowerCase().includes('application/json')) {
+                const text = await response.text();
+                return text.length > 30000 ? text.substring(0, 30000) + '\n... (truncated)' : text;
+            }
+
             const data = await response.json() as { content?: string };
             const content = (data.content || '').toString();
             return content.length > 30000 ? content.substring(0, 30000) + '\n... (truncated)' : content;

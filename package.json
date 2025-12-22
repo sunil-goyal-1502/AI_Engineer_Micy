@@ -278,6 +278,10 @@
             "description": "Review local uncommitted changes. Usage: /review_local [staged|unstaged|all] [--guidelines=path/to/guidelines.md]"
           },
           {
+            "name": "address_pr_review",
+            "description": "Address existing PR review comments by suggesting/applying fixes and optionally creating a new PR. Usage: /address_pr_review <ADO-PR-URL>"
+          },
+          {
             "name": "analyze",
             "description": "Analyze an ADO repository in detail. Usage: /analyze <ADO-REPO-URL>"
           },
