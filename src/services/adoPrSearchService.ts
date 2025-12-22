@@ -117,41 +117,131 @@ function normalizeOrgUrl(org: string): string {
     return trimmed;
 }
 
+const DEFAULT_STOPWORDS = new Set([
+    'a', 'an', 'the', 'to', 'of', 'and', 'or', 'for', 'in', 'on', 'with', 'from', 'by', 'as', 'at', 'into', 'via',
+    'is', 'are', 'was', 'were', 'be', 'been', 'being',
+    'this', 'that', 'these', 'those',
+    'please', 'help',
+    // Query-intent verbs that rarely help matching PR text
+    'find', 'show', 'list', 'search'
+]);
+
+function normalizeText(input: string): string {
+    return (input || '')
+        .toLowerCase()
+        // Convert separators/punct to spaces, keep alphanumerics
+        .replace(/[^a-z0-9]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+function stemToken(token: string): string {
+    let t = token;
+    if (t.length <= 3) return t;
+    // Very lightweight stemming to handle common plurals/verb forms.
+    if (t.endsWith('ing') && t.length > 5) t = t.slice(0, -3);
+    else if (t.endsWith('ed') && t.length > 4) t = t.slice(0, -2);
+    else if (t.endsWith('es') && t.length > 4) t = t.slice(0, -2);
+    else if (t.endsWith('s') && t.length > 3) t = t.slice(0, -1);
+    return t;
+}
+
+function tokenize(input: string, stopwords: Set<string> = DEFAULT_STOPWORDS): string[] {
+    const norm = normalizeText(input);
+    if (!norm) return [];
+    const tokens = norm.split(' ').map(t => t.trim()).filter(Boolean);
+    const filtered = tokens
+        .filter(t => t.length >= 2)
+        .filter(t => !stopwords.has(t))
+        .map(stemToken)
+        .filter(Boolean);
+    // De-dupe but preserve order.
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const t of filtered) {
+        if (seen.has(t)) continue;
+        seen.add(t);
+        out.push(t);
+    }
+    return out;
+}
+
+function buildSearchText(query: string): string {
+    // Keep a compact searchText for server-side filtering.
+    // We intentionally do not quote/hardcode anything; this just removes common stopwords.
+    const tokens = tokenize(query);
+    return tokens.join(' ');
+}
+
+function tokenSet(input: string): Set<string> {
+    return new Set(tokenize(input));
+}
+
 function computeScore(query: string, pr: AdoPullRequestRef): { score: number; highlights: string[] } {
-    const q = (query || '').trim().toLowerCase();
+    const q = (query || '').trim();
     if (!q) return { score: 0, highlights: [] };
 
-    const terms = q.split(/\s+/g).map(t => t.trim()).filter(Boolean);
-    const haystackParts: Array<[string, string]> = [
-        ['title', pr.title ?? ''],
-        ['description', pr.description ?? ''],
-        ['repo', pr.repoName ?? ''],
-        ['project', pr.project ?? ''],
-        ['author', pr.createdBy?.displayName ?? pr.createdBy?.uniqueName ?? '']
-    ];
+    const qTokens = tokenize(q);
+    if (!qTokens.length) return { score: 0, highlights: [] };
 
-    const haystack = haystackParts.map(([, v]) => v).join('\n').toLowerCase();
+    const title = pr.title ?? '';
+    const description = pr.description ?? '';
+
+    const titleTokens = tokenSet(title);
+    const descTokens = tokenSet(description);
+    const repoTokens = tokenSet(pr.repoName ?? '');
+    const projectTokens = tokenSet(pr.project ?? '');
 
     let score = 0;
     const highlights: string[] = [];
 
-    for (const term of terms) {
-        if (!term) continue;
-        if (haystack.includes(term)) {
-            // Weight title matches higher.
-            const inTitle = (pr.title ?? '').toLowerCase().includes(term);
-            score += inTitle ? 6 : 3;
-            if (inTitle) highlights.push(`title:${term}`);
-            else highlights.push(`match:${term}`);
+    let matched = 0;
+    for (const t of qTokens) {
+        if (titleTokens.has(t)) {
+            score += 12;
+            matched += 1;
+            highlights.push(`title:${t}`);
+            continue;
+        }
+        if (descTokens.has(t)) {
+            score += 6;
+            matched += 1;
+            highlights.push(`desc:${t}`);
+            continue;
+        }
+        if (repoTokens.has(t)) {
+            score += 3;
+            matched += 1;
+            highlights.push(`repo:${t}`);
+            continue;
+        }
+        if (projectTokens.has(t)) {
+            score += 2;
+            matched += 1;
+            highlights.push(`project:${t}`);
+            continue;
         }
     }
 
-    // Slight boost for more recent PRs.
+    // Reward coverage: prefer PRs that match more of the meaningful query tokens.
+    const coverage = matched / qTokens.length;
+    score += Math.round(coverage * 10);
+    highlights.push(`coverage:${matched}/${qTokens.length}`);
+
+    // Phrase-ish boost: if the normalized query tokens appear in-order in the title, boost.
+    const normTitle = normalizeText(title);
+    const normQuery = qTokens.join(' ');
+    if (normQuery && normTitle.includes(normQuery)) {
+        score += 20;
+        highlights.push('phrase:title');
+    }
+
+    // Mild recency boost (should never outweigh strong title matches).
     const created = pr.creationDate ? Date.parse(pr.creationDate) : NaN;
     if (Number.isFinite(created)) {
         const ageDays = (Date.now() - created) / (24 * 60 * 60 * 1000);
-        if (ageDays < 7) score += 2;
-        else if (ageDays < 30) score += 1;
+        if (ageDays < 14) score += 3;
+        else if (ageDays < 60) score += 1;
     }
 
     return { score, highlights };
@@ -238,15 +328,32 @@ async function listProjectPullRequests(
     project: string,
     headers: Record<string, string>,
     token: vscode.CancellationToken,
-    perProjectLimit: number
+    perProjectLimit: number,
+    searchText?: string
 ): Promise<AdoPullRequestRef[]> {
     const org = normalizeOrgUrl(organization);
-    const url = new URL(`${org}/${encodeURIComponent(project)}/_apis/git/pullrequests`);
-    url.searchParams.set('api-version', '7.0');
-    url.searchParams.set('searchCriteria.status', 'all');
-    url.searchParams.set('searchCriteria.top', String(Math.max(1, Math.min(perProjectLimit, 200))));
+    const top = Math.max(1, Math.min(perProjectLimit, 200));
 
-    const data = await fetchJson<{ value?: any[] }>(url.toString(), headers, token);
+    const fetchOnce = async (text?: string) => {
+        const url = new URL(`${org}/${encodeURIComponent(project)}/_apis/git/pullrequests`);
+        url.searchParams.set('api-version', '7.0');
+        url.searchParams.set('searchCriteria.status', 'all');
+        url.searchParams.set('searchCriteria.top', String(top));
+        if (text && text.trim()) {
+            // Best-effort server-side filtering. If unsupported in the tenant/route,
+            // the caller will fall back to the broad listing.
+            url.searchParams.set('searchCriteria.searchText', text.trim());
+        }
+        return await fetchJson<{ value?: any[] }>(url.toString(), headers, token);
+    };
+
+    let data: { value?: any[] };
+    try {
+        data = await fetchOnce(searchText);
+    } catch {
+        // Fallback to broad listing if searchText isn't supported.
+        data = await fetchOnce(undefined);
+    }
 
     const prs: AdoPullRequestRef[] = [];
     for (const pr of data.value ?? []) {
@@ -292,14 +399,17 @@ export async function searchPullRequestsAcrossProjects(
 ): Promise<AdoPullRequestSearchHit[]> {
     const maxProjects = options?.maxProjects ?? 200;
     const perProjectPrLimit = options?.perProjectPrLimit ?? 100;
-    const maxAgeDays = options?.maxAgeDays ?? 180;
+    // Default widened to improve recall; callers may still narrow this.
+    const maxAgeDays = options?.maxAgeDays ?? 730;
     const maxResults = options?.maxResults ?? 10;
+
+    const searchText = buildSearchText(query);
 
     const projects = (await listProjects(organization, headers, token)).slice(0, maxProjects);
 
     const perProject = await runPool(projects, 5, async (p) => {
         try {
-            return await listProjectPullRequests(organization, p.name, headers, token, perProjectPrLimit);
+            return await listProjectPullRequests(organization, p.name, headers, token, perProjectPrLimit, searchText);
         } catch {
             return [] as AdoPullRequestRef[];
         }
