@@ -1437,7 +1437,8 @@ ${mermaidCode}
             const pr = hit.pr;
             const link = pr.webUrl ?? `${pr.organization}/${encodeURIComponent(pr.project)}/_git/${encodeURIComponent(pr.repoName)}/pullrequest/${pr.pullRequestId}`;
             const author = pr.createdBy?.displayName ?? pr.createdBy?.uniqueName ?? 'unknown';
-            stream.markdown(`- [${pr.project}/${pr.repoName} #${pr.pullRequestId} — ${pr.title}](${link}) (score ${hit.score}, by ${author})\n`);
+            const highlight = hit.highlights?.length ? `; ${hit.highlights.slice(0, 4).join(', ')}` : '';
+            stream.markdown(`- [${pr.project}/${pr.repoName} #${pr.pullRequestId} — ${pr.title}](${link}) (score ${hit.score}, by ${author}${highlight})\n`);
         }
 
         // Deep dive into the top few PRs to extract code/context.

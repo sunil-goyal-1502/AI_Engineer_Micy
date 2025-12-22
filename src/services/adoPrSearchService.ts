@@ -126,6 +126,22 @@ const DEFAULT_STOPWORDS = new Set([
     'find', 'show', 'list', 'search'
 ]);
 
+// Generic software/change words that often dominate but are low-signal.
+// This is intentionally broad and not tailored to any single PR or repository.
+const WEAK_SIGNAL_TERMS = new Set([
+    'add', 'adds', 'added',
+    'fix', 'fixes', 'fixed',
+    'update', 'updates', 'updated',
+    'change', 'changes',
+    'improve', 'improves', 'improved',
+    'refactor', 'refactors', 'refactored',
+    'service', 'services',
+    'api', 'sdk',
+    'log', 'logs', 'logging',
+    'fetch', 'fetches', 'fetched', 'fetching',
+    'get', 'gets', 'getting'
+]);
+
 function normalizeText(input: string): string {
     return (input || '')
         .toLowerCase()
@@ -166,22 +182,56 @@ function tokenize(input: string, stopwords: Set<string> = DEFAULT_STOPWORDS): st
     return out;
 }
 
-function buildSearchText(query: string): string {
-    // Keep a compact searchText for server-side filtering.
-    // We intentionally do not quote/hardcode anything; this just removes common stopwords.
-    const tokens = tokenize(query);
-    return tokens.join(' ');
+function buildSearchTokens(query: string): { all: string[]; strong: string[] } {
+    const all = tokenize(query);
+    const strong = all.filter(t => !WEAK_SIGNAL_TERMS.has(t));
+    return { all, strong };
+}
+
+function buildSearchTextFromTokens(tokens: string[]): string {
+    return (tokens || []).join(' ').trim();
 }
 
 function tokenSet(input: string): Set<string> {
     return new Set(tokenize(input));
 }
 
-function computeScore(query: string, pr: AdoPullRequestRef): { score: number; highlights: string[] } {
-    const q = (query || '').trim();
-    if (!q) return { score: 0, highlights: [] };
+function computeTokenWeights(queryTokens: string[], prs: AdoPullRequestRef[]): Map<string, number> {
+    // IDF-like weighting computed from the candidate set.
+    // Rare query tokens get higher weight, generic tokens get lower weight.
+    const df = new Map<string, number>();
+    const tokens = queryTokens ?? [];
+    for (const t of tokens) df.set(t, 0);
 
-    const qTokens = tokenize(q);
+    for (const pr of prs) {
+        const seen = new Set<string>();
+        for (const tok of tokenize((pr.title ?? '') + ' ' + (pr.description ?? ''))) {
+            if (df.has(tok)) seen.add(tok);
+        }
+        for (const tok of seen) {
+            df.set(tok, (df.get(tok) ?? 0) + 1);
+        }
+    }
+
+    const n = Math.max(1, prs.length);
+    const weights = new Map<string, number>();
+    for (const t of tokens) {
+        const d = df.get(t) ?? 0;
+        // Smooth IDF: ln((N+1)/(df+1)) + 1
+        const w = Math.log((n + 1) / (d + 1)) + 1;
+        // Downweight very generic software terms further.
+        const weakPenalty = WEAK_SIGNAL_TERMS.has(t) ? 0.6 : 1.0;
+        weights.set(t, w * weakPenalty);
+    }
+    return weights;
+}
+
+function computeScore(
+    queryTokens: string[],
+    pr: AdoPullRequestRef,
+    tokenWeights: Map<string, number>
+): { score: number; highlights: string[] } {
+    const qTokens = (queryTokens || []).filter(Boolean);
     if (!qTokens.length) return { score: 0, highlights: [] };
 
     const title = pr.title ?? '';
@@ -196,43 +246,52 @@ function computeScore(query: string, pr: AdoPullRequestRef): { score: number; hi
     const highlights: string[] = [];
 
     let matched = 0;
+    let matchedWeight = 0;
+    let totalWeight = 0;
+    for (const t of qTokens) totalWeight += (tokenWeights.get(t) ?? 1);
+
     for (const t of qTokens) {
+        const w = tokenWeights.get(t) ?? 1;
         if (titleTokens.has(t)) {
-            score += 12;
+            score += 18 * w;
             matched += 1;
+            matchedWeight += w;
             highlights.push(`title:${t}`);
             continue;
         }
         if (descTokens.has(t)) {
-            score += 6;
+            score += 9 * w;
             matched += 1;
+            matchedWeight += w;
             highlights.push(`desc:${t}`);
             continue;
         }
         if (repoTokens.has(t)) {
-            score += 3;
+            score += 4 * w;
             matched += 1;
+            matchedWeight += w;
             highlights.push(`repo:${t}`);
             continue;
         }
         if (projectTokens.has(t)) {
-            score += 2;
+            score += 2 * w;
             matched += 1;
+            matchedWeight += w;
             highlights.push(`project:${t}`);
             continue;
         }
     }
 
-    // Reward coverage: prefer PRs that match more of the meaningful query tokens.
-    const coverage = matched / qTokens.length;
-    score += Math.round(coverage * 10);
+    // Reward weighted coverage: prefer PRs that match more of the high-signal tokens.
+    const coverage = totalWeight > 0 ? (matchedWeight / totalWeight) : 0;
+    score += Math.round(coverage * 12);
     highlights.push(`coverage:${matched}/${qTokens.length}`);
 
     // Phrase-ish boost: if the normalized query tokens appear in-order in the title, boost.
     const normTitle = normalizeText(title);
     const normQuery = qTokens.join(' ');
     if (normQuery && normTitle.includes(normQuery)) {
-        score += 20;
+        score += 18;
         highlights.push('phrase:title');
     }
 
@@ -332,7 +391,8 @@ async function listProjectPullRequests(
     searchText?: string
 ): Promise<AdoPullRequestRef[]> {
     const org = normalizeOrgUrl(organization);
-    const top = Math.max(1, Math.min(perProjectLimit, 200));
+    // Keep payload bounded. We rely on ranking + querying (searchText) to pull relevant PRs.
+    const top = Math.max(1, Math.min(perProjectLimit, 100));
 
     const fetchOnce = async (text?: string) => {
         const url = new URL(`${org}/${encodeURIComponent(project)}/_apis/git/pullrequests`);
@@ -397,15 +457,17 @@ export async function searchPullRequestsAcrossProjects(
     token: vscode.CancellationToken,
     options?: AdoPullRequestSearchOptions
 ): Promise<AdoPullRequestSearchHit[]> {
-    const maxProjects = options?.maxProjects ?? 200;
-    const perProjectPrLimit = options?.perProjectPrLimit ?? 100;
+    const maxProjects = options?.maxProjects;
+    const perProjectPrLimit = options?.perProjectPrLimit ?? 200;
     // Default widened to improve recall; callers may still narrow this.
     const maxAgeDays = options?.maxAgeDays ?? 730;
     const maxResults = options?.maxResults ?? 10;
 
-    const searchText = buildSearchText(query);
+    const { all: queryTokens, strong: strongTokens } = buildSearchTokens(query);
+    const searchText = buildSearchTextFromTokens(strongTokens.length ? strongTokens : queryTokens);
 
-    const projects = (await listProjects(organization, headers, token)).slice(0, maxProjects);
+    const allProjects = await listProjects(organization, headers, token);
+    const projects = typeof maxProjects === 'number' ? allProjects.slice(0, Math.max(1, maxProjects)) : allProjects;
 
     const perProject = await runPool(projects, 5, async (p) => {
         try {
@@ -418,12 +480,14 @@ export async function searchPullRequestsAcrossProjects(
     const candidates = perProject.flat();
     const cutoff = Date.now() - maxAgeDays * 24 * 60 * 60 * 1000;
 
+    const tokenWeights = computeTokenWeights(queryTokens, candidates);
+
     const hits: AdoPullRequestSearchHit[] = [];
     for (const pr of candidates) {
         const created = pr.creationDate ? Date.parse(pr.creationDate) : NaN;
         if (Number.isFinite(created) && created < cutoff) continue;
 
-        const { score, highlights } = computeScore(query, pr);
+        const { score, highlights } = computeScore(queryTokens, pr, tokenWeights);
         if (score > 0) {
             hits.push({ pr, score, highlights });
         }
