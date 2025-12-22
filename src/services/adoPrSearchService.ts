@@ -508,15 +508,35 @@ export async function searchPullRequestsAcrossProjects(
     const projects = typeof maxProjects === 'number' ? allProjects.slice(0, Math.max(1, maxProjects)) : allProjects;
     const orgProjectPairs = projects.map(p => ({ org: seedOrg, project: p.name }));
 
-    const perProject = await runPool(orgProjectPairs, 5, async (p) => {
+    // Strategy:
+    // 1) If we have a meaningful searchText, do a cheap global sweep across ALL projects using searchText.
+    //    This is high-recall for distinctive terms and avoids paging huge projects.
+    // 2) If that yields too few candidates (e.g., searchText unsupported), fall back to broader listing.
+    const hasSearchText = Boolean(searchText && searchText.trim());
+    const sweepLimit = Math.max(50, Math.min(150, perProjectPrLimit));
+
+    const sweep = await runPool(orgProjectPairs, 8, async (p) => {
+        if (!hasSearchText) return [] as AdoPullRequestRef[];
         try {
-            return await listProjectPullRequests(p.org, p.project, headers, token, perProjectPrLimit, searchText);
+            return await listProjectPullRequests(p.org, p.project, headers, token, sweepLimit, searchText);
         } catch {
             return [] as AdoPullRequestRef[];
         }
     });
 
-    const candidates = perProject.flat();
+    let candidates = sweep.flat();
+
+    if (!candidates.length) {
+        // Fallback: broad listing (still bounded) if searchText isn't supported/returns nothing.
+        const broad = await runPool(orgProjectPairs, 5, async (p) => {
+            try {
+                return await listProjectPullRequests(p.org, p.project, headers, token, perProjectPrLimit, undefined);
+            } catch {
+                return [] as AdoPullRequestRef[];
+            }
+        });
+        candidates = broad.flat();
+    }
     const cutoff = Date.now() - maxAgeDays * 24 * 60 * 60 * 1000;
 
     const tokenWeights = computeTokenWeights(queryTokens, candidates);
