@@ -119,16 +119,13 @@ export class DGrepSetupWizard {
         await config.update('dgrep.authMode', authMode.value, targetPick.target);
 
         if (authMode.value === 'sso' || authMode.value === 'auto') {
-            const currentScopes = config.get<string[]>('dgrep.ssoScopes', []) || [];
-
             const probe = await vscode.window.showInformationMessage(
-                'Optional: try to detect DGrep AAD resource/scope from the endpoint (best-effort).',
+                'Optional: try to detect DGrep AAD resource/scope from the endpoint (best-effort). If you skip, Micy will try to auto-detect scopes when you run /logs.',
                 { modal: false },
                 'Detect Now',
                 'Skip'
             );
 
-            let suggestedScopes: string[] = [];
             if (probe === 'Detect Now') {
                 const info = await vscode.window.withProgress({
                     location: vscode.ProgressLocation.Notification,
@@ -145,7 +142,6 @@ export class DGrepSetupWizard {
                     if (info.resourceId) details.push(`resource_id: ${info.resourceId}`);
                     if (info.suggestedScopes?.length) details.push(`suggestedScopes: ${info.suggestedScopes.join(' ')}`);
 
-                    suggestedScopes = info.suggestedScopes ?? [];
                     vscode.window.showInformationMessage(
                         `DGrep auth challenge detected. ${details.join(' | ')}`
                     );
@@ -156,39 +152,8 @@ export class DGrepSetupWizard {
                 }
             }
 
-            const scopesRaw = await vscode.window.showInputBox({
-                title: 'DGrep SSO scope(s)',
-                prompt: 'Enter DGrep AAD scope(s) (space or comma separated). This is environment-specific (ask your monitoring/SRE team).',
-                placeHolder: 'api://<app-id>/.default',
-                value: (currentScopes.length ? currentScopes : suggestedScopes).join(' '),
-                ignoreFocusOut: true
-            });
-            if (scopesRaw === undefined) return false;
-
-            const scopes = scopesRaw
-                .split(/[\s,]+/g)
-                .map(s => s.trim())
-                .filter(Boolean);
-
-            await config.update('dgrep.ssoScopes', scopes, targetPick.target);
-
-            if (authMode.value === 'sso' && scopes.length) {
-                const trySignIn = await vscode.window.showInformationMessage(
-                    'Try Microsoft SSO sign-in now to validate scopes?',
-                    { modal: false },
-                    'Sign in',
-                    'Skip'
-                );
-                if (trySignIn === 'Sign in') {
-                    try {
-                        await vscode.authentication.getSession('microsoft', scopes, { createIfNone: true });
-                        vscode.window.showInformationMessage('Microsoft SSO token acquired successfully.');
-                    } catch (e) {
-                        const msg = e instanceof Error ? e.message : String(e);
-                        vscode.window.showWarningMessage(`Could not acquire token via SSO yet: ${msg}`);
-                    }
-                }
-            }
+            // Do not force scope entry. DGrep SSO will attempt to auto-detect scopes at runtime.
+            // Users can still set `micy.dgrep.ssoScopes` manually if their environment doesn't expose enough info.
         }
 
         if (authMode.value === 'secret') {

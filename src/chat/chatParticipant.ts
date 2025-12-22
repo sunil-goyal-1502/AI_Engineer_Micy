@@ -8,6 +8,7 @@ import { createS360Orchestrator, S360Orchestrator, S360ActionItem } from '../age
 import { getReviewGuidelinesService, ReviewGuidelinesService, ReviewGuidelines } from '../services/reviewGuidelinesService';
 import { planDGrepQueryFromNaturalLanguage } from '../services/dgrepNlPlanner';
 import { runDGrepQueryRowSet, getDGrepConfig, hasDGrepAccessToken, getDGrepAuthSettings } from '../services/dgrepService';
+import { createEcsService, EcsService } from '../services/ecsService';
 import { 
     createAgentSystem, 
     AgentSystem, 
@@ -281,6 +282,7 @@ export class MicyChatParticipant implements vscode.Disposable {
     private agentSystem: AgentSystem | null = null;
     private skOrchestrator: SKOrchestrator | null = null;
     private reviewGuidelinesService: ReviewGuidelinesService | null = null;
+    private ecsService: EcsService | null = null;
 
     constructor(
         context: vscode.ExtensionContext,
@@ -381,6 +383,13 @@ export class MicyChatParticipant implements vscode.Disposable {
             this.reviewGuidelinesService = getReviewGuidelinesService(workspaceFolder);
         }
         return this.reviewGuidelinesService;
+    }
+
+    private getEcsService(): EcsService {
+        if (!this.ecsService) {
+            this.ecsService = createEcsService(this.context);
+        }
+        return this.ecsService;
     }
 
     /**
@@ -1342,6 +1351,8 @@ ${mermaidCode}
                     return await this.handleS360Command(request, stream, token);
                 case 'logs':
                     return await this.handleLogsCommand(request, stream, token);
+                case 'ecs':
+                    return await this.handleEcsCommand(request, stream, token);
                 case 'build_code_review_guidelines':
                     return await this.handleBuildGuidelinesCommand(request, stream, token);
                 default:
@@ -7302,6 +7313,195 @@ Respond with ONLY the JSON object:`;
         } catch (error) {
             const errorMsg = error instanceof Error ? error.message : String(error);
             stream.markdown(`\n❌ **Error**: ${errorMsg}\n`);
+            return { errorDetails: { message: errorMsg } };
+        }
+    }
+
+    /**
+     * Handle /ecs command - Fetch ECS configuration via @1js/ecs-client
+     */
+    private async handleEcsCommand(
+        request: vscode.ChatRequest,
+        stream: vscode.ChatResponseStream,
+        token: vscode.CancellationToken
+    ): Promise<vscode.ChatResult> {
+        const args = request.prompt.trim();
+        if (!args) {
+            stream.markdown('⚠️ **Usage**: `/ecs fetch`\n\n');
+            stream.markdown('Configure the following settings first:\n');
+            stream.markdown('- `micy.ecs.domain` (URL, e.g. https://ecs.office.com)\n');
+            stream.markdown('- `micy.ecs.agents` (array of strings)\n\n');
+            stream.button({
+                title: 'Run ECS Setup',
+                command: 'micy.setupEcs'
+            });
+            stream.button({
+                title: 'Open Micy Settings',
+                command: 'micy.configure'
+            });
+            return {};
+        }
+
+        const [subcommand] = args.split(/\s+/);
+        if (subcommand !== 'fetch') {
+            stream.markdown(`❌ Unknown /ecs subcommand: ${subcommand}. Usage: \`/ecs fetch\`\n`);
+            return {};
+        }
+
+        if (token.isCancellationRequested) {
+            return {};
+        }
+
+        stream.markdown('## ECS\n\n');
+
+        const cfg = vscode.workspace.getConfiguration('micy');
+        const effectiveDomain = String(cfg.get('ecs.domain', '') || '').trim();
+        const agentsValue = cfg.get<unknown>('ecs.agents', []);
+        const effectiveAgents = Array.isArray(agentsValue)
+            ? agentsValue.map(v => String(v).trim()).filter(Boolean)
+            : [];
+
+        stream.markdown(`**Configured domain:** ${effectiveDomain || '(not set)'}\n\n`);
+        stream.markdown(`**Configured agents:** ${effectiveAgents.length ? effectiveAgents.join(', ') : '(not set)'}\n\n`);
+
+        if (!effectiveAgents.length) {
+            const inspected = cfg.inspect<unknown>('ecs.agents');
+            const scopeHint: string[] = [];
+            if (inspected?.globalValue !== undefined) scopeHint.push('User');
+            if (inspected?.workspaceValue !== undefined) scopeHint.push('Workspace');
+            if (inspected?.workspaceFolderValue !== undefined) scopeHint.push('WorkspaceFolder');
+
+            stream.markdown('ECS agents are not set in the effective configuration. This is often caused by a Workspace setting overriding User settings.\n\n');
+            if (scopeHint.length) {
+                stream.markdown(`**Scopes with a value present:** ${scopeHint.join(', ')}\n\n`);
+            }
+
+            stream.button({
+                title: 'Run ECS Setup',
+                command: 'micy.setupEcs'
+            });
+            stream.button({
+                title: 'Open Micy Settings',
+                command: 'micy.configure'
+            });
+            return {};
+        }
+
+        stream.progress('Fetching ECS configuration...');
+
+        try {
+            const ecs = this.getEcsService();
+            const result = await ecs.fetchConfiguration();
+
+            stream.markdown(`**Request status:** ${String(result.requestStatus)}\n\n`);
+
+            const errorMessage = result.errorMessage || '';
+            const isTransformFailed = Number(result.requestStatus) === 5;
+            const looksLikeAadHtmlRedirect =
+                /login\.microsoftonline\.com\/.+\/oauth2\/v2\.0\/authorize/i.test(errorMessage) ||
+                /content-type\s*:?\s*text\/html/i.test(errorMessage) ||
+                /Unexpected token\s*['"]?<['"]?/i.test(errorMessage) ||
+                /<!doctype\s+html|<html/i.test(errorMessage);
+
+            const extractAadScopesFromAuthorizeUrl = (text: string): string[] | undefined => {
+                // Try to find a full authorize URL and parse its `scope` parameter.
+                const match = text.match(/https?:\/\/login\.microsoftonline\.com\/[^\s"']+/i);
+                if (!match?.[0]) return undefined;
+                try {
+                    const u = new URL(match[0]);
+                    const rawScope = u.searchParams.get('scope');
+                    if (!rawScope) return undefined;
+                    return rawScope
+                        .split(/[\s+]/g)
+                        .map(s => s.trim())
+                        .filter(Boolean);
+                } catch {
+                    return undefined;
+                }
+            };
+
+            if (isTransformFailed && looksLikeAadHtmlRedirect) {
+                stream.markdown('**Error:** ECS returned an HTML login page (AAD redirect) instead of JSON. This usually means the ECS domain requires authentication and no valid `Authorization` header was sent, or the domain is not the right one for your scenario.\n\n');
+                stream.markdown('**Fix:** run **ECS Setup** and set `micy.ecs.authMode` to `sso`, `secret`, or `env` (and provide the needed token/header), and verify the domain is one of the known ECS domains (for example `https://ecs.office.com`).\n\n');
+
+                const scopes = extractAadScopesFromAuthorizeUrl(errorMessage);
+                if (scopes?.length) {
+                    stream.markdown(`**Detected AAD scope(s):** ${scopes.join(', ')}\n\n`);
+                    stream.markdown('You can paste these into `micy.ecs.ssoScopes` (comma-separated) during ECS Setup.\n\n');
+                } else {
+                    stream.markdown('No `scope=` parameter was detected in the redirect details. You’ll need the ECS AAD scope(s) from your service/environment documentation (often `api://<app-id>/.default`).\n\n');
+                }
+
+                stream.button({
+                    title: 'Run ECS Setup',
+                    command: 'micy.setupEcs'
+                });
+                stream.button({
+                    title: 'Open Micy Settings',
+                    command: 'micy.configure'
+                });
+                return {
+                    metadata: {
+                        command: 'ecs',
+                        subcommand: 'fetch',
+                        status: 'auth_redirect_detected'
+                    }
+                };
+            }
+
+            if (result.errorMessage) {
+                stream.markdown(`**Error:** ${result.errorMessage}\n\n`);
+            }
+
+            const etag = result.headers?.ETag;
+            if (etag) {
+                stream.markdown(`**ETag:** ${etag}\n\n`);
+            }
+
+            if (result.ecsConfiguration) {
+                const configKeys = Object.keys(result.ecsConfiguration as Record<string, unknown>);
+                stream.markdown(`**Config keys:** ${configKeys.length}\n\n`);
+                if (configKeys.length) {
+                    stream.markdown(`**Key names:** ${configKeys.sort().join(', ')}\n\n`);
+                }
+
+                stream.button({
+                    title: 'Open ECS Config (HTML)',
+                    command: 'micy.ecs.showConfigHtml'
+                });
+
+                try {
+                    const pretty = JSON.stringify(result.ecsConfiguration, null, 2);
+                    const maxChars = 4000;
+                    const preview = pretty.length > maxChars
+                        ? `${pretty.slice(0, maxChars)}\n\n... (truncated; ${pretty.length - maxChars} more chars)`
+                        : pretty;
+                    stream.markdown('**Config preview:**\n\n');
+                    stream.markdown(`\n\n\u0060\u0060\u0060json\n${preview}\n\u0060\u0060\u0060\n\n`);
+                } catch {
+                    // If the payload contains non-serializable values, skip preview.
+                }
+            } else {
+                stream.markdown('No configuration payload returned.\n\n');
+            }
+
+            return {
+                metadata: {
+                    command: 'ecs',
+                    subcommand: 'fetch'
+                }
+            };
+        } catch (error) {
+            const errorMsg = error instanceof Error ? error.message : String(error);
+            stream.markdown(`\n❌ **ECS fetch failed**: ${errorMsg}\n\n`);
+            stream.button({
+                title: 'Run ECS Setup',
+                command: 'micy.setupEcs'
+            });
+            stream.button({
+                title: 'Open Micy Settings',
+                command: 'micy.configure'
+            });
             return { errorDetails: { message: errorMsg } };
         }
     }

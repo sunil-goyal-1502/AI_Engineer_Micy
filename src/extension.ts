@@ -7,6 +7,9 @@ import { TodoTreeProvider } from './views/todoTreeProvider';
 import { PythonBridge } from './bridge/pythonBridge';
 import { SetupWizard } from './setup/setupWizard';
 import { DGrepSetupWizard } from './setup/dgrepSetupWizard';
+import { EcsSetupWizard } from './setup/ecsSetupWizard';
+import { createEcsService } from './services/ecsService';
+import { openEcsConfigWebview } from './views/ecsConfigWebview';
 import { registerAllAgentTools } from './tools/registerTools';
 import { setSecretStorage } from './services/secretStorage';
 
@@ -132,6 +135,18 @@ export async function activate(context: vscode.ExtensionContext) {
         }),
         vscode.commands.registerCommand('micy.setupDGrep', async () => {
             await DGrepSetupWizard.run('DGrep Setup');
+        }),
+        vscode.commands.registerCommand('micy.setupEcs', async () => {
+            await EcsSetupWizard.run('ECS Setup');
+        }),
+        vscode.commands.registerCommand('micy.ecs.showConfigHtml', async () => {
+            const ecs = createEcsService(context);
+            const snapshot = ecs.getLastFetchSnapshot();
+            if (!snapshot) {
+                vscode.window.showWarningMessage('No ECS config has been fetched yet. Run /ecs fetch first.');
+                return;
+            }
+            openEcsConfigWebview(context, snapshot);
         }),
         vscode.commands.registerCommand('micy.testConnection', async () => {
             await SetupWizard.testConnection();

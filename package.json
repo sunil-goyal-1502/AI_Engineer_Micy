@@ -19,7 +19,8 @@
   ],
   "icon": "resources/icon.png",
   "activationEvents": [
-    "onStartupFinished"
+    "onStartupFinished",
+    "onChatParticipant:micy.aiEngineer"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -59,7 +60,11 @@
               "description": "Optional: New version being applied"
             }
           },
-          "required": ["filePath", "oldText", "newText"]
+          "required": [
+            "filePath",
+            "oldText",
+            "newText"
+          ]
         }
       },
       {
@@ -78,7 +83,10 @@
             },
             "mode": {
               "type": "string",
-              "enum": ["replace", "lineRange"],
+              "enum": [
+                "replace",
+                "lineRange"
+              ],
               "description": "Edit mode"
             },
             "description": {
@@ -114,7 +122,11 @@
               "description": "Optional: New version being applied"
             }
           },
-          "required": ["filePath", "mode", "description"]
+          "required": [
+            "filePath",
+            "mode",
+            "description"
+          ]
         }
       },
       {
@@ -148,7 +160,10 @@
               "description": "Timeout in milliseconds"
             }
           },
-          "required": ["command", "description"]
+          "required": [
+            "command",
+            "description"
+          ]
         }
       },
       {
@@ -163,7 +178,15 @@
           "properties": {
             "actionType": {
               "type": "string",
-              "enum": ["file-read", "api-call", "git-operation", "install", "delete", "deploy", "custom"],
+              "enum": [
+                "file-read",
+                "api-call",
+                "git-operation",
+                "install",
+                "delete",
+                "deploy",
+                "custom"
+              ],
               "description": "Type of action being confirmed"
             },
             "title": {
@@ -183,7 +206,12 @@
               "description": "Data to pass to the action executor"
             }
           },
-          "required": ["actionType", "title", "description", "actionData"]
+          "required": [
+            "actionType",
+            "title",
+            "description",
+            "actionData"
+          ]
         }
       },
       {
@@ -202,7 +230,11 @@
             },
             "status": {
               "type": "string",
-              "enum": ["success", "partial", "failed"],
+              "enum": [
+                "success",
+                "partial",
+                "failed"
+              ],
               "description": "Status of the work"
             },
             "summary": {
@@ -211,7 +243,9 @@
             },
             "filesModified": {
               "type": "array",
-              "items": { "type": "string" },
+              "items": {
+                "type": "string"
+              },
               "description": "List of modified files"
             },
             "errorMessage": {
@@ -219,7 +253,12 @@
               "description": "Optional error details if not success"
             }
           },
-          "required": ["handoffId", "status", "summary", "filesModified"]
+          "required": [
+            "handoffId",
+            "status",
+            "summary",
+            "filesModified"
+          ]
         }
       },
       {
@@ -253,7 +292,11 @@
               "description": "Optional maximum number of rows to return (default 2000)"
             }
           },
-          "required": ["startTimeUtc", "endTimeUtc", "query"]
+          "required": [
+            "startTimeUtc",
+            "endTimeUtc",
+            "query"
+          ]
         }
       }
     ],
@@ -306,6 +349,10 @@
             "description": "Query logs using natural language (DGrep). Usage: /logs <what you want to find>"
           },
           {
+            "name": "ecs",
+            "description": "Fetch ECS configuration via SDK. Usage: /ecs fetch"
+          },
+          {
             "name": "build_code_review_guidelines",
             "description": "Build code review guidelines from your PR history. Usage: /build_code_review_guidelines [--prs=N]"
           }
@@ -344,6 +391,14 @@
       {
         "command": "micy.openPRReviewView",
         "title": "Micy: Open PR Review (Diff View)"
+      },
+      {
+        "command": "micy.setupEcs",
+        "title": "Micy: Setup ECS"
+      },
+      {
+        "command": "micy.ecs.showConfigHtml",
+        "title": "Micy: Show ECS Config (HTML)"
       },
       {
         "command": "micy.postReviewComments",
@@ -418,7 +473,12 @@
         "micy.dgrep.authMode": {
           "type": "string",
           "default": "auto",
-          "enum": ["auto", "sso", "secret", "env"],
+          "enum": [
+            "auto",
+            "sso",
+            "secret",
+            "env"
+          ],
           "description": "How DGrep access token is acquired: auto (secret/env/SSO), SSO (Microsoft), SecretStorage, or env var"
         },
         "micy.dgrep.ssoScopes": {
@@ -428,18 +488,62 @@
             "type": "string"
           },
           "description": "Microsoft SSO scopes to request for DGrep access token (environment-specific). Example: api://<app-id>/.default"
+        },
+
+        "micy.ecs.domain": {
+          "type": "string",
+          "default": "",
+          "description": "ECS domain URL (e.g. https://ecs.office.com)"
+        },
+        "micy.ecs.client": {
+          "type": "string",
+          "default": "micy-vscode",
+          "description": "ECS client name"
+        },
+        "micy.ecs.agents": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "description": "ECS agents to request (service-specific)"
+        },
+        "micy.ecs.authMode": {
+          "type": "string",
+          "default": "auto",
+          "enum": [
+            "auto",
+            "sso",
+            "none",
+            "secret",
+            "env"
+          ],
+          "description": "How ECS Authorization header is provided: auto (secret/env/SSO), SSO (Microsoft), none, SecretStorage, or env var (MICY_ECS_ACCESS_TOKEN)"
+        },
+        "micy.ecs.ssoScopes": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "description": "Microsoft SSO scopes to request for ECS access token (environment-specific). Example: api://<app-id>/.default"
         }
       }
     }
   },
   "scripts": {
     "vscode:prepublish": "npm run compile",
-    "compile": "tsc -p ./",
-    "watch": "tsc -watch -p ./",
+    "compile": "npm run typecheck && npm run bundle",
+    "typecheck": "tsc -p ./ --noEmit",
+    "bundle": "node ./build/esbuild.mjs",
+    "watch": "node ./build/esbuild.mjs --watch",
     "pretest": "npm run compile && npm run lint",
     "lint": "eslint src",
     "test": "vscode-test",
-    "setup-python": "pip install -r python/requirements.txt"
+    "setup-python": "pip install -r python/requirements.txt",
+    "auth:artifacts": "artifacts-npm-credprovider",
+    "install:internal": "artifacts-npm-credprovider && npm install",
+    "install:1js": "artifacts-npm-credprovider && npm install"
   },
   "devDependencies": {
     "@types/mocha": "^10.0.9",
@@ -449,10 +553,12 @@
     "@typescript-eslint/parser": "^8.10.0",
     "@vscode/test-cli": "^0.0.10",
     "@vscode/test-electron": "^2.4.1",
+    "esbuild": "^0.25.0",
     "eslint": "^9.13.0",
     "typescript": "^5.6.3"
   },
   "dependencies": {
+    "@1js/ecs-client": "^2.5.60",
     "@azure/identity": "^4.13.0",
     "axios": "^1.6.0",
     "azure-kusto-data": "^7.0.3",

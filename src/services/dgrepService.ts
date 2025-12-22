@@ -2,6 +2,7 @@ import * as cp from 'child_process';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { getSecret } from './secretStorage';
+import { probeDGrepAuthChallenge } from './dgrepAuthProbe';
 
 const DGREP_TOKEN_SECRET_KEY = 'micy.dgrep.accessToken';
 type DGrepAuthMode = 'auto' | 'sso' | 'secret' | 'env';
@@ -95,15 +96,29 @@ function tryGetTokenFromEnv(): string | undefined {
 
 async function tryGetTokenFromSso(createIfNone: boolean): Promise<string | undefined> {
     const { ssoScopes } = getDGrepAuthConfig();
-    if (!ssoScopes.length) {
+
+    let effectiveScopes = ssoScopes;
+    if (!effectiveScopes.length) {
+        // Silent scopes discovery: best-effort probe of the DGrep endpoint challenge.
+        try {
+            const cfg = getDGrepConfig();
+            const cts = new vscode.CancellationTokenSource();
+            try {
+                const info = await probeDGrepAuthChallenge(cfg.endpoint, cts.token);
+                effectiveScopes = (info.suggestedScopes ?? []).map(s => s.trim()).filter(Boolean);
+            } finally {
+                cts.dispose();
+            }
+        } catch {
+            // Ignore and fall back to undefined.
+        }
+    }
+
+    if (!effectiveScopes.length) {
         return undefined;
     }
 
-    const session = await vscode.authentication.getSession(
-        'microsoft',
-        ssoScopes,
-        { createIfNone }
-    );
+    const session = await vscode.authentication.getSession('microsoft', effectiveScopes, { createIfNone });
     const token = session?.accessToken?.trim();
     return token || undefined;
 }
@@ -143,11 +158,11 @@ async function resolveDGrepAccessTokenInteractive(): Promise<string> {
     }
 
     if (authMode === 'sso') {
-        if (!ssoScopes.length) {
-            throw new Error('DGrep SSO is enabled but `micy.dgrep.ssoScopes` is empty. Run `micy.setupDGrep` and provide the DGrep AAD scope(s).');
-        }
         const t = await tryGetTokenFromSso(true);
         if (t) return t;
+        if (!ssoScopes.length) {
+            throw new Error('Failed to acquire DGrep token via Microsoft SSO and scopes could not be auto-detected from the DGrep endpoint. If needed, set `micy.dgrep.ssoScopes` or run `micy.setupDGrep` and choose "Detect Now".');
+        }
         throw new Error('Failed to acquire DGrep token via Microsoft SSO.');
     }
 
@@ -157,12 +172,12 @@ async function resolveDGrepAccessTokenInteractive(): Promise<string> {
     const env = tryGetTokenFromEnv();
     if (env) return env;
 
-    if (!ssoScopes.length) {
-        throw new Error('Missing DGrep access token. Configure Microsoft SSO scopes via `micy.setupDGrep`, or set env var `MICY_DGREP_ACCESS_TOKEN`.');
-    }
-
     const sso = await tryGetTokenFromSso(true);
     if (sso) return sso;
+
+    if (!ssoScopes.length) {
+        throw new Error('Missing DGrep access token. Microsoft SSO is enabled but scopes are not configured and could not be auto-detected. Set `micy.dgrep.ssoScopes`, or store a token in SecretStorage, or set env var `MICY_DGREP_ACCESS_TOKEN`.');
+    }
 
     throw new Error('Missing DGrep access token. Configure SSO via `micy.setupDGrep`, store a token in SecretStorage, or set env var `MICY_DGREP_ACCESS_TOKEN`.');
 }
