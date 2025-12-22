@@ -135,6 +135,14 @@ let lastMermaidDiagram: string | null = null;
 // Global storage for the last architecture diagram
 let lastArchitectureDiagram: string | null = null;
 
+function normalizeAdoRepoPath(input: string): string {
+    const trimmed = (input || '').trim();
+    if (!trimmed) return '';
+    const withSlashes = trimmed.replace(/\\/g, '/');
+    // ADO threadContext.filePath typically starts with '/', but normalize just in case.
+    return withSlashes.startsWith('/') ? withSlashes : `/${withSlashes}`;
+}
+
 /**
  * Helper function to get authorization headers for ADO API calls
  * Supports both Microsoft SSO and PAT authentication
@@ -1878,6 +1886,13 @@ ${mermaidCode}
             .filter(c => (c.status || '').toLowerCase() !== 'closed')
             .filter(c => (c.content || '').trim().length > 0);
 
+        // Normalize file paths from ADO thread context for consistent lookups
+        for (const c of actionable) {
+            if (c.filePath) {
+                c.filePath = normalizeAdoRepoPath(c.filePath);
+            }
+        }
+
         stream.markdown(`### PR #${prData.prId}: ${prData.title || ''}\n\n`);
         stream.markdown(`**Branch:** ${prData.sourceBranch || ''} → ${prData.targetBranch || ''}\n\n`);
         stream.markdown(`**Active review comments found:** ${actionable.length}\n\n`);
@@ -1891,10 +1906,26 @@ ${mermaidCode}
         stream.progress('Fetching file contents for commented files...');
         const uniqueFilePaths = Array.from(new Set(actionable.map(c => c.filePath).filter(Boolean) as string[]));
         const fileContents = new Map<string, string>();
+
+        // Prefer reusing contents already fetched by fetchPRData (PR iteration -> blob)
+        // This usually covers commented files and avoids ADO Items API edge cases.
+        for (const f of (prData.files || [])) {
+            const normalized = normalizeAdoRepoPath(f.path);
+            if (f.content && f.content.trim().length > 0) {
+                fileContents.set(normalized, f.content);
+            }
+        }
+
         for (const filePath of uniqueFilePaths) {
             if (token.isCancellationRequested) {
                 return {};
             }
+
+            // Skip if we already have content for this file
+            if (fileContents.has(filePath)) {
+                continue;
+            }
+
             const content = await this.getFileContentForPR(
                 prData.organization,
                 prData.project,
@@ -1902,7 +1933,7 @@ ${mermaidCode}
                 filePath,
                 prData.sourceRefNameFull || `refs/heads/${prData.sourceBranch}`
             );
-            if (content) {
+            if (content && content.trim().length > 0) {
                 fileContents.set(filePath, content);
             }
         }
@@ -2041,6 +2072,43 @@ ${mermaidCode}
         }
 
         stream.markdown('\n');
+
+        // Show concrete suggested edits (old/new) so the user can review before applying/creating PR
+        const fixEdits = edits;
+        if (fixEdits.length > 0) {
+            const MAX_EDITS_TO_RENDER = 20;
+            const MAX_SNIPPET_CHARS = 1200;
+
+            stream.markdown('---\n\n');
+            stream.markdown('### Proposed code changes\n\n');
+            stream.markdown(`Showing ${Math.min(fixEdits.length, MAX_EDITS_TO_RENDER)} of ${fixEdits.length} edit(s).\n\n`);
+
+            for (const e of fixEdits.slice(0, MAX_EDITS_TO_RENDER)) {
+                stream.markdown(`**File:** \`${e.filePath}\`\n\n`);
+                stream.markdown(`**Change:** ${e.description}\n\n`);
+
+                const oldSnippet = (e.oldText || '').length > MAX_SNIPPET_CHARS
+                    ? (e.oldText.substring(0, MAX_SNIPPET_CHARS) + '\n... (truncated)')
+                    : (e.oldText || '');
+                const newSnippet = (e.newText || '').length > MAX_SNIPPET_CHARS
+                    ? (e.newText.substring(0, MAX_SNIPPET_CHARS) + '\n... (truncated)')
+                    : (e.newText || '');
+
+                stream.markdown('**Suggested in Code Review:**\n');
+                stream.markdown('```\n');
+                stream.markdown(`${oldSnippet}\n`);
+                stream.markdown('```\n\n');
+
+                stream.markdown('**Suggested by Micy:**\n');
+                stream.markdown('```\n');
+                stream.markdown(`${newSnippet}\n`);
+                stream.markdown('```\n\n');
+            }
+
+            if (fixEdits.length > MAX_EDITS_TO_RENDER) {
+                stream.markdown(`⚠️ ${fixEdits.length - MAX_EDITS_TO_RENDER} more edit(s) not shown to keep output readable.\n\n`);
+            }
+        }
 
         stream.button({
             title: `✨ Apply ${edits.length} fix edit(s) locally`,
@@ -2185,12 +2253,13 @@ ${JSON.stringify(commentsPayload, null, 2)}
         repoPath: string,
         versionRef: string
     ): Promise<string> {
+        const normalizedRepoPath = normalizeAdoRepoPath(repoPath);
         // Prefer local workspace file content when possible
         const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
         if (workspaceFolder) {
             try {
                 const path = require('path');
-                const normalized = repoPath.startsWith('/') ? repoPath.substring(1) : repoPath;
+                const normalized = normalizedRepoPath.startsWith('/') ? normalizedRepoPath.substring(1) : normalizedRepoPath;
                 const localPath = path.join(workspaceFolder, normalized);
                 const uri = vscode.Uri.file(localPath);
                 const bytes = await vscode.workspace.fs.readFile(uri);
@@ -2207,7 +2276,7 @@ ${JSON.stringify(commentsPayload, null, 2)}
                 return '';
             }
 
-            const encodedPath = encodeURIComponent(repoPath);
+            const encodedPath = encodeURIComponent(normalizedRepoPath);
             const ref = versionRef.startsWith('refs/heads/') ? versionRef.replace('refs/heads/', '') : versionRef;
 
             // NOTE:
