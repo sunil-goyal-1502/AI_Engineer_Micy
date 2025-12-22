@@ -9,6 +9,13 @@ import { getReviewGuidelinesService, ReviewGuidelinesService, ReviewGuidelines }
 import { planDGrepQueryFromNaturalLanguage } from '../services/dgrepNlPlanner';
 import { runDGrepQueryRowSet, getDGrepConfig, hasDGrepAccessToken, getDGrepAuthSettings } from '../services/dgrepService';
 import { createEcsService, EcsService } from '../services/ecsService';
+import {
+    getPullRequestChangedFiles,
+    getPullRequestSourceCommitId,
+    getRepositoryItemContent,
+    searchPullRequestsAcrossProjects,
+    type AdoPullRequestSearchHit
+} from '../services/adoPrSearchService';
 import { 
     createAgentSystem, 
     AgentSystem, 
@@ -1353,6 +1360,8 @@ ${mermaidCode}
                     return await this.handleLogsCommand(request, stream, token);
                 case 'ecs':
                     return await this.handleEcsCommand(request, stream, token);
+                case 'prs':
+                    return await this.handlePrsCommand(request, stream, token);
                 case 'build_code_review_guidelines':
                     return await this.handleBuildGuidelinesCommand(request, stream, token);
                 default:
@@ -1362,6 +1371,157 @@ ${mermaidCode}
             stream.markdown(`❌ **Error**: ${error instanceof Error ? error.message : 'Unknown error occurred'}`);
             return { errorDetails: { message: String(error) } };
         }
+    }
+
+    /**
+     * Handle /prs command - Search pull requests across accessible ADO projects and summarize implementation approach.
+     */
+    private async handlePrsCommand(
+        request: vscode.ChatRequest,
+        stream: vscode.ChatResponseStream,
+        token: vscode.CancellationToken
+    ): Promise<vscode.ChatResult> {
+        const query = request.prompt.trim();
+        if (!query) {
+            stream.markdown('⚠️ Please provide a PR search query. Usage: `/prs <query>`\n');
+            stream.markdown('Example: `/prs add SSO scopes auto-detection`\n');
+            return {};
+        }
+
+        if (!SetupWizard.isConfigured()) {
+            stream.markdown('⚠️ **Azure DevOps not configured**\n\nRun `/setup` first to configure your ADO organization and sign in.\n');
+            stream.button({ title: 'Run Setup', command: 'micy.setup' });
+            return {};
+        }
+
+        const headers = await getADOAuthHeaders();
+        if (!headers) {
+            stream.markdown('❌ Failed to get ADO auth header. Please run `/setup` and sign in.\n');
+            stream.button({ title: 'Run Setup', command: 'micy.setup' });
+            return {};
+        }
+
+        const organization = SetupWizard.getConfig().organization;
+        if (!organization) {
+            stream.markdown('❌ Missing ADO organization. Please run `/setup`.\n');
+            stream.button({ title: 'Run Setup', command: 'micy.setup' });
+            return {};
+        }
+
+        stream.markdown(`## PR Search\n\n**Query:** ${query}\n\n`);
+        stream.progress('Scanning accessible projects for matching PRs...');
+
+        let hits: AdoPullRequestSearchHit[] = [];
+        try {
+            hits = await searchPullRequestsAcrossProjects(
+                organization,
+                headers,
+                query,
+                token,
+                { maxResults: 8, perProjectPrLimit: 100, maxAgeDays: 180 }
+            );
+        } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e);
+            stream.markdown(`❌ Failed to search PRs: ${msg}\n`);
+            return {};
+        }
+
+        if (!hits.length) {
+            stream.markdown('No matching PRs found in your accessible projects (within the recent window).\n');
+            stream.markdown('Tip: try fewer keywords or a distinctive term from the PR title.\n');
+            return {};
+        }
+
+        stream.markdown('### Top Matches\n\n');
+        for (const hit of hits.slice(0, 5)) {
+            const pr = hit.pr;
+            const link = pr.webUrl ?? `${pr.organization}/${encodeURIComponent(pr.project)}/_git/${encodeURIComponent(pr.repoName)}/pullrequest/${pr.pullRequestId}`;
+            const author = pr.createdBy?.displayName ?? pr.createdBy?.uniqueName ?? 'unknown';
+            stream.markdown(`- [${pr.project}/${pr.repoName} #${pr.pullRequestId} — ${pr.title}](${link}) (score ${hit.score}, by ${author})\n`);
+        }
+
+        // Deep dive into the top few PRs to extract code/context.
+        const deepDive = hits.slice(0, 3);
+        stream.progress('Fetching changed files and building implementation summary...');
+
+        const prContexts: Array<{
+            pr: AdoPullRequestSearchHit['pr'];
+            changedFiles: string[];
+            snippets: Array<{ path: string; excerpt: string }>;
+        }> = [];
+
+        for (const hit of deepDive) {
+            const pr = hit.pr;
+            let changedFiles: string[] = [];
+            const snippets: Array<{ path: string; excerpt: string }> = [];
+
+            try {
+                const files = await getPullRequestChangedFiles(pr, headers, token);
+                changedFiles = files.map(f => f.path).slice(0, 25);
+
+                const commitId = await getPullRequestSourceCommitId(pr, headers, token);
+                if (commitId) {
+                    const snippetTargets = changedFiles
+                        .filter(p => /\.(ts|tsx|js|jsx|py|cs|java|kt|kts|md|json|yml|yaml)$/i.test(p))
+                        .slice(0, 8);
+
+                    for (const filePath of snippetTargets) {
+                        const content = await getRepositoryItemContent(pr, filePath, commitId, headers, token);
+                        if (!content) continue;
+                        const trimmed = content.length > 6000 ? content.slice(0, 6000) + '\n...<truncated>' : content;
+                        snippets.push({ path: filePath, excerpt: trimmed });
+                    }
+                }
+            } catch {
+                // Best-effort only.
+            }
+
+            prContexts.push({ pr, changedFiles, snippets });
+        }
+
+        const model = request.model ?? (await vscode.lm.selectChatModels({ vendor: 'copilot', family: 'gpt-4o' }))[0];
+        if (!model) {
+            stream.markdown('\n⚠️ No language model available to summarize implementation. Showing PR matches only.\n');
+            return {};
+        }
+
+        const summaryPromptParts: string[] = [];
+        summaryPromptParts.push('You are an experienced software engineer.');
+        summaryPromptParts.push('Given a user query and several Azure DevOps pull requests (with changed files and code excerpts), explain the likely implementation approach used in those PRs.');
+        summaryPromptParts.push('Focus on architecture, key components touched, main steps, and patterns.');
+        summaryPromptParts.push('Output format:');
+        summaryPromptParts.push('1) A short high-level approach (5-8 bullets).');
+        summaryPromptParts.push('2) Then per PR: a 3-5 bullet summary of what was implemented and where.');
+        summaryPromptParts.push('Be concrete and reference file paths shown.');
+        summaryPromptParts.push('Do not invent details that are not present.');
+        summaryPromptParts.push('');
+        summaryPromptParts.push(`User query: ${query}`);
+        summaryPromptParts.push('');
+
+        for (const ctx of prContexts) {
+            const pr = ctx.pr;
+            summaryPromptParts.push(`PR: ${pr.project}/${pr.repoName} #${pr.pullRequestId}`);
+            summaryPromptParts.push(`Title: ${pr.title}`);
+            if (pr.description) summaryPromptParts.push(`Description: ${pr.description}`);
+            summaryPromptParts.push(`Changed files (sample): ${ctx.changedFiles.slice(0, 25).join(', ') || '(unknown)'}`);
+            for (const snip of ctx.snippets) {
+                summaryPromptParts.push(`\nFile: ${snip.path}\n\n${snip.excerpt}\n`);
+            }
+            summaryPromptParts.push('\n---\n');
+        }
+
+        const summaryPrompt = summaryPromptParts.join('\n');
+        const messages = [vscode.LanguageModelChatMessage.User(summaryPrompt)];
+
+        const resp = await model.sendRequest(messages, {}, token);
+        let text = '';
+        for await (const part of resp.text) {
+            text += part;
+        }
+
+        stream.markdown('\n### Implementation Approach (from PRs)\n\n');
+        stream.markdown(text + '\n');
+        return {};
     }
 
     private async handleBugCommand(

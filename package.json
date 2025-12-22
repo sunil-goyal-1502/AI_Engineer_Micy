@@ -349,6 +349,10 @@
             "description": "Query logs using natural language (DGrep). Usage: /logs <what you want to find>"
           },
           {
+            "name": "prs",
+            "description": "Search PRs across accessible ADO projects and summarize implementation. Usage: /prs <query>"
+          },
+          {
             "name": "ecs",
             "description": "Fetch ECS configuration via SDK. Usage: /ecs fetch"
           },
