@@ -22,7 +22,10 @@ const sharedOptions = {
     sourcesContent: false,
     logLevel: 'info',
     external: [
-        'vscode'
+        'vscode',
+        '@xenova/transformers',
+        'onnxruntime-web',
+        'onnxruntime-node'
     ]
 };
 

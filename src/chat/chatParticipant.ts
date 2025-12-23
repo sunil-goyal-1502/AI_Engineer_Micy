@@ -13,9 +13,14 @@ import {
     getPullRequestChangedFiles,
     getPullRequestSourceCommitId,
     getRepositoryItemContent,
-    searchPullRequestsAcrossProjects,
     type AdoPullRequestSearchHit
 } from '../services/adoPrSearchService';
+import {
+    buildPrSemanticIndex,
+    hasPrSemanticIndex,
+    getPrSemanticIndexSnapshot,
+    searchPrSemanticIndex
+} from '../services/prSemanticIndexService';
 import { 
     createAgentSystem, 
     AgentSystem, 
@@ -355,6 +360,58 @@ export class MicyChatParticipant implements vscode.Disposable {
         // Register command to trigger S360 analysis in chat
         context.subscriptions.push(
             vscode.commands.registerCommand('micy.s360Analyze', () => this.triggerS360Analysis())
+        );
+
+        // Build local semantic PR index (title/description embeddings) for offline semantic search.
+        context.subscriptions.push(
+            vscode.commands.registerCommand('micy.prs.buildSemanticIndex', async () => {
+                if (!SetupWizard.isConfigured()) {
+                    vscode.window.showWarningMessage('Micy: Azure DevOps not configured. Run /setup first.');
+                    return;
+                }
+                const headers = await getADOAuthHeaders();
+                const organization = SetupWizard.getConfig().organization;
+                if (!headers || !organization) {
+                    vscode.window.showWarningMessage('Micy: Missing ADO auth or organization. Run /setup.');
+                    return;
+                }
+
+                const cfg = vscode.workspace.getConfiguration('micy');
+                const perProjectPrLimit = Math.max(1, Number(cfg.get('prs.indexPerProjectLimit', 500)) || 500);
+                const maxAgeDays = Math.max(1, Number(cfg.get('prs.indexMaxAgeDays', 730)) || 730);
+                const maxTotal = Math.max(1, Number(cfg.get('prs.indexMaxTotal', 1000)) || 1000);
+
+                await vscode.window.withProgress({
+                    location: vscode.ProgressLocation.Notification,
+                    title: 'Micy: Building PR semantic index (first run downloads model)...',
+                    cancellable: true
+                }, async (progress, token) => {
+                    let lastPercent = 0;
+                    const result = await buildPrSemanticIndex(
+                        context,
+                        organization,
+                        headers,
+                        token,
+                        {
+                            perProjectPrLimit,
+                            maxAgeDays,
+                            maxTotal,
+                            onProgress: (u) => {
+                                if (token.isCancellationRequested) return;
+                                const pct = typeof u.percent === 'number' ? Math.max(0, Math.min(100, Math.round(u.percent))) : undefined;
+                                if (pct !== undefined) {
+                                    const inc = Math.max(0, pct - lastPercent);
+                                    lastPercent = pct;
+                                    progress.report({ increment: inc, message: u.message });
+                                } else {
+                                    progress.report({ message: u.message });
+                                }
+                            }
+                        }
+                    );
+                    vscode.window.showInformationMessage(`Micy: PR semantic index built (${result.prCount} PRs, model ${result.modelId}).`);
+                });
+            })
         );
         
         context.subscriptions.push(this.participant);
@@ -1362,6 +1419,10 @@ ${mermaidCode}
                     return await this.handleEcsCommand(request, stream, token);
                 case 'prs':
                     return await this.handlePrsCommand(request, stream, token);
+                case 'analyse_pr_implementation':
+                    return await this.handleAnalysePrImplementationCommand(request, stream, token);
+                case 'prs_index_check':
+                    return await this.handlePrsIndexCheckCommand(request, stream, token);
                 case 'build_code_review_guidelines':
                     return await this.handleBuildGuidelinesCommand(request, stream, token);
                 default:
@@ -1408,21 +1469,64 @@ ${mermaidCode}
             return {};
         }
 
-        stream.markdown(`## PR Search\n\n**Query:** ${query}\n\n`);
-        stream.progress('Scanning accessible projects for matching PRs...');
+        stream.markdown(`## PR Search (Semantic)\n\n**Query:** ${query}\n\n`);
+
+        // Index-only flow:
+        // - If index exists, search it.
+        // - If index doesn't exist, build it from ADO (once) then search it.
+        const hasIndex = await hasPrSemanticIndex(this.context).catch(() => false);
+        if (hasIndex) {
+            stream.markdown('**Semantic index:** ✅ available\n\n');
+            stream.button({ title: 'Rebuild PR Semantic Index', command: 'micy.prs.buildSemanticIndex' });
+            stream.markdown('\n');
+        } else {
+            stream.markdown('**Semantic index:** ❌ not built yet\n\n');
+            stream.progress('Building semantic PR index (first run downloads model)...');
+            try {
+                const cfg = vscode.workspace.getConfiguration('micy');
+                const perProjectPrLimit = Math.max(1, Number(cfg.get('prs.indexPerProjectLimit', 500)) || 500);
+                const maxAgeDays = Math.max(1, Number(cfg.get('prs.indexMaxAgeDays', 730)) || 730);
+                const maxTotal = Math.max(1, Number(cfg.get('prs.indexMaxTotal', 1000)) || 1000);
+
+                await buildPrSemanticIndex(
+                    this.context,
+                    organization,
+                    headers,
+                    token,
+                    {
+                        perProjectPrLimit,
+                        maxAgeDays,
+                        maxTotal,
+                        onProgress: (u) => {
+                            if (token.isCancellationRequested) return;
+                            if (typeof u.percent === 'number') {
+                                stream.progress(`${u.message}`);
+                            } else {
+                                stream.progress(u.message);
+                            }
+                        }
+                    }
+                );
+                stream.markdown('✅ Built semantic index.\n\n');
+                stream.button({ title: 'Rebuild PR Semantic Index', command: 'micy.prs.buildSemanticIndex' });
+                stream.markdown('\n');
+            } catch (e) {
+                const msg = e instanceof Error ? e.message : String(e);
+                stream.markdown(`❌ Failed to build semantic PR index: ${msg}\n`);
+                stream.button({ title: 'Try Build PR Semantic Index', command: 'micy.prs.buildSemanticIndex' });
+                return {};
+            }
+        }
+
+        stream.progress('Searching semantic index...');
 
         let hits: AdoPullRequestSearchHit[] = [];
         try {
-            hits = await searchPullRequestsAcrossProjects(
-                organization,
-                headers,
-                query,
-                token,
-                { maxResults: 12, perProjectPrLimit: 500, maxAgeDays: 730 }
-            );
+            const semanticHits = await searchPrSemanticIndex(this.context, query, token, { topK: 12 });
+            hits = semanticHits.map(h => ({ pr: h.pr, score: Math.round(h.score * 1000) / 1000, highlights: ['semantic'] }));
         } catch (e) {
             const msg = e instanceof Error ? e.message : String(e);
-            stream.markdown(`❌ Failed to search PRs: ${msg}\n`);
+            stream.markdown(`❌ Failed to search semantic index: ${msg}\n`);
             return {};
         }
 
@@ -1432,13 +1536,21 @@ ${mermaidCode}
             return {};
         }
 
-        stream.markdown('### Top Matches\n\n');
+        stream.markdown('### Top Matches (Semantic)\n\n');
         for (const hit of hits.slice(0, 5)) {
             const pr = hit.pr;
             const link = pr.webUrl ?? `${pr.organization}/${encodeURIComponent(pr.project)}/_git/${encodeURIComponent(pr.repoName)}/pullrequest/${pr.pullRequestId}`;
             const author = pr.createdBy?.displayName ?? pr.createdBy?.uniqueName ?? 'unknown';
             const highlight = hit.highlights?.length ? `; ${hit.highlights.slice(0, 4).join(', ')}` : '';
             stream.markdown(`- [${pr.project}/${pr.repoName} #${pr.pullRequestId} — ${pr.title}](${link}) (score ${hit.score}, by ${author}${highlight})\n`);
+
+            // Convenience: jump straight into PR implementation analysis.
+            stream.button({
+                title: `Analyze #${pr.pullRequestId} Implementation`,
+                command: 'micy.openCopilotHandoffChat',
+                arguments: [`@micy /analyse_pr_implementation ${link}`]
+            });
+            stream.markdown('\n');
         }
 
         // Deep dive into the top few PRs to extract code/context.
@@ -1522,6 +1634,219 @@ ${mermaidCode}
 
         stream.markdown('\n### Implementation Approach (from PRs)\n\n');
         stream.markdown(text + '\n');
+        return {};
+    }
+
+    /**
+     * Handle /analyse_pr_implementation - Fetch PR details + changed file contents from ADO,
+     * compare with current workspace files (when present), and suggest how to implement similar changes.
+     */
+    private async handleAnalysePrImplementationCommand(
+        request: vscode.ChatRequest,
+        stream: vscode.ChatResponseStream,
+        token: vscode.CancellationToken
+    ): Promise<vscode.ChatResult> {
+        const prUrl = request.prompt.trim().split(/\s+/)[0] || '';
+        if (!prUrl) {
+            stream.markdown('⚠️ Please provide an ADO PR URL. Usage: `/analyse_pr_implementation <ADO-PR-URL>`\n');
+            return {};
+        }
+
+        if (!SetupWizard.isConfigured()) {
+            stream.markdown('⚠️ **Azure DevOps not configured**\n\nRun `/setup` first to configure your ADO connection.\n');
+            stream.button({ title: 'Run Setup', command: 'micy.setup' });
+            return {};
+        }
+
+        stream.markdown(`# 🧠 Analyze PR Implementation\n\n`);
+        stream.markdown(`**PR:** ${prUrl}\n\n`);
+        stream.progress('Fetching PR details from Azure DevOps...');
+
+        const prData = await this.fetchPRData(prUrl);
+        if (!prData.success || !prData.prId || !prData.project || !prData.organization) {
+            const error = prData.error || 'Failed to fetch PR details.';
+            stream.markdown(`❌ **Error**: ${error}\n`);
+            return { errorDetails: { message: error } };
+        }
+
+        const totalFiles = prData.totalFiles ?? (prData.files?.length || 0);
+        stream.markdown(`### PR #${prData.prId}: ${prData.title || ''}\n\n`);
+        stream.markdown(`**Author**: ${prData.author || 'Unknown'}\n`);
+        stream.markdown(`**Branch**: ${prData.sourceBranch || ''} → ${prData.targetBranch || ''}\n`);
+        stream.markdown(`**Files Changed (loaded)**: ${totalFiles}\n\n`);
+
+        if (!prData.files || prData.files.length === 0) {
+            stream.markdown('⚠️ No changed files were returned for this PR.\n');
+            return {};
+        }
+
+        const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri;
+        if (!workspaceFolder) {
+            stream.markdown('⚠️ No workspace folder is open. I can analyze the PR, but cannot compare against local repo context.\n\n');
+        }
+
+        // Read a small amount of local repo context (package.json) when available.
+        let localPackageJson: string | undefined;
+        if (workspaceFolder) {
+            try {
+                const pkgUri = vscode.Uri.joinPath(workspaceFolder, 'package.json');
+                const bytes = await vscode.workspace.fs.readFile(pkgUri);
+                localPackageJson = bytes.toString();
+                if (localPackageJson.length > 8000) localPackageJson = localPackageJson.slice(0, 8000) + '\n... (truncated)';
+            } catch {
+                // ignore
+            }
+        }
+
+        // Build file comparisons (PR blob content vs local workspace file content).
+        stream.progress('Reading matching workspace files for context...');
+
+        const isCodeFile = (p: string) => /\.(ts|tsx|js|jsx|py|cs|java|kt|kts|md|json|yml|yaml)$/i.test(p);
+        const candidates = prData.files
+            .filter(f => isCodeFile(f.path || ''))
+            .slice(0, 10);
+
+        const fileComparisons: Array<{ path: string; changeType: string; prContent?: string; localContent?: string; localFound: boolean }> = [];
+        for (const f of candidates) {
+            if (token.isCancellationRequested) break;
+
+            const adoPath = normalizeAdoRepoPath(f.path);
+            const rel = adoPath.startsWith('/') ? adoPath.slice(1) : adoPath;
+
+            let localContent: string | undefined;
+            let localFound = false;
+            if (workspaceFolder && rel) {
+                try {
+                    const fileUri = vscode.Uri.joinPath(workspaceFolder, ...rel.split('/'));
+                    const bytes = await vscode.workspace.fs.readFile(fileUri);
+                    localContent = bytes.toString();
+                    if (localContent.length > 5000) localContent = localContent.slice(0, 5000) + '\n... (truncated)';
+                    localFound = true;
+                } catch {
+                    localFound = false;
+                }
+            }
+
+            const prContent = (f.content || '').trim() ? f.content : undefined;
+            fileComparisons.push({ path: adoPath, changeType: f.changeType, prContent, localContent, localFound });
+        }
+
+        stream.markdown('---\n\n');
+        stream.markdown('**Changed files (sample for analysis):**\n');
+        for (const f of fileComparisons) {
+            stream.markdown(`- \`${f.path}\` (${f.changeType})${f.localFound ? '' : ' — (not found locally)'}\n`);
+        }
+        stream.markdown('\n---\n\n');
+
+        const model = request.model ?? (await vscode.lm.selectChatModels({ vendor: 'copilot', family: 'gpt-4o' }))[0];
+        if (!model) {
+            stream.markdown('⚠️ No language model available. Cannot generate implementation guidance.\n');
+            return {};
+        }
+
+        stream.progress('Analyzing PR implementation and mapping to this repo...');
+
+        const promptParts: string[] = [];
+        promptParts.push('You are an experienced software engineer.');
+        promptParts.push('Analyze the implementation in the provided Azure DevOps PR and suggest how to apply the same idea in the CURRENT workspace repo.');
+        promptParts.push('Rules:');
+        promptParts.push('- Use only the provided PR data and local workspace excerpts; do not invent code not shown.');
+        promptParts.push('- If a PR file path does not exist locally, propose the most reasonable location/pattern in this workspace and explain why.');
+        promptParts.push('- Be concise and actionable.');
+        promptParts.push('Output format:');
+        promptParts.push('1) What the PR implemented (5-10 bullets).');
+        promptParts.push('2) How to implement it here (step-by-step, with concrete file suggestions).');
+        promptParts.push('3) Risks/edge cases + testing recommendations.');
+        promptParts.push('');
+        promptParts.push(`PR title: ${prData.title || ''}`);
+        promptParts.push(`PR description: ${prData.description || ''}`);
+        promptParts.push(`PR branches: ${prData.sourceBranch || ''} -> ${prData.targetBranch || ''}`);
+        promptParts.push('');
+
+        if (localPackageJson) {
+            promptParts.push('Current workspace package.json (truncated):');
+            promptParts.push(localPackageJson);
+            promptParts.push('');
+        }
+
+        for (const fc of fileComparisons) {
+            promptParts.push(`FILE: ${fc.path} (${fc.changeType})`);
+            promptParts.push('--- PR content (truncated) ---');
+            promptParts.push(fc.prContent ?? '(not available)');
+            promptParts.push('--- Local workspace content (truncated) ---');
+            promptParts.push(fc.localContent ?? '(file not found in workspace)');
+            promptParts.push('');
+        }
+
+        const prompt = promptParts.join('\n');
+        const resp = await model.sendRequest([vscode.LanguageModelChatMessage.User(prompt)], {}, token);
+
+        for await (const part of resp.text) {
+            stream.markdown(part);
+        }
+
+        return {};
+    }
+
+    /**
+     * Handle /prs_index_check - Debug helper to confirm if a PR is present in the local semantic index.
+     */
+    private async handlePrsIndexCheckCommand(
+        request: vscode.ChatRequest,
+        stream: vscode.ChatResponseStream,
+        token: vscode.CancellationToken
+    ): Promise<vscode.ChatResult> {
+        const prUrl = request.prompt.trim().split(/\s+/)[0] || '';
+        if (!prUrl) {
+            stream.markdown('⚠️ Usage: `/prs_index_check <ADO-PR-URL>`\n');
+            return {};
+        }
+
+        const parsed = parseADOUrl(prUrl);
+        if (!parsed?.project || !parsed?.prId) {
+            stream.markdown('❌ Could not parse project and PR ID from the URL. Please provide a full ADO PR URL.\n');
+            return {};
+        }
+
+        const prIdNum = Number(parsed.prId);
+        if (!Number.isFinite(prIdNum)) {
+            stream.markdown('❌ PR ID parsed from URL is not a number.\n');
+            return {};
+        }
+
+        stream.markdown('## PR Index Check\n\n');
+        stream.markdown(`**PR:** ${prUrl}\n\n`);
+
+        const snapshot = await getPrSemanticIndexSnapshot(this.context);
+        if (!snapshot) {
+            stream.markdown('**Semantic index:** ❌ not built or unreadable\n\n');
+            stream.button({ title: 'Build PR Semantic Index', command: 'micy.prs.buildSemanticIndex' });
+            return {};
+        }
+
+        stream.markdown(`**Semantic index:** ✅ loaded (${snapshot.count} PRs, model ${snapshot.modelId}, updated ${snapshot.updatedAtUtc})\n\n`);
+
+        const matches = snapshot.prs.filter(p =>
+            p.pullRequestId === prIdNum &&
+            (p.project || '').toLowerCase() === (parsed.project || '').toLowerCase() &&
+            (!parsed.repoName || (p.repoName || '').toLowerCase() === parsed.repoName.toLowerCase())
+        );
+
+        if (!matches.length) {
+            stream.markdown('❌ **Not found in local semantic index**\n\n');
+            stream.markdown('Most common reasons:\n');
+            stream.markdown('- The index only includes the most recent N PRs (currently capped)\n');
+            stream.markdown('- The PR is older than the index window\n');
+            stream.markdown('- The project isn’t accessible with current auth\n\n');
+            stream.button({ title: 'Rebuild PR Semantic Index', command: 'micy.prs.buildSemanticIndex' });
+            return {};
+        }
+
+        const m = matches[0];
+        stream.markdown('✅ **Found in local semantic index**\n\n');
+        stream.markdown(`- ${m.project}/${m.repoName} #${m.pullRequestId} — ${m.title}\n`);
+        if (m.creationDate) stream.markdown(`- created: ${m.creationDate}\n`);
+        if (m.webUrl) stream.markdown(`- link: ${m.webUrl}\n`);
         return {};
     }
 

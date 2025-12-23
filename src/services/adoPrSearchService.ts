@@ -112,6 +112,14 @@ export interface AdoPullRequestSearchOptions {
     maxResults?: number;
 }
 
+export interface AdoPullRequestListOptions {
+    maxProjects?: number;
+    perProjectPrLimit?: number;
+    maxAgeDays?: number;
+    /** Hard cap across all projects (best-effort). */
+    maxTotal?: number;
+}
+
 function normalizeOrgUrl(org: string): string {
     const trimmed = (org || '').trim().replace(/\/+$/, '');
     return trimmed;
@@ -554,6 +562,48 @@ export async function searchPullRequestsAcrossProjects(
 
     hits.sort((a, b) => b.score - a.score);
     return hits.slice(0, Math.max(1, maxResults));
+}
+
+/**
+ * List recent PRs across accessible projects.
+ * Intended for building local indexes (embeddings/semantic search) without relying on ADO server-side search.
+ */
+export async function listPullRequestsAcrossProjects(
+    organization: string,
+    headers: Record<string, string>,
+    token: vscode.CancellationToken,
+    options?: AdoPullRequestListOptions
+): Promise<AdoPullRequestRef[]> {
+    const maxProjects = options?.maxProjects;
+    const perProjectPrLimit = options?.perProjectPrLimit ?? 200;
+    const maxAgeDays = options?.maxAgeDays ?? 730;
+    const maxTotal = options?.maxTotal ?? Math.max(200, Math.min(2000, perProjectPrLimit * 5));
+
+    const seedOrg = normalizeOrgUrl(organization);
+    const allProjects = await listProjects(seedOrg, headers, token);
+    const projects = typeof maxProjects === 'number' ? allProjects.slice(0, Math.max(1, maxProjects)) : allProjects;
+    const orgProjectPairs = projects.map(p => ({ org: seedOrg, project: p.name }));
+
+    const listed = await runPool(orgProjectPairs, 5, async (p) => {
+        try {
+            return await listProjectPullRequests(p.org, p.project, headers, token, perProjectPrLimit, undefined);
+        } catch {
+            return [] as AdoPullRequestRef[];
+        }
+    });
+
+    const cutoff = Date.now() - maxAgeDays * 24 * 60 * 60 * 1000;
+    const unique = new Map<string, AdoPullRequestRef>();
+    for (const pr of listed.flat()) {
+        const created = pr.creationDate ? Date.parse(pr.creationDate) : NaN;
+        if (Number.isFinite(created) && created < cutoff) continue;
+        const key = `${pr.project}/${pr.repoId}/${pr.pullRequestId}`;
+        if (!unique.has(key)) unique.set(key, pr);
+    }
+
+    const all = Array.from(unique.values());
+    all.sort((a, b) => (Date.parse(b.creationDate ?? '') || 0) - (Date.parse(a.creationDate ?? '') || 0));
+    return all.slice(0, Math.max(1, maxTotal));
 }
 
 export interface AdoPrChangedFile {

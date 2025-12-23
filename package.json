@@ -353,6 +353,14 @@
             "description": "Search PRs across accessible ADO projects and summarize implementation. Usage: /prs <query>"
           },
           {
+            "name": "analyse_pr_implementation",
+            "description": "Analyze an ADO PR’s implementation and suggest how to apply it in the current workspace. Usage: /analyse_pr_implementation <ADO-PR-URL>"
+          },
+          {
+            "name": "prs_index_check",
+            "description": "Check whether a specific ADO PR is present in the local semantic index. Usage: /prs_index_check <ADO-PR-URL>"
+          },
+          {
             "name": "ecs",
             "description": "Fetch ECS configuration via SDK. Usage: /ecs fetch"
           },
@@ -494,6 +502,22 @@
           "description": "Microsoft SSO scopes to request for DGrep access token (environment-specific). Example: api://<app-id>/.default"
         },
 
+        "micy.prs.indexMaxAgeDays": {
+          "type": "number",
+          "default": 730,
+          "description": "Max age (in days) of PRs included in the local semantic index. Set to ~183 for last 6 months."
+        },
+        "micy.prs.indexMaxTotal": {
+          "type": "number",
+          "default": 1000,
+          "description": "Max total PRs to include in the local semantic index across all projects."
+        },
+        "micy.prs.indexPerProjectLimit": {
+          "type": "number",
+          "default": 500,
+          "description": "Max PRs to fetch per project when building the semantic index."
+        },
+
         "micy.ecs.domain": {
           "type": "string",
           "default": "",
@@ -563,6 +587,7 @@
   },
   "dependencies": {
     "@1js/ecs-client": "^2.5.60",
+    "@xenova/transformers": "^2.17.2",
     "@azure/identity": "^4.13.0",
     "axios": "^1.6.0",
     "azure-kusto-data": "^7.0.3",
