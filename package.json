@@ -419,6 +419,18 @@
       {
         "command": "micy.manageIgnoredComments",
         "title": "Micy: Manage Ignored Comments"
+      },
+      {
+        "command": "micy.prs.selectIndexProjects",
+        "title": "Micy: Select Projects for PR Index"
+      },
+      {
+        "command": "micy.prs.clearSemanticIndex",
+        "title": "Micy: Clear PR Semantic Index"
+      },
+      {
+        "command": "micy.prs.showIndexDebugLogs",
+        "title": "Micy: Show PR Index Debug Logs"
       }
     ],
     "viewsContainers": {
@@ -510,12 +522,41 @@
         "micy.prs.indexMaxTotal": {
           "type": "number",
           "default": 1000,
-          "description": "Max total PRs to include in the local semantic index across all projects."
+          "description": "Max total PRs to include in the local semantic index across all projects. Set to 0 for no cap (use maxAgeDays to bound by date)."
         },
         "micy.prs.indexPerProjectLimit": {
           "type": "number",
           "default": 500,
           "description": "Max PRs to fetch per project when building the semantic index."
+        },
+        "micy.prs.indexProjects": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "description": "Optional list of Azure DevOps project names to include when building the PR semantic index. Empty means all accessible projects."
+        },
+
+        "micy.prs.indexDebugLogging": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable verbose debug logging for PR semantic index building (Output: Micy: PR Index Debug)."
+        },
+        "micy.prs.indexDebugSampleEvery": {
+          "type": "number",
+          "default": 200,
+          "description": "When debug logging is enabled, log a sample entry every N fetched/embedded PRs."
+        },
+        "micy.prs.indexDebugMaxDetail": {
+          "type": "number",
+          "default": 25,
+          "description": "When debug logging is enabled, log up to N detailed anomaly entries (e.g., empty embeddings)."
+        },
+        "micy.prs.indexDebugMaxLines": {
+          "type": "number",
+          "default": 10000,
+          "description": "Maximum lines kept in the PR index debug output channel before it is cleared."
         },
 
         "micy.ecs.domain": {

@@ -350,7 +350,7 @@ async function runPool<TIn, TOut>(items: TIn[], concurrency: number, worker: (it
     return results;
 }
 
-async function listProjects(organization: string, headers: Record<string, string>, token: vscode.CancellationToken): Promise<AdoProjectRef[]> {
+export async function listProjects(organization: string, headers: Record<string, string>, token: vscode.CancellationToken): Promise<AdoProjectRef[]> {
     const org = normalizeOrgUrl(organization);
     const projects: AdoProjectRef[] = [];
 
@@ -390,6 +390,230 @@ async function listProjects(organization: string, headers: Record<string, string
     return projects;
 }
 
+export interface AdoProjectPullRequestIteratorOptions {
+    /** Max PRs to yield for this project. */
+    perProjectLimit: number;
+    /** Stop once PR creationDate is <= this (ISO UTC string). Best-effort (relies on newest-first ordering). */
+    stopAtOrBeforeCreationDateUtc?: string;
+    /** Stop once PR creationDate is < this cutoff (milliseconds since epoch). */
+    cutoffMs?: number;
+    /** Optional hook for progress reporting. */
+    onProgress?: (p: { fetchedInProject: number; perProjectLimit: number }) => void;
+    /** Optional debug hook for paging diagnostics. */
+    onDebug?: (e: { event: string; data?: any }) => void;
+}
+
+/**
+ * Streams PRs for a given project (newest-first), with optional stop conditions.
+ * Useful for incremental indexing so we don't page older PRs we already indexed.
+ */
+export async function* iterateProjectPullRequests(
+    organization: string,
+    project: string,
+    headers: Record<string, string>,
+    token: vscode.CancellationToken,
+    options: AdoProjectPullRequestIteratorOptions
+): AsyncGenerator<AdoPullRequestRef, void, void> {
+    const org = normalizeOrgUrl(organization);
+    // Safety ceiling to avoid runaway indexing for very large projects.
+    // Keep this aligned with default extension settings (which can be higher than 10k).
+    const hardLimit = Math.max(1, Math.min(options.perProjectLimit, 50_000));
+    const pageSize = Math.max(1, Math.min(100, hardLimit));
+    const cutoffMs = typeof options.cutoffMs === 'number' ? options.cutoffMs : undefined;
+    const stopAtMs = options.stopAtOrBeforeCreationDateUtc ? Date.parse(options.stopAtOrBeforeCreationDateUtc) : NaN;
+    const stopAtValid = Number.isFinite(stopAtMs);
+
+    const debug = (event: string, data?: any) => {
+        try { options.onDebug?.({ event, data }); } catch { /* ignore */ }
+    };
+
+    const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+    const fetchPageWithHeaders = async (url: string): Promise<{ json: { value?: any[] }; continuation?: string }> => {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 30_000);
+        token.onCancellationRequested(() => controller.abort());
+        try {
+            const res = await fetch(url, { method: 'GET', headers, signal: controller.signal });
+            if (!res.ok) {
+                const text = await res.text().catch(() => '');
+                throw new Error(`ADO request failed: ${res.status} ${res.statusText} (${url})${text ? `\n${text}` : ''}`);
+            }
+            const continuation = res.headers.get('x-ms-continuationtoken') ?? undefined;
+            const json = await res.json() as { value?: any[] };
+            return { json, continuation };
+        } finally {
+            clearTimeout(timeout);
+        }
+    };
+
+    const buildUrl = (args: { skip?: number; continuationToken?: string }) => {
+        const url = new URL(`${org}/${encodeURIComponent(project)}/_apis/git/pullrequests`);
+        url.searchParams.set('api-version', '7.0');
+        url.searchParams.set('searchCriteria.status', 'all');
+        url.searchParams.set('searchCriteria.top', String(pageSize));
+        if (args.continuationToken) {
+            url.searchParams.set('continuationToken', args.continuationToken);
+        } else {
+            url.searchParams.set('searchCriteria.skip', String(Math.max(0, args.skip ?? 0)));
+        }
+        return url.toString();
+    };
+
+    const fetchWithRetry = async (args: { skip?: number; continuationToken?: string }) => {
+        const maxAttempts = 4;
+        let lastErr: any;
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            if (token.isCancellationRequested) throw new Error('Cancelled');
+            const url = buildUrl(args);
+            try {
+                const res = await fetchPageWithHeaders(url);
+                return { url, ...res };
+            } catch (e) {
+                lastErr = e;
+                debug('page.fetch.error', {
+                    attempt,
+                    maxAttempts,
+                    skip: args.skip,
+                    continuationTokenPresent: Boolean(args.continuationToken),
+                    error: e instanceof Error ? { message: e.message } : String(e)
+                });
+                // Exponential backoff with jitter (best-effort).
+                const backoff = Math.min(8000, 250 * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 200);
+                await sleep(backoff);
+            }
+        }
+        throw lastErr;
+    };
+
+    let fetched = 0;
+    let mode: 'unknown' | 'skip' | 'continuation' = 'unknown';
+    let continuationToken: string | undefined;
+    let prevSignature: string | undefined;
+    let sameSignaturePages = 0;
+
+    for (let skip = 0; fetched < hardLimit; skip += pageSize) {
+        if (token.isCancellationRequested) return;
+
+        const usingContinuation = mode === 'continuation' || Boolean(continuationToken);
+        const args = usingContinuation
+            ? { continuationToken }
+            : { skip };
+
+        let resp: { url: string; json: { value?: any[] }; continuation?: string };
+        try {
+            resp = await fetchWithRetry(args);
+        } catch (e) {
+            // Previously we returned silently on paging errors; that's what made runs end "abruptly".
+            // Surface the error so callers see the failure and debug logs capture context.
+            debug('page.fetch.fatal', {
+                mode,
+                skip,
+                continuationTokenPresent: Boolean(continuationToken),
+                error: e instanceof Error ? { message: e.message, stack: e.stack } : String(e)
+            });
+            throw e;
+        }
+
+        if (mode === 'unknown') {
+            if (resp.continuation) {
+                mode = 'continuation';
+                continuationToken = resp.continuation;
+            } else {
+                mode = 'skip';
+            }
+            debug('paging.mode', { mode, firstContinuationPresent: Boolean(resp.continuation) });
+        } else if (mode === 'continuation') {
+            continuationToken = resp.continuation;
+        }
+
+        const items = resp.json.value ?? [];
+        if (!items.length) {
+            debug('paging.stop.emptyPage', { mode, skip, continuationTokenPresent: Boolean(continuationToken) });
+            return;
+        }
+
+        const firstId = Number(items[0]?.pullRequestId);
+        const lastId = Number(items[items.length - 1]?.pullRequestId);
+        const signature = `${firstId}|${lastId}|${items.length}`;
+        if (signature === prevSignature) {
+            sameSignaturePages++;
+        } else {
+            sameSignaturePages = 0;
+            prevSignature = signature;
+        }
+        debug('page.fetched', {
+            mode,
+            skip,
+            items: items.length,
+            firstId: Number.isFinite(firstId) ? firstId : undefined,
+            lastId: Number.isFinite(lastId) ? lastId : undefined,
+            continuationTokenPresent: Boolean(resp.continuation),
+            sameSignaturePages
+        });
+
+        // If skip paging is ignored by server, we can keep receiving the same page forever.
+        // Detect this and stop with a clear error instead of producing mostly "already indexed" skips.
+        if (mode === 'skip' && sameSignaturePages >= 2) {
+            throw new Error(`ADO PR paging appears unstable/ignored for project '${project}' (received identical pages repeatedly with skip=${skip}). Try reducing micy.prs.indexPerProjectLimit or use a smaller time window.`);
+        }
+
+        for (const pr of items) {
+            if (token.isCancellationRequested) return;
+            if (fetched >= hardLimit) return;
+
+            const prId = Number(pr?.pullRequestId);
+            const repoId = String(pr?.repository?.id ?? '');
+            const repoName = String(pr?.repository?.name ?? '');
+            const title = String(pr?.title ?? '');
+            if (!Number.isFinite(prId) || !repoId || !title) continue;
+
+            const webUrl = typeof pr?._links?.web?.href === 'string' ? pr._links.web.href : undefined;
+            const creationDate = typeof pr?.creationDate === 'string' ? pr.creationDate : undefined;
+            const createdMs = creationDate ? Date.parse(creationDate) : NaN;
+
+            // Stop conditions (best-effort: assumes ADO returns newest-first).
+            if (cutoffMs !== undefined && Number.isFinite(createdMs) && createdMs < cutoffMs) return;
+            if (stopAtValid && Number.isFinite(createdMs) && createdMs <= stopAtMs) return;
+
+            fetched++;
+            if (fetched % 25 === 0 || fetched === 1) {
+                try { options.onProgress?.({ fetchedInProject: fetched, perProjectLimit: hardLimit }); } catch { /* ignore */ }
+            }
+
+            yield {
+                organization: org,
+                project,
+                repoId,
+                repoName,
+                pullRequestId: prId,
+                title,
+                description: typeof pr?.description === 'string' ? pr.description : undefined,
+                status: typeof pr?.status === 'string' ? pr.status : undefined,
+                createdBy: pr?.createdBy ? {
+                    displayName: pr.createdBy.displayName,
+                    uniqueName: pr.createdBy.uniqueName,
+                    id: pr.createdBy.id
+                } : undefined,
+                creationDate,
+                url: pr?.url,
+                webUrl
+            };
+        }
+
+        if (items.length < pageSize) {
+            debug('paging.stop.lastPage', { mode, skip, items: items.length, pageSize });
+            return;
+        }
+
+        // Continuation paging ends when token is absent.
+        if (mode === 'continuation' && !continuationToken) {
+            debug('paging.stop.noContinuationToken', { mode, skip });
+            return;
+        }
+    }
+}
+
 async function listProjectPullRequests(
     organization: string,
     project: string,
@@ -399,7 +623,9 @@ async function listProjectPullRequests(
     searchText?: string
 ): Promise<AdoPullRequestRef[]> {
     const org = normalizeOrgUrl(organization);
-    const hardLimit = Math.max(1, Math.min(perProjectLimit, 1000));
+    // ADO supports paging via skip/top; allow higher per-project limits for date-window indexing.
+    // Keep a safety ceiling to avoid runaway indexing across very large projects.
+    const hardLimit = Math.max(1, Math.min(perProjectLimit, 50_000));
     const pageSize = Math.max(1, Math.min(100, hardLimit));
 
     const fetchPage = async (skip: number, text?: string) => {
@@ -577,7 +803,10 @@ export async function listPullRequestsAcrossProjects(
     const maxProjects = options?.maxProjects;
     const perProjectPrLimit = options?.perProjectPrLimit ?? 200;
     const maxAgeDays = options?.maxAgeDays ?? 730;
-    const maxTotal = options?.maxTotal ?? Math.max(200, Math.min(2000, perProjectPrLimit * 5));
+    // maxTotal <= 0 means "no cap" (useful when maxAgeDays defines the window).
+    const defaultMaxTotal = Math.max(200, Math.min(2000, perProjectPrLimit * 5));
+    const rawMaxTotal = options?.maxTotal;
+    const maxTotal = typeof rawMaxTotal === 'number' ? rawMaxTotal : defaultMaxTotal;
 
     const seedOrg = normalizeOrgUrl(organization);
     const allProjects = await listProjects(seedOrg, headers, token);
@@ -603,6 +832,11 @@ export async function listPullRequestsAcrossProjects(
 
     const all = Array.from(unique.values());
     all.sort((a, b) => (Date.parse(b.creationDate ?? '') || 0) - (Date.parse(a.creationDate ?? '') || 0));
+
+    if (typeof maxTotal === 'number' && maxTotal <= 0) {
+        return all;
+    }
+
     return all.slice(0, Math.max(1, maxTotal));
 }
 

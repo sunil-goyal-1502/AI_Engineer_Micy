@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { PythonBridge } from '../bridge/pythonBridge';
 import { TodoTreeProvider } from '../views/todoTreeProvider';
 import { SetupWizard } from '../setup/setupWizard';
+import { listProjects, type AdoProjectRef } from '../services/adoPrSearchService';
 import { S360Service, EnrichedS360Item, createS360Service } from '../services/s360Service';
 import { createPackageVersionService, PackageVersionService } from '../services/packageVersionService';
 import { createS360Orchestrator, S360Orchestrator, S360ActionItem } from '../agents/s360Orchestrator';
@@ -17,8 +18,11 @@ import {
 } from '../services/adoPrSearchService';
 import {
     buildPrSemanticIndex,
+    clearPrSemanticIndex,
     hasPrSemanticIndex,
+    getPrSemanticIndexFilePath,
     getPrSemanticIndexSnapshot,
+    showPrIndexDebugLogs,
     searchPrSemanticIndex
 } from '../services/prSemanticIndexService';
 import { 
@@ -379,7 +383,33 @@ export class MicyChatParticipant implements vscode.Disposable {
                 const cfg = vscode.workspace.getConfiguration('micy');
                 const perProjectPrLimit = Math.max(1, Number(cfg.get('prs.indexPerProjectLimit', 500)) || 500);
                 const maxAgeDays = Math.max(1, Number(cfg.get('prs.indexMaxAgeDays', 730)) || 730);
-                const maxTotal = Math.max(1, Number(cfg.get('prs.indexMaxTotal', 1000)) || 1000);
+                const rawMaxTotal = Number(cfg.get('prs.indexMaxTotal', 1000));
+                const maxTotal = Number.isFinite(rawMaxTotal) ? rawMaxTotal : 1000;
+                const projectsValue = cfg.get<unknown>('prs.indexProjects', []);
+                const projectNames = Array.isArray(projectsValue)
+                    ? projectsValue.map(v => String(v).trim()).filter(Boolean)
+                    : [];
+
+                // Offer project selection before building.
+                const pick = await vscode.window.showQuickPick([
+                    { label: 'Use current project selection', description: projectNames.length ? `${projectNames.length} project(s) selected` : 'All accessible projects' },
+                    { label: 'Select projects…', description: 'Choose which projects to include in PR indexing' }
+                ], {
+                    title: 'Micy: PR Index Projects',
+                    placeHolder: 'Choose whether to change which projects are indexed'
+                });
+
+                if (!pick) return;
+                if (pick.label === 'Select projects…') {
+                    // Reuse the dedicated selector command.
+                    await vscode.commands.executeCommand('micy.prs.selectIndexProjects');
+                }
+
+                // Re-read after potential update.
+                const projectsValue2 = cfg.get<unknown>('prs.indexProjects', []);
+                const projectNames2 = Array.isArray(projectsValue2)
+                    ? projectsValue2.map(v => String(v).trim()).filter(Boolean)
+                    : [];
 
                 await vscode.window.withProgress({
                     location: vscode.ProgressLocation.Notification,
@@ -387,30 +417,139 @@ export class MicyChatParticipant implements vscode.Disposable {
                     cancellable: true
                 }, async (progress, token) => {
                     let lastPercent = 0;
-                    const result = await buildPrSemanticIndex(
-                        context,
-                        organization,
-                        headers,
-                        token,
-                        {
-                            perProjectPrLimit,
-                            maxAgeDays,
-                            maxTotal,
-                            onProgress: (u) => {
-                                if (token.isCancellationRequested) return;
-                                const pct = typeof u.percent === 'number' ? Math.max(0, Math.min(100, Math.round(u.percent))) : undefined;
-                                if (pct !== undefined) {
-                                    const inc = Math.max(0, pct - lastPercent);
-                                    lastPercent = pct;
-                                    progress.report({ increment: inc, message: u.message });
-                                } else {
-                                    progress.report({ message: u.message });
+                    try {
+                        const result = await buildPrSemanticIndex(
+                            context,
+                            organization,
+                            headers,
+                            token,
+                            {
+                                perProjectPrLimit,
+                                maxAgeDays,
+                                maxTotal,
+                                projectNames: projectNames2,
+                                onProgress: (u) => {
+                                    if (token.isCancellationRequested) return;
+                                    const pct = typeof u.percent === 'number' ? Math.max(0, Math.min(100, u.percent)) : undefined;
+                                    // Always update message so users see counters change.
+                                    if (pct !== undefined) {
+                                        const inc = Math.max(0, pct - lastPercent);
+                                        lastPercent = pct;
+                                        progress.report({ message: u.message, increment: inc > 0 ? inc : undefined });
+                                    } else {
+                                        progress.report({ message: u.message });
+                                    }
                                 }
                             }
+                        );
+                        vscode.window.showInformationMessage(`Micy: PR semantic index built (${result.prCount} PRs, model ${result.modelId}).`);
+                    } catch (e) {
+                        const msg = e instanceof Error ? e.message : String(e);
+                        if (token.isCancellationRequested || /cancel/i.test(msg)) {
+                            vscode.window.showWarningMessage('Micy: PR semantic index build cancelled.');
+                            return;
                         }
-                    );
-                    vscode.window.showInformationMessage(`Micy: PR semantic index built (${result.prCount} PRs, model ${result.modelId}).`);
+                        vscode.window.showErrorMessage(`Micy: Failed to build PR semantic index: ${msg}`);
+                    }
                 });
+            })
+        );
+
+        // Clear local semantic PR index (keeps the embedding model cache).
+        context.subscriptions.push(
+            vscode.commands.registerCommand('micy.prs.clearSemanticIndex', async () => {
+                const indexPath = getPrSemanticIndexFilePath(context);
+                const pick = await vscode.window.showWarningMessage(
+                    'Clear the local PR semantic index? You can rebuild it later. (This does not delete the downloaded embedding model.)',
+                    { modal: true },
+                    'Clear Index'
+                );
+                if (pick !== 'Clear Index') return;
+
+                const cleared = await clearPrSemanticIndex(context);
+                if (cleared) {
+                    vscode.window.showInformationMessage(`Micy: PR semantic index cleared. (${indexPath})`);
+                } else {
+                    vscode.window.showWarningMessage(`Micy: No PR semantic index found (or unable to delete). (${indexPath})`);
+                }
+            })
+        );
+
+        // Show PR index debug output channel.
+        context.subscriptions.push(
+            vscode.commands.registerCommand('micy.prs.showIndexDebugLogs', async () => {
+                showPrIndexDebugLogs();
+            })
+        );
+
+        // Select which projects to include when building the PR semantic index.
+        context.subscriptions.push(
+            vscode.commands.registerCommand('micy.prs.selectIndexProjects', async () => {
+                if (!SetupWizard.isConfigured()) {
+                    vscode.window.showWarningMessage('Micy: Azure DevOps not configured. Run /setup first.');
+                    return;
+                }
+
+                const headers = await getADOAuthHeaders();
+                const organization = SetupWizard.getConfig().organization;
+                if (!headers || !organization) {
+                    vscode.window.showWarningMessage('Micy: Missing ADO auth or organization. Run /setup.');
+                    return;
+                }
+
+                const cfg = vscode.workspace.getConfiguration('micy');
+                const current = cfg.get<unknown>('prs.indexProjects', []);
+                const currentNames = Array.isArray(current)
+                    ? current.map(v => String(v).trim()).filter(Boolean)
+                    : [];
+
+                const tokenSource = new vscode.CancellationTokenSource();
+                const projects = await vscode.window.withProgress({
+                    location: vscode.ProgressLocation.Notification,
+                    title: 'Micy: Loading Azure DevOps projects…',
+                    cancellable: true
+                }, async (_progress, token) => {
+                    token.onCancellationRequested(() => tokenSource.cancel());
+                    try {
+                        return await listProjects(organization, headers, tokenSource.token);
+                    } catch {
+                        return [] as AdoProjectRef[];
+                    }
+                });
+
+                if (!projects.length) {
+                    vscode.window.showWarningMessage('Micy: No projects found (or unable to list projects).');
+                    return;
+                }
+
+                const items = projects
+                    .map((p: AdoProjectRef) => p.name)
+                    .filter((name: string) => Boolean(name))
+                    .sort((a: string, b: string) => a.localeCompare(b))
+                    .map((name: string) => ({ label: name, picked: currentNames.some(c => c.toLowerCase() === name.toLowerCase()) }));
+
+                // Add a convenience entry for "all projects".
+                const allItem = { label: '(All accessible projects)', picked: currentNames.length === 0 };
+                const picks = await vscode.window.showQuickPick([allItem, ...items], {
+                    canPickMany: true,
+                    title: 'Micy: Select projects to include in PR indexing',
+                    placeHolder: 'Select one or more projects (or pick All).'
+                });
+
+                if (!picks) return;
+
+                const selectedLabels = picks.map(p => p.label);
+                const useAll = selectedLabels.includes(allItem.label) || selectedLabels.length === 0;
+                const selectedProjects = useAll
+                    ? []
+                    : selectedLabels.filter(l => l !== allItem.label);
+
+                await cfg.update('prs.indexProjects', selectedProjects, vscode.ConfigurationTarget.Global);
+                vscode.window.showInformationMessage(
+                    selectedProjects.length
+                        ? `Micy: PR indexing will include ${selectedProjects.length} project(s).`
+                        : 'Micy: PR indexing will include all accessible projects.'
+                );
             })
         );
         
@@ -1471,6 +1610,19 @@ ${mermaidCode}
 
         stream.markdown(`## PR Search (Semantic)\n\n**Query:** ${query}\n\n`);
 
+        {
+            const cfg = vscode.workspace.getConfiguration('micy');
+            const perProjectPrLimit = Math.max(1, Number(cfg.get('prs.indexPerProjectLimit', 500)) || 500);
+            const maxAgeDays = Math.max(1, Number(cfg.get('prs.indexMaxAgeDays', 730)) || 730);
+            const rawMaxTotal = Number(cfg.get('prs.indexMaxTotal', 1000));
+            const maxTotal = Number.isFinite(rawMaxTotal) ? rawMaxTotal : 1000;
+            const maxTotalLabel = maxTotal <= 0 ? 'unlimited' : String(Math.max(1, Math.round(maxTotal)));
+            stream.markdown(`**Index window:** last ${maxAgeDays} days; **Max total:** ${maxTotalLabel}; **Per-project fetch cap:** ${perProjectPrLimit}\n\n`);
+            if (maxTotal > 0 && Math.round(maxTotal) === 1000) {
+                stream.markdown('Tip: if you expect more PRs in this window, increase `micy.prs.indexMaxTotal` or set it to `0` for no cap.\n\n');
+            }
+        }
+
         // Index-only flow:
         // - If index exists, search it.
         // - If index doesn't exist, build it from ADO (once) then search it.
@@ -1478,6 +1630,12 @@ ${mermaidCode}
         if (hasIndex) {
             stream.markdown('**Semantic index:** ✅ available\n\n');
             stream.button({ title: 'Rebuild PR Semantic Index', command: 'micy.prs.buildSemanticIndex' });
+            stream.markdown('  ');
+            stream.button({ title: 'Select Projects for PR Index', command: 'micy.prs.selectIndexProjects' });
+            stream.markdown('  ');
+            stream.button({ title: 'Clear PR Semantic Index', command: 'micy.prs.clearSemanticIndex' });
+            stream.markdown('  ');
+            stream.button({ title: 'Open PR Index Debug Logs', command: 'micy.prs.showIndexDebugLogs' });
             stream.markdown('\n');
         } else {
             stream.markdown('**Semantic index:** ❌ not built yet\n\n');
@@ -1486,7 +1644,8 @@ ${mermaidCode}
                 const cfg = vscode.workspace.getConfiguration('micy');
                 const perProjectPrLimit = Math.max(1, Number(cfg.get('prs.indexPerProjectLimit', 500)) || 500);
                 const maxAgeDays = Math.max(1, Number(cfg.get('prs.indexMaxAgeDays', 730)) || 730);
-                const maxTotal = Math.max(1, Number(cfg.get('prs.indexMaxTotal', 1000)) || 1000);
+                const rawMaxTotal = Number(cfg.get('prs.indexMaxTotal', 1000));
+                const maxTotal = Number.isFinite(rawMaxTotal) ? rawMaxTotal : 1000;
 
                 await buildPrSemanticIndex(
                     this.context,
