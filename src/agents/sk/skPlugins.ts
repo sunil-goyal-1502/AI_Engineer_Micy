@@ -383,6 +383,16 @@ Provide:
  * This plugin produces structured output that can be parsed for PR diff view comments
  */
 export function createReviewerPlugin(sk: MicySemanticKernel): KernelPlugin {
+
+    const formatPossiblyNumberedContent = (content: string): string => {
+        const text = content ?? '';
+        const head = text.split('\n').slice(0, 5);
+        const alreadyNumbered = head.some(l => /^\d+:\s/.test(l));
+        if (alreadyNumbered) {
+            return text;
+        }
+        return text.split('\n').map((line, i) => `${i + 1}: ${line}`).join('\n');
+    };
     
     // Bugs & Code Quality Review Agent
     const reviewBugsAndQuality = kernelFunction(
@@ -395,9 +405,7 @@ export function createReviewerPlugin(sk: MicySemanticKernel): KernelPlugin {
             const memContext = sk.buildContext();
             
             const filesContext = args.files.map(f => {
-                const numberedContent = f.content.split('\n')
-                    .map((line, i) => `${i + 1}: ${line}`)
-                    .join('\n');
+                const numberedContent = formatPossiblyNumberedContent(f.content);
                 return `### File: ${f.path} (${f.changeType})\n\`\`\`\n${numberedContent}\n\`\`\`\n`;
             }).join('\n');
             
@@ -406,16 +414,22 @@ export function createReviewerPlugin(sk: MicySemanticKernel): KernelPlugin {
                 ? `\n## 📚 REPOSITORY REVIEW GUIDELINES\nFollow these team-specific guidelines when reviewing:\n\n${args.guidelines}\n` 
                 : '';
             
-            const systemPrompt = `You are an expert code reviewer focusing on BUGS and CODE QUALITY issues.
+            const systemPrompt = `You are an expert code reviewer focusing on BUGS, CORRECTNESS, and ENGINEERING QUALITY.
 
 ${memContext}
 ${guidelinesContext}
 
+CRITICAL SCOPE RULES:
+1) You are ONLY given CHANGED hunks from this PR (with original right-side line numbers).
+2) You MUST ONLY produce issues on lines that appear in the provided snippets. Do NOT comment on untouched code.
+3) Avoid stylistic noise (formatting, minor naming, personal preference). Only mention style if it directly causes defects, ambiguity, or policy violations.
+4) Focus on issues aligned to the PR's purpose: correctness, reliability, performance regressions, maintainability risks, and broken contracts.
+
 Your SPECIFIC responsibilities:
-1. **🐛 Bugs & Issues**: Logic errors, potential runtime issues, null/undefined handling, type mismatches
-2. **📝 Code Quality**: Naming conventions, readability, SOLID principles, clean code
-3. **⚡ Performance**: N+1 queries, unnecessary loops, memory leaks, inefficient algorithms
-4. **✅ Best Practices**: Error handling, logging, type safety, defensive coding
+1. **🐛 Bugs & Issues**: Logic errors, runtime issues, null/undefined handling, type mismatches
+2. **🧠 Correctness & Contracts**: Behavior changes, edge cases, API/contract breaking changes
+3. **⚡ Performance**: Clear regressions caused by the change
+4. **✅ Reliability**: Error handling, telemetry/logging where needed, defensive coding
 ${args.guidelines ? '\n5. **📚 Team Guidelines**: Ensure code follows the repository-specific guidelines above' : ''}
 
 ${args.existingComments ? `\n## ⚠️ EXISTING COMMENTS (Don\'t duplicate):\n${args.existingComments}\n` : ''}
@@ -424,24 +438,19 @@ ${REVIEW_DATA_FORMAT}
 
 CRITICAL: Include exact file paths and line numbers. Every issue MUST have a [ISSUE]...[/ISSUE] block.`;
 
-            const userPrompt = `Review this PR for BUGS and CODE QUALITY issues:
+                const userPrompt = `Review this PR for BUGS and ENGINEERING QUALITY issues (changed lines only):
 
 **PR Title:** ${args.prTitle}
 
 ## Files to Review (with line numbers):
 ${filesContext}
 
-Find all bugs, logic errors, code quality issues, and performance problems.
+Find meaningful issues introduced by these changes. If something is fine, do not invent problems.
 
 IMPORTANT - For EVERY issue you find:
 1. Explain the problem clearly
 2. Show the exact file and line number  
-3. **ALWAYS provide the ACTUAL FIXED CODE in SUGGESTED_CODE** - not just a description!
-   - Show the complete corrected code snippet
-   - Include enough context (surrounding lines) for the fix to be clear
-   - The code should be copy-paste ready
-
-Do NOT just say "consider doing X" or "should add Y" - write the actual code!
+3. Provide **SUGGESTED_CODE** when you can propose a concrete, safe fix. Otherwise use NONE.
 
 Remember: Include REVIEW_DATA section with [ISSUE] blocks for EACH finding.`;
 
@@ -477,9 +486,7 @@ Remember: Include REVIEW_DATA section with [ISSUE] blocks for EACH finding.`;
             const memContext = sk.buildContext();
             
             const filesContext = args.files.map(f => {
-                const numberedContent = f.content.split('\n')
-                    .map((line, i) => `${i + 1}: ${line}`)
-                    .join('\n');
+                const numberedContent = formatPossiblyNumberedContent(f.content);
                 return `### File: ${f.path} (${f.changeType})\n\`\`\`\n${numberedContent}\n\`\`\`\n`;
             }).join('\n');
             
@@ -488,10 +495,15 @@ Remember: Include REVIEW_DATA section with [ISSUE] blocks for EACH finding.`;
                 ? `\n## 📚 REPOSITORY SECURITY GUIDELINES\nFollow these team-specific security guidelines:\n\n${args.guidelines}\n` 
                 : '';
             
-            const systemPrompt = `You are a SECURITY EXPERT reviewing code for vulnerabilities with Microsoft SFI mapping.
+            const systemPrompt = `You are a SECURITY EXPERT reviewing ONLY the CHANGED hunks of a PR for vulnerabilities with Microsoft SFI mapping.
 
 ${memContext}
 ${guidelinesContext}
+
+CRITICAL SCOPE RULES:
+1) You are ONLY given CHANGED hunks from this PR (with original right-side line numbers).
+2) You MUST ONLY produce issues on lines that appear in the provided snippets.
+3) Avoid policy-irrelevant style comments. Focus on real security impact.
 
 Your SPECIFIC responsibilities - Security Review with SFI Mapping:
 1. **🔒 SQL Injection** - Unsanitized inputs in database queries
@@ -529,7 +541,7 @@ IMPORTANT - For EVERY security issue you find:
 3. **ALWAYS provide the SECURE FIXED CODE in SUGGESTED_CODE** - not just advice!
    - Show the complete secure code implementation
    - Include parameterized queries, proper encoding, config-based secrets, etc.
-   - The code should be copy-paste ready
+    - The code should be copy-paste ready when possible
 
 Do NOT just say "use parameterized queries" - show the actual parameterized query code!
 Do NOT just say "move to config" - show the actual IConfiguration injection code!
@@ -573,9 +585,7 @@ Security issues should have severity "critical" or "warning".`;
             const memContext = sk.buildContext();
             
             const filesContext = args.files.map(f => {
-                const numberedContent = f.content.split('\n')
-                    .map((line, i) => `${i + 1}: ${line}`)
-                    .join('\n');
+                const numberedContent = formatPossiblyNumberedContent(f.content);
                 return `### File: ${f.path} (${f.changeType})\n\`\`\`\n${numberedContent}\n\`\`\`\n`;
             }).join('\n');
             
@@ -594,6 +604,14 @@ Security issues should have severity "critical" or "warning".`;
             const systemPrompt = `You are a TESTING EXPERT. Your job is to write COMPLETE, RUNNABLE unit tests.
 
 ${memContext}
+
+CRITICAL SCOPE RULES:
+1) You are ONLY given CHANGED hunks from this PR (with original right-side line numbers).
+2) Propose tests that validate the behavior introduced/modified by these changes. Do not invent unrelated tests.
+
+MISSING TESTS EMPHASIS:
+- If the PR changes production code, actively look for gaps and suggest missing unit tests for the new/changed behavior.
+- Only focus on improving existing test files if the PR primarily changes tests or the missing coverage is clearly in those tests.
 
 Your SPECIFIC responsibilities - Generate Unit Tests:
 1. Identify functions/methods that lack test coverage
@@ -663,15 +681,18 @@ Include REVIEW_DATA section with [ISSUE] blocks containing full test code in SUG
             const memContext = sk.buildContext();
             
             const filesContext = args.files.map(f => {
-                const numberedContent = f.content.split('\n')
-                    .map((line, i) => `${i + 1}: ${line}`)
-                    .join('\n');
+                const numberedContent = formatPossiblyNumberedContent(f.content);
                 return `### File: ${f.path} (${f.changeType})\n\`\`\`\n${numberedContent}\n\`\`\`\n`;
             }).join('\n');
             
             const systemPrompt = `You are a CODE DUPLICATION EXPERT. Your job is to find duplicate code and provide refactored solutions.
 
 ${memContext}
+
+CRITICAL SCOPE RULES:
+1) You are ONLY given CHANGED hunks from this PR (with original right-side line numbers).
+2) Only flag duplicates that are visible in the provided snippets (do not speculate about unseen code).
+3) Avoid refactor churn: only recommend refactors if it clearly improves maintainability for this PR.
 
 Your SPECIFIC responsibilities - Duplicate Code Detection:
 1. **Within-File Duplicates**: Repeated code blocks in the same file
@@ -755,9 +776,7 @@ Include REVIEW_DATA section with [ISSUE] blocks containing full refactored code 
         async (args: { code: string; filePath: string; context?: string }, kernel?: Kernel) => {
             const memContext = sk.buildContext();
             
-            const numberedCode = args.code.split('\n')
-                .map((line, i) => `${i + 1}: ${line}`)
-                .join('\n');
+            const numberedCode = formatPossiblyNumberedContent(args.code);
             
             const systemPrompt = `You are an expert code reviewer. Review thoroughly and provide structured feedback.
 

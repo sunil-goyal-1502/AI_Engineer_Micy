@@ -1,7 +1,10 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
+import * as crypto from 'crypto';
 import {
     iterateProjectPullRequests,
+    iterateProjectPullRequestsSdk,
+    iterateProjectPullRequestsBySearchTextSdk,
     listProjects,
     type AdoPullRequestRef,
     type AdoPullRequestListOptions
@@ -55,6 +58,8 @@ export interface PrSemanticIndexSnapshot {
 }
 
 const INDEX_FILE_NAME = 'prSemanticIndex.v1.json';
+const INDEX_CHECKPOINT_FILE_NAME = 'prSemanticIndex.v1.checkpoint.json';
+const QUERY_INDEX_FILE_PREFIX = 'prSemanticQueryIndex.v2.';
 let cachedEmbedder: ((text: string) => Promise<{ vector: number[]; dims: number }>) | null = null;
 let cachedModelId: string | null = null;
 
@@ -123,6 +128,10 @@ export function getPrSemanticIndexFilePath(context: vscode.ExtensionContext): st
     return getIndexPath(context);
 }
 
+export function getPrSemanticIndexCheckpointFilePath(context: vscode.ExtensionContext): string {
+    return getCheckpointPath(context);
+}
+
 function flattenNumericArray(input: unknown): number[] {
     if (!input) return [];
     if (Array.isArray(input)) {
@@ -145,6 +154,21 @@ function flattenNumericArray(input: unknown): number[] {
 
 function getIndexPath(context: vscode.ExtensionContext): string {
     return path.join(context.globalStorageUri.fsPath, INDEX_FILE_NAME);
+}
+
+function getCheckpointPath(context: vscode.ExtensionContext): string {
+    return path.join(context.globalStorageUri.fsPath, INDEX_CHECKPOINT_FILE_NAME);
+}
+
+function getQueryIndexPath(context: vscode.ExtensionContext, key: string): string {
+    return path.join(context.globalStorageUri.fsPath, `${QUERY_INDEX_FILE_PREFIX}${key}.json`);
+}
+
+function makeQueryIndexKey(args: { modelId: string; query: string; projects: string[] }): string {
+    const q = (args.query || '').trim().toLowerCase();
+    const p = (args.projects || []).map(x => String(x).trim().toLowerCase()).filter(Boolean).sort();
+    const base = `${args.modelId}|${q}|${p.join(',')}`;
+    return crypto.createHash('sha256').update(base).digest('hex').slice(0, 16);
 }
 
 async function ensureDir(uri: vscode.Uri): Promise<void> {
@@ -229,9 +253,9 @@ async function getEmbedder(context: vscode.ExtensionContext, modelId: string): P
     return embed;
 }
 
-async function readIndexFile(context: vscode.ExtensionContext): Promise<PrSemanticIndexFile | null> {
+async function readIndexFileAtPath(filePath: string): Promise<PrSemanticIndexFile | null> {
     try {
-        const bytes = await vscode.workspace.fs.readFile(vscode.Uri.file(getIndexPath(context)));
+        const bytes = await vscode.workspace.fs.readFile(vscode.Uri.file(filePath));
         const text = Buffer.from(bytes).toString('utf8');
         const parsed = JSON.parse(text) as PrSemanticIndexFile;
         if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.prs) || typeof parsed.modelId !== 'string') return null;
@@ -241,8 +265,38 @@ async function readIndexFile(context: vscode.ExtensionContext): Promise<PrSemant
     }
 }
 
+async function readIndexFileAtOptionalPath(filePath: string): Promise<PrSemanticIndexFile | null> {
+    return await readIndexFileAtPath(filePath);
+}
+
+async function readPreferredIndexFile(context: vscode.ExtensionContext): Promise<PrSemanticIndexFile | null> {
+    // Prefer the newest usable file across primary + checkpoint so we can resume after sleep/network failures
+    // even when a previous primary index already exists.
+    const primary = await readIndexFileAtPath(getIndexPath(context));
+    const checkpoint = await readIndexFileAtPath(getCheckpointPath(context));
+
+    if (!primary) return checkpoint;
+    if (!checkpoint) return primary;
+
+    const tsOf = (idx: PrSemanticIndexFile) => {
+        const ts = Date.parse(idx.updatedAtUtc || idx.createdAtUtc || '');
+        return Number.isFinite(ts) ? ts : 0;
+    };
+
+    const pTs = tsOf(primary);
+    const cTs = tsOf(checkpoint);
+    if (cTs > pTs) return checkpoint;
+    if (cTs < pTs) return primary;
+    // If timestamps tie/missing, prefer the one with more content.
+    return (checkpoint.prs?.length ?? 0) > (primary.prs?.length ?? 0) ? checkpoint : primary;
+}
+
+async function readQueryIndexFile(context: vscode.ExtensionContext, key: string): Promise<PrSemanticIndexFile | null> {
+    return await readIndexFileAtOptionalPath(getQueryIndexPath(context, key));
+}
+
 export async function getPrSemanticIndexSnapshot(context: vscode.ExtensionContext): Promise<PrSemanticIndexSnapshot | null> {
-    const idx = await readIndexFile(context);
+    const idx = await readPreferredIndexFile(context);
     if (!idx) return null;
     return {
         modelId: idx.modelId,
@@ -253,20 +307,53 @@ export async function getPrSemanticIndexSnapshot(context: vscode.ExtensionContex
     };
 }
 
+async function atomicWriteJsonFile(filePath: string, jsonText: string): Promise<void> {
+    const tmpPath = `${filePath}.tmp`;
+    const tmpUri = vscode.Uri.file(tmpPath);
+    const targetUri = vscode.Uri.file(filePath);
+
+    // Best-effort cleanup of any previous temp file.
+    try {
+        await vscode.workspace.fs.delete(tmpUri, { useTrash: false });
+    } catch {
+        // ignore
+    }
+
+    await vscode.workspace.fs.writeFile(tmpUri, Buffer.from(jsonText, 'utf8'));
+    // Atomic replace (as supported by VS Code FS provider): rename temp to target.
+    await vscode.workspace.fs.rename(tmpUri, targetUri, { overwrite: true });
+}
+
 async function writeIndexFile(context: vscode.ExtensionContext, file: PrSemanticIndexFile): Promise<void> {
     await ensureDir(context.globalStorageUri);
     const text = JSON.stringify(file);
-    await vscode.workspace.fs.writeFile(vscode.Uri.file(getIndexPath(context)), Buffer.from(text, 'utf8'));
+    await atomicWriteJsonFile(getIndexPath(context), text);
+}
+
+async function writeCheckpointFile(context: vscode.ExtensionContext, file: PrSemanticIndexFile): Promise<void> {
+    await ensureDir(context.globalStorageUri);
+    const text = JSON.stringify(file);
+    await atomicWriteJsonFile(getCheckpointPath(context), text);
 }
 
 export async function clearPrSemanticIndex(context: vscode.ExtensionContext): Promise<boolean> {
     try {
-        const uri = vscode.Uri.file(getIndexPath(context));
-        await vscode.workspace.fs.delete(uri, { useTrash: false });
+        await vscode.workspace.fs.delete(vscode.Uri.file(getIndexPath(context)), { useTrash: false });
+        try {
+            await vscode.workspace.fs.delete(vscode.Uri.file(getCheckpointPath(context)), { useTrash: false });
+        } catch {
+            // ignore
+        }
         return true;
     } catch {
-        // If the file doesn't exist or cannot be deleted, treat as not cleared.
-        return false;
+        // If the primary doesn't exist, try deleting checkpoint.
+        try {
+            await vscode.workspace.fs.delete(vscode.Uri.file(getCheckpointPath(context)), { useTrash: false });
+            return true;
+        } catch {
+            // If neither file exists or cannot be deleted, treat as not cleared.
+            return false;
+        }
     }
 }
 
@@ -280,6 +367,9 @@ export async function buildPrSemanticIndex(
 {
     const modelId = (options?.modelId ?? 'Xenova/all-MiniLM-L6-v2').trim();
     const onProgress = options?.onProgress;
+
+    const cfg = vscode.workspace.getConfiguration('micy');
+    const useSdkForIndexing = Boolean(cfg.get<boolean>('prs.useAdoSdkForIndexing', false));
 
     const sampleEvery = Math.max(1, Math.floor(getDebugNumberSetting('prs.indexDebugSampleEvery', 200)));
     const maxDetail = Math.max(0, Math.floor(getDebugNumberSetting('prs.indexDebugMaxDetail', 25)));
@@ -301,6 +391,7 @@ export async function buildPrSemanticIndex(
         platform: process.platform,
         node: process.version,
         options: {
+            useAdoSdkForIndexing: useSdkForIndexing,
             maxProjects: options?.maxProjects,
             perProjectPrLimit: options?.perProjectPrLimit,
             maxAgeDays: options?.maxAgeDays,
@@ -327,7 +418,7 @@ export async function buildPrSemanticIndex(
     report({ phase: 'fetch', message: 'Preparing incremental PR fetch…', percent: 5 });
 
     const cutoffMs = Date.now() - (options?.maxAgeDays ?? 730) * 24 * 60 * 60 * 1000;
-    const existing = await readIndexFile(context);
+    const existing = await readPreferredIndexFile(context);
 
     prIndexDebugLog('Existing index read', existing ? {
         modelId: existing.modelId,
@@ -347,6 +438,7 @@ export async function buildPrSemanticIndex(
     const keyOf = (pr: AdoPullRequestRef) => `${pr.project}/${pr.repoId}/${pr.pullRequestId}`;
     const existingKeyToRow = new Map<string, { pr: AdoPullRequestRef; embedding: number[] }>();
     const projectWatermarksUtc: Record<string, string> = { ...(shouldReuseExisting ? (existing!.projectWatermarksUtc ?? {}) : {}) };
+    const existingCountByProject = new Map<string, number>();
 
     const withinCutoff = (pr: AdoPullRequestRef) => {
         const created = pr.creationDate ? Date.parse(pr.creationDate) : NaN;
@@ -361,6 +453,7 @@ export async function buildPrSemanticIndex(
         const project = row.pr.project;
         const cd = row.pr.creationDate;
         if (project && cd) {
+            existingCountByProject.set(project, (existingCountByProject.get(project) ?? 0) + 1);
             const prev = projectWatermarksUtc[project];
             if (!prev || (Date.parse(cd) > Date.parse(prev))) {
                 projectWatermarksUtc[project] = cd;
@@ -370,6 +463,31 @@ export async function buildPrSemanticIndex(
 
     const records: Array<{ pr: AdoPullRequestRef; embedding: number[] }> = Array.from(existingKeyToRow.values());
     let dims: number | undefined = shouldReuseExisting ? existing?.dims : undefined;
+
+    // Periodic checkpointing so users don't lose long builds due to sleep/network failures.
+    const checkpointEveryMs = Math.max(10_000, Math.floor(getDebugNumberSetting('prs.indexCheckpointEveryMs', 60_000)));
+    let lastCheckpointMs = 0;
+    const maybeCheckpoint = async (reason: string) => {
+        const nowMs = Date.now();
+        if (nowMs - lastCheckpointMs < checkpointEveryMs) return;
+        lastCheckpointMs = nowMs;
+        try {
+            const nowIso = new Date().toISOString();
+            const checkpoint: PrSemanticIndexFile = {
+                version: 1,
+                modelId,
+                dims,
+                createdAtUtc,
+                updatedAtUtc: nowIso,
+                projectWatermarksUtc,
+                prs: records
+            };
+            await writeCheckpointFile(context, checkpoint);
+            prIndexDebugLog('Checkpoint saved', { reason, count: records.length, updatedAtUtc: nowIso });
+        } catch (e) {
+            prIndexDebugLog('Checkpoint write failed (ignored)', e instanceof Error ? e.message : String(e));
+        }
+    };
 
     const maxProjects = options?.maxProjects;
     const perProjectPrLimit = options?.perProjectPrLimit ?? 200;
@@ -433,6 +551,12 @@ export async function buildPrSemanticIndex(
         const watermark = projectWatermarksUtc[project];
         let newestSeenInProject: string | undefined;
 
+        // If the existing index has fewer PRs for this project than the configured cap,
+        // backfill older PRs (within the maxAgeDays window) instead of stopping at the watermark.
+        // This lets users gradually build deeper history by increasing the per-project cap.
+        const existingCount = existingCountByProject.get(project) ?? 0;
+        const shouldBackfill = existingCount > 0 && existingCount < perProjectPrLimit;
+
         prIndexDebugLog(`Project start ${projectIndex + 1}/${totalProjects}: ${project}`, {
             watermark,
             perProjectPrLimit,
@@ -450,10 +574,11 @@ export async function buildPrSemanticIndex(
             percent: clampPercent(base + projectSlice * projectIndex)
         });
 
-        const iter = iterateProjectPullRequests(organization, project, headers, token, {
+        const iterFn = useSdkForIndexing ? iterateProjectPullRequestsSdk : iterateProjectPullRequests;
+        const iter = iterFn(organization, project, headers, token, {
             perProjectLimit: perProjectPrLimit,
             cutoffMs,
-            stopAtOrBeforeCreationDateUtc: watermark,
+            stopAtOrBeforeCreationDateUtc: shouldBackfill ? undefined : watermark,
             onProgress: ({ fetchedInProject, perProjectLimit }) => {
                 // Progress within a project: move quickly for the first N PRs so it doesn't look stuck.
                 const visibleGoal = Math.max(1, Math.min(perProjectLimit, 200));
@@ -477,7 +602,7 @@ export async function buildPrSemanticIndex(
             }
             ,
             onDebug: (e) => {
-                prIndexDebugLog(`ADO paging: ${e.event}`, e.data);
+                prIndexDebugLog(`ADO paging${useSdkForIndexing ? ' (SDK)' : ''}: ${e.event}`, e.data);
             }
         });
 
@@ -586,6 +711,15 @@ export async function buildPrSemanticIndex(
             records.push({ pr, embedding: vector });
             embeddedNew++;
 
+            if (pr.project) {
+                existingCountByProject.set(pr.project, (existingCountByProject.get(pr.project) ?? 0) + 1);
+            }
+
+            // Opportunistic checkpoint during long runs.
+            if (embeddedNew === 1 || embeddedNew % Math.max(50, sampleEvery) === 0) {
+                await maybeCheckpoint('during-embed');
+            }
+
             const pendingMax = Math.max(0, totalTarget - totalFetched);
             const visibleGoal = Math.max(1, Math.min(perProjectPrLimit, 200));
             const pct = base + projectSlice * (projectIndex + Math.min(1, (totalFetched % perProjectPrLimit) / visibleGoal));
@@ -608,6 +742,9 @@ export async function buildPrSemanticIndex(
                 projectWatermarksUtc[project] = newestSeenInProject;
             }
         }
+
+        // Checkpoint after finishing each project so work survives failures.
+        await maybeCheckpoint(`after-project:${project}`);
     }
 
     const now = new Date().toISOString();
@@ -629,6 +766,12 @@ export async function buildPrSemanticIndex(
 
     report({ phase: 'write', message: 'Saving semantic index…', percent: 97, current: totalFetched, total: totalTarget });
     await writeIndexFile(context, file);
+    // Best-effort: remove checkpoint after successful write.
+    try {
+        await vscode.workspace.fs.delete(vscode.Uri.file(getCheckpointPath(context)), { useTrash: false });
+    } catch {
+        // ignore
+    }
     const reused = Math.max(0, records.length - embeddedNew);
     const cappedNote = hasMaxTotal ? `; capped at ${formatCount(maxTotal!)} streamed` : '';
     report({
@@ -641,8 +784,204 @@ export async function buildPrSemanticIndex(
     return { prCount: records.length, modelId };
 }
 
+export async function buildPrSemanticIndexForQuery(
+    context: vscode.ExtensionContext,
+    organization: string,
+    headers: Record<string, string>,
+    token: vscode.CancellationToken,
+    query: string,
+    options?: PrSemanticIndexBuildOptions
+): Promise<{ prCount: number; modelId: string; indexKey: string }>
+{
+    const modelId = (options?.modelId ?? 'Xenova/all-MiniLM-L6-v2').trim();
+    const onProgress = options?.onProgress;
+
+    const report = (update: PrSemanticIndexBuildProgress) => {
+        try { onProgress?.(update); } catch { /* ignore */ }
+    };
+
+    const projectNames = Array.isArray(options?.projectNames)
+        ? options!.projectNames!.map(p => String(p).trim()).filter(Boolean)
+        : [];
+
+    const indexKey = makeQueryIndexKey({ modelId, query, projects: projectNames });
+    const indexPath = getQueryIndexPath(context, indexKey);
+
+    prIndexDebugLog('buildPrSemanticIndexForQuery: start', {
+        modelId,
+        indexKey,
+        indexFile: indexPath,
+        queryPreview: String(query).slice(0, 200),
+        projectNamesCount: projectNames.length
+    });
+
+    report({ phase: 'init', message: 'Initializing embedding model…', percent: 1 });
+    const embed = await getEmbedder(context, modelId);
+
+    if (token.isCancellationRequested) {
+        report({ phase: 'done', message: 'Query index build cancelled.', percent: 100 });
+        throw new Error('Cancelled');
+    }
+
+    // Reuse existing query index if compatible.
+    const existing = await readQueryIndexFile(context, indexKey);
+    const shouldReuseExisting = Boolean(existing && existing.version === 1 && existing.modelId === modelId);
+    const createdAtUtc = shouldReuseExisting ? (existing!.createdAtUtc || new Date().toISOString()) : new Date().toISOString();
+    const existingRows = shouldReuseExisting ? (existing!.prs ?? []) : [];
+    const keyOf = (pr: AdoPullRequestRef) => `${pr.project}/${pr.repoId}/${pr.pullRequestId}`;
+    const existingKeyToRow = new Map<string, { pr: AdoPullRequestRef; embedding: number[] }>();
+    for (const row of existingRows) {
+        if (!row?.pr || !Array.isArray(row.embedding)) continue;
+        existingKeyToRow.set(keyOf(row.pr), row);
+    }
+
+    const records: Array<{ pr: AdoPullRequestRef; embedding: number[] }> = Array.from(existingKeyToRow.values());
+    let dims: number | undefined = shouldReuseExisting ? existing?.dims : undefined;
+
+    report({ phase: 'fetch', message: 'Listing projects…', percent: 5 });
+    const allProjects = await listProjects(organization, headers, token);
+    let projects = allProjects;
+    if (projectNames.length) {
+        const wanted = new Set(projectNames.map(p => p.toLowerCase()));
+        projects = projects.filter(p => wanted.has((p.name || '').toLowerCase()));
+    }
+
+    // Query-scoped indexing: do NOT apply maxAgeDays by default; only apply if caller passes it.
+    const cutoffMs = (typeof options?.maxAgeDays === 'number' && Number.isFinite(options.maxAgeDays))
+        ? (Date.now() - options.maxAgeDays * 24 * 60 * 60 * 1000)
+        : undefined;
+
+    const perProjectHardLimit = Math.max(1, Math.min(options?.perProjectPrLimit ?? 200_000, 200_000));
+    const totalProjects = Math.max(1, projects.length);
+    let fetchedTotal = 0;
+    let embeddedNew = 0;
+    let skippedAlreadyIndexed = 0;
+    let skippedEmptyText = 0;
+    let skippedEmptyEmbedding = 0;
+
+    report({ phase: 'fetch', message: `Fetching PRs from ADO by query across ${projects.length} projects (status=all; all branches)…`, percent: 8 });
+
+    for (let projectIndex = 0; projectIndex < projects.length; projectIndex++) {
+        const p = projects[projectIndex];
+        if (token.isCancellationRequested) break;
+
+        const project = p.name;
+        report({
+            phase: 'fetch',
+            message: `Project ${projectIndex + 1}/${totalProjects}: ${project} — fetching matching PRs…`,
+            percent: 10 + (80 * projectIndex) / totalProjects
+        });
+
+        const iter = iterateProjectPullRequestsBySearchTextSdk(organization, project, headers, token, {
+            perProjectLimit: perProjectHardLimit,
+            cutoffMs,
+            searchText: query,
+            onProgress: ({ fetchedInProject }) => {
+                report({
+                    phase: 'fetch',
+                    message: `Project ${projectIndex + 1}/${totalProjects}: ${project} — fetched ${fetchedTotal + 1} total; project ${fetchedInProject}; embedded ${embeddedNew} new…`,
+                    percent: 10 + (80 * (projectIndex + 0.2)) / totalProjects
+                });
+            }
+        });
+
+        for await (const pr of iter) {
+            if (token.isCancellationRequested) break;
+            fetchedTotal++;
+
+            const key = keyOf(pr);
+            if (existingKeyToRow.has(key)) {
+                skippedAlreadyIndexed++;
+                continue;
+            }
+
+            const text = `${pr.title || ''}\n\n${pr.description || ''}`.trim();
+            if (!text) {
+                skippedEmptyText++;
+                continue;
+            }
+
+            const { vector, dims: d } = await embed(text);
+            if (!vector.length) {
+                skippedEmptyEmbedding++;
+                continue;
+            }
+
+            dims = dims ?? d;
+            existingKeyToRow.set(key, { pr, embedding: vector });
+            records.push({ pr, embedding: vector });
+            embeddedNew++;
+
+            if (embeddedNew % 200 === 0) {
+                report({
+                    phase: 'embed',
+                    message: `Embedded ${embeddedNew} new PRs (total ${records.length}); skipped already-indexed ${skippedAlreadyIndexed}…`,
+                    percent: 10 + (80 * (projectIndex + 0.6)) / totalProjects
+                });
+            }
+        }
+    }
+
+    if (token.isCancellationRequested) {
+        report({ phase: 'done', message: 'Query index build cancelled (not saved).', percent: 100 });
+        throw new Error('Cancelled');
+    }
+
+    const now = new Date().toISOString();
+    const file: PrSemanticIndexFile = {
+        version: 1,
+        modelId,
+        dims,
+        createdAtUtc,
+        updatedAtUtc: now,
+        // Query index does not use watermarks.
+        prs: records
+    };
+
+    report({ phase: 'write', message: 'Saving query semantic index…', percent: 97 });
+    await atomicWriteJsonFile(indexPath, JSON.stringify(file));
+    report({ phase: 'done', message: `Query semantic index ready (${records.length} PRs; +${embeddedNew} new).`, percent: 100 });
+    prIndexDebugLog('buildPrSemanticIndexForQuery: done', {
+        indexKey,
+        prCount: records.length,
+        embeddedNew,
+        fetchedTotal,
+        skippedAlreadyIndexed,
+        skippedEmptyText,
+        skippedEmptyEmbedding
+    });
+
+    return { prCount: records.length, modelId, indexKey };
+}
+
+export async function searchPrSemanticIndexForQuery(
+    context: vscode.ExtensionContext,
+    indexKey: string,
+    query: string,
+    token: vscode.CancellationToken,
+    options?: PrSemanticSearchOptions
+): Promise<PrSemanticHit[]> {
+    const idx = await readQueryIndexFile(context, indexKey);
+    if (!idx || !idx.prs.length) return [];
+
+    const embed = await getEmbedder(context, idx.modelId);
+    const { vector: q } = await embed(query);
+    if (!q.length) return [];
+
+    const topK = options?.topK ?? 12;
+    const scored: PrSemanticHit[] = [];
+    for (const row of idx.prs) {
+        if (token.isCancellationRequested) break;
+        const score = cosineSimilarity(q, row.embedding);
+        if (!Number.isFinite(score)) continue;
+        scored.push({ pr: row.pr, score });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored.slice(0, Math.max(1, topK));
+}
+
 export async function hasPrSemanticIndex(context: vscode.ExtensionContext): Promise<boolean> {
-    const idx = await readIndexFile(context);
+    const idx = await readPreferredIndexFile(context);
     return Boolean(idx?.prs?.length);
 }
 
@@ -652,7 +991,7 @@ export async function searchPrSemanticIndex(
     token: vscode.CancellationToken,
     options?: PrSemanticSearchOptions
 ): Promise<PrSemanticHit[]> {
-    const idx = await readIndexFile(context);
+    const idx = await readPreferredIndexFile(context);
     if (!idx || !idx.prs.length) return [];
 
     const embed = await getEmbedder(context, idx.modelId);

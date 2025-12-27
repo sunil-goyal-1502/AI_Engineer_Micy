@@ -388,7 +388,8 @@ export class SKOrchestrator {
             /** Repository-specific review guidelines */
             guidelines?: string;
         },
-        stream: vscode.ChatResponseStream
+        stream?: vscode.ChatResponseStream,
+        options?: { outputMode?: 'full' | 'none' }
     ): Promise<{ 
         success: boolean; 
         summary: string;
@@ -405,12 +406,16 @@ export class SKOrchestrator {
         this.initialize();
         this.sk.clearMemory(); // Fresh session for review
 
-        stream.markdown(`## 🤖 SK Multi-Agent Code Review\n\n`);
-        stream.markdown(`*Orchestrating specialized agents for comprehensive PR analysis*\n\n`);
+        const out = (options?.outputMode === 'none') ? undefined : stream;
+        const markdown = (text: string) => out?.markdown(text);
+        const progress = (text: string) => out?.progress(text);
+
+        markdown(`## 🤖 SK Multi-Agent Code Review\n\n`);
+        markdown(`*Orchestrating specialized agents for comprehensive PR analysis*\n\n`);
         
         // Show guidelines being used
         if (prDetails.guidelines) {
-            stream.markdown(`> 📚 **Using repository review guidelines**\n\n`);
+            markdown(`> 📚 **Using repository review guidelines**\n\n`);
         }
 
         const allReviews: Array<{
@@ -439,10 +444,10 @@ export class SKOrchestrator {
             const filesToReview = prDetails.files.slice(0, 8);
 
             // Step 1: Bugs & Code Quality Agent
-            stream.progress('🐛 Step 1/4: Analyzing bugs and code quality...');
-            stream.markdown(`---\n\n`);
-            stream.markdown(`## 🐛 Step 1/4: Bugs & Code Quality Review\n\n`);
-            stream.markdown(`> **Agent:** Bugs & Quality Reviewer\n\n`);
+            progress('🐛 Step 1/4: Analyzing bugs and code quality...');
+            markdown(`---\n\n`);
+            markdown(`## 🐛 Step 1/4: Bugs & Code Quality Review\n\n`);
+            markdown(`> **Agent:** Bugs & Quality Reviewer\n\n`);
             
             const bugsResult = await this.sk.invokeFunction<string>(
                 'reviewBugsAndQuality',
@@ -461,15 +466,15 @@ export class SKOrchestrator {
             
             // Display cleaned output (without REVIEW_DATA), keep raw for parsing
             const bugsDisplay = this.stripReviewDataForDisplay(bugsResult || '');
-            stream.markdown(`${bugsDisplay || 'No issues found'}\n\n`);
+            markdown(`${bugsDisplay || 'No issues found'}\n\n`);
             allRawOutputs += (bugsResult || '') + '\n\n';
             this.sk.logHandoff('bugs-quality-reviewer', 'security-reviewer', 'Bugs/quality review complete');
 
             // Step 2: Security Agent with SFI mapping
-            stream.progress('🔒 Step 2/4: Security review with SFI mapping...');
-            stream.markdown(`---\n\n`);
-            stream.markdown(`## 🔒 Step 2/4: Security Review (SFI Mapped)\n\n`);
-            stream.markdown(`> **Agent:** Security Reviewer\n\n`);
+            progress('🔒 Step 2/4: Security review with SFI mapping...');
+            markdown(`---\n\n`);
+            markdown(`## 🔒 Step 2/4: Security Review (SFI Mapped)\n\n`);
+            markdown(`> **Agent:** Security Reviewer\n\n`);
 
             const securityResult = await this.sk.invokeFunction<string>(
                 'reviewSecurity',
@@ -488,15 +493,15 @@ export class SKOrchestrator {
             
             // Display cleaned output (without REVIEW_DATA), keep raw for parsing
             const securityDisplay = this.stripReviewDataForDisplay(securityResult || '');
-            stream.markdown(`${securityDisplay || 'No security issues found'}\n\n`);
+            markdown(`${securityDisplay || 'No security issues found'}\n\n`);
             allRawOutputs += (securityResult || '') + '\n\n';
             this.sk.logHandoff('security-reviewer', 'duplicate-detector', 'Security review complete');
 
             // Step 3: Duplicate Detection Agent
-            stream.progress('🔄 Step 3/4: Detecting code duplicates...');
-            stream.markdown(`---\n\n`);
-            stream.markdown(`## 🔄 Step 3/4: Duplicate Code Detection\n\n`);
-            stream.markdown(`> **Agent:** DRY Analyzer\n\n`);
+            progress('🔄 Step 3/4: Detecting code duplicates...');
+            markdown(`---\n\n`);
+            markdown(`## 🔄 Step 3/4: Duplicate Code Detection\n\n`);
+            markdown(`> **Agent:** DRY Analyzer\n\n`);
 
             const duplicateResult = await this.sk.invokeFunction<string>(
                 'detectDuplicates',
@@ -514,29 +519,44 @@ export class SKOrchestrator {
             
             // Display cleaned output (without REVIEW_DATA), keep raw for parsing
             const duplicateDisplay = this.stripReviewDataForDisplay(duplicateResult || '');
-            stream.markdown(`${duplicateDisplay || 'No duplicates found'}\n\n`);
+            markdown(`${duplicateDisplay || 'No duplicates found'}\n\n`);
             allRawOutputs += (duplicateResult || '') + '\n\n';
             this.sk.logHandoff('duplicate-detector', 'test-suggester', 'Duplicate detection complete');
 
             // Step 4: Unit Test Suggestion Agent
-            stream.progress('🧪 Step 4/4: Generating unit test suggestions...');
-            stream.markdown(`---\n\n`);
-            stream.markdown(`## 🧪 Step 4/4: Unit Test Suggestions\n\n`);
-            stream.markdown(`> **Agent:** Test Generator\n\n`);
+            progress('🧪 Step 4/4: Generating unit test suggestions...');
+            markdown(`---\n\n`);
+            markdown(`## 🧪 Step 4/4: Unit Test Suggestions\n\n`);
+            markdown(`> **Agent:** Test Generator\n\n`);
 
-            // Filter to non-test files only
-            const nonTestFiles = filesToReview.filter(f => 
-                !f.path.includes('.test.') && 
-                !f.path.includes('.spec.') && 
-                !f.path.includes('__tests__')
-            ).slice(0, 3);
+            const isTestFile = (filePath: string): boolean => {
+                const p = (filePath || '').toLowerCase();
 
-            if (nonTestFiles.length > 0) {
+                // Folder-based conventions
+                if (p.includes('/test/') || p.includes('\\test\\') || p.includes('/tests/') || p.includes('\\tests\\') || p.includes('__tests__')) return true;
+
+                // Common filename conventions
+                if (p.includes('.test.') || p.includes('.spec.') || p.endsWith('test.cs') || p.endsWith('tests.cs')) return true;
+
+                // C# test project naming conventions
+                if (p.includes('.tests/') || p.includes('.tests\\') || p.includes('.tests.')) return true;
+                if (p.endsWith('.tests.csproj')) return true;
+
+                return false;
+            };
+
+            // Prefer production files (changed code) for missing-test generation.
+            // If a batch only contains test files, fall back to suggesting improvements.
+            const candidateProdFiles = filesToReview.filter(f => !isTestFile(f.path)).slice(0, 3);
+            const candidateTestFiles = filesToReview.filter(f => isTestFile(f.path)).slice(0, 3);
+            const filesForTestAgent = candidateProdFiles.length ? candidateProdFiles : candidateTestFiles;
+
+            if (filesForTestAgent.length > 0) {
                 const testResult = await this.sk.invokeFunction<string>(
                     'suggestUnitTests',
                     'ReviewerPlugin',
                     {
-                        files: nonTestFiles.map(f => ({
+                        files: filesForTestAgent.map(f => ({
                             path: f.path,
                             content: f.content,
                             changeType: f.changeType
@@ -548,10 +568,10 @@ export class SKOrchestrator {
                 
                 // Display cleaned output (without REVIEW_DATA), keep raw for parsing
                 const testDisplay = this.stripReviewDataForDisplay(testResult || '');
-                stream.markdown(`${testDisplay || 'No test suggestions'}\n\n`);
+                markdown(`${testDisplay || 'No test suggestions'}\n\n`);
                 allRawOutputs += (testResult || '') + '\n\n';
             } else {
-                stream.markdown(`*All files are test files - no additional tests needed*\n\n`);
+                markdown(`*All files are test files - no additional tests needed*\n\n`);
             }
 
             // Parse all REVIEW_DATA from aggregated outputs using the comprehensive parser
@@ -559,22 +579,24 @@ export class SKOrchestrator {
             allReviews.push(...parsedComments);
 
             // Summary
-            stream.markdown(`---\n\n`);
-            stream.markdown(`## 📊 Review Summary\n\n`);
+            markdown(`---\n\n`);
+            markdown(`## 📊 Review Summary\n\n`);
             
             const criticalCount = allReviews.filter(r => r.severity === 'critical').length;
             const warningCount = allReviews.filter(r => r.severity === 'warning').length;
             const suggestionCount = allReviews.filter(r => r.severity === 'suggestion').length;
             
-            stream.markdown(`| Severity | Count |\n`);
-            stream.markdown(`|----------|-------|\n`);
-            stream.markdown(`| 🔴 Critical | ${criticalCount} |\n`);
-            stream.markdown(`| 🟡 Warning | ${warningCount} |\n`);
-            stream.markdown(`| 🔵 Suggestion | ${suggestionCount} |\n`);
-            stream.markdown(`| **Total** | **${allReviews.length}** |\n\n`);
+            markdown(`| Severity | Count |\n`);
+            markdown(`|----------|-------|\n`);
+            markdown(`| 🔴 Critical | ${criticalCount} |\n`);
+            markdown(`| 🟡 Warning | ${warningCount} |\n`);
+            markdown(`| 🔵 Suggestion | ${suggestionCount} |\n`);
+            markdown(`| **Total** | **${allReviews.length}** |\n\n`);
 
             // Show agent coordination
-            this.showMemoryBank(stream);
+            if (out) {
+                this.showMemoryBank(out);
+            }
 
             return {
                 success: true,
@@ -586,7 +608,7 @@ export class SKOrchestrator {
             const errorMsg = error instanceof Error ? error.message : String(error);
             this.sk.logError('orchestrator', `Code review workflow failed: ${errorMsg}`);
             
-            stream.markdown(`\n❌ **Error:** ${errorMsg}\n`);
+            markdown(`\n❌ **Error:** ${errorMsg}\n`);
             
             return {
                 success: false,

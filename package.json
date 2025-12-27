@@ -529,6 +529,23 @@
           "default": 500,
           "description": "Max PRs to fetch per project when building the semantic index."
         },
+        "micy.prs.indexFetchPageSize": {
+          "type": "number",
+          "default": 500,
+          "minimum": 1,
+          "maximum": 1000,
+          "description": "PR fetch page size (batch size) used during indexing. Higher values reduce ADO requests and can speed up indexing; if you see API errors/timeouts, lower this (e.g., 100)."
+        },
+        "micy.prs.useAdoSdkForIndexing": {
+          "type": "boolean",
+          "default": false,
+          "description": "Use azure-devops-node-api SDK for PR listing while building the semantic index (A/B compare vs REST paging)."
+        },
+        "micy.prs.useAdoQueryScopedSearch": {
+          "type": "boolean",
+          "default": false,
+          "description": "When enabled, /prs fetches ALL PRs matching the query from ADO (server-side searchText, status=all, all branches), builds a query-scoped semantic index, and searches that. This avoids missing older PRs due to global indexing windows/caps, but requires network calls per query."
+        },
         "micy.prs.indexProjects": {
           "type": "array",
           "default": [],
@@ -596,6 +613,24 @@
             "type": "string"
           },
           "description": "Microsoft SSO scopes to request for ECS access token (environment-specific). Example: api://<app-id>/.default"
+        },
+
+        "micy.review.validationEnabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "After generating review comments, run a second-pass validation step (higher-tier model when available) to drop stylistic/noisy or non-purpose-aligned comments."
+        },
+        "micy.review.validationModelFamilies": {
+          "type": "array",
+          "default": [
+            "o1",
+            "gpt-4.1",
+            "gpt-4o"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "Copilot model family priority order used for validation. First available model is used."
         }
       }
     }
@@ -616,6 +651,7 @@
   },
   "devDependencies": {
     "@types/mocha": "^10.0.9",
+    "@types/diff": "^5.2.0",
     "@types/node": "20.x",
     "@types/vscode": "^1.95.0",
     "@typescript-eslint/eslint-plugin": "^8.10.0",
@@ -631,7 +667,9 @@
     "@xenova/transformers": "^2.17.2",
     "@azure/identity": "^4.13.0",
     "axios": "^1.6.0",
+    "azure-devops-node-api": "^14.0.1",
     "azure-kusto-data": "^7.0.3",
+    "diff": "^7.0.0",
     "semantic-kernel": "^0.3.0"
   }
 }

@@ -1,4 +1,8 @@
 import * as vscode from 'vscode';
+import * as azdev from 'azure-devops-node-api';
+import type * as GitApi from 'azure-devops-node-api/GitApi';
+import * as GitInterfaces from 'azure-devops-node-api/interfaces/GitInterfaces';
+import type { WebApi } from 'azure-devops-node-api/WebApi';
 
 export interface AdoProjectRef {
     id: string;
@@ -44,7 +48,7 @@ export async function resolveRepositoryIdByName(
 
     // Fast path: direct repository lookup.
     try {
-        const url = `${org}/${encodeURIComponent(project)}/_apis/git/repositories/${encodeURIComponent(name)}?api-version=7.0`;
+        const url = `${org}/${encodeAdoPathSegment(project)}/_apis/git/repositories/${encodeAdoPathSegment(name)}?api-version=7.0`;
         const repo = await fetchJson<any>(url, headers, token);
         const id = repo?.id;
         return typeof id === 'string' && id.trim() ? id.trim() : undefined;
@@ -54,7 +58,7 @@ export async function resolveRepositoryIdByName(
 
     // Fallback: list repositories and match by name.
     try {
-        const url = `${org}/${encodeURIComponent(project)}/_apis/git/repositories?api-version=7.0`;
+        const url = `${org}/${encodeAdoPathSegment(project)}/_apis/git/repositories?api-version=7.0`;
         const data = await fetchJson<{ value?: Array<{ id: string; name: string }> }>(url, headers, token);
         const match = (data.value ?? []).find(r => (r?.name || '').toLowerCase() === name.toLowerCase());
         return match?.id?.trim() || undefined;
@@ -72,7 +76,7 @@ export async function getPullRequestRef(
     token: vscode.CancellationToken
 ): Promise<AdoPullRequestRef> {
     const org = normalizeOrgUrl(organization);
-    const url = `${org}/${encodeURIComponent(project)}/_apis/git/repositories/${encodeURIComponent(repoId)}/pullRequests/${pullRequestId}?api-version=7.0`;
+    const url = `${org}/${encodeAdoPathSegment(project)}/_apis/git/repositories/${encodeAdoPathSegment(repoId)}/pullRequests/${pullRequestId}?api-version=7.0`;
     const pr = await fetchJson<any>(url, headers, token);
 
     const repoName = String(pr?.repository?.name ?? '');
@@ -123,6 +127,27 @@ export interface AdoPullRequestListOptions {
 function normalizeOrgUrl(org: string): string {
     const trimmed = (org || '').trim().replace(/\/+$/, '');
     return trimmed;
+}
+
+function encodeAdoPathSegment(input: string): string {
+    const raw = String(input ?? '').trim();
+    if (!raw) return '';
+    // Avoid double-encoding: decode once if possible, then encode.
+    try {
+        return encodeURIComponent(decodeURIComponent(raw));
+    } catch {
+        return encodeURIComponent(raw);
+    }
+}
+
+function getConfiguredPrFetchPageSize(hardLimit: number): number {
+    // Larger page sizes drastically reduce the number of ADO calls during indexing.
+    // ADO tenants can have different practical limits; clamp to a reasonable max.
+    const cfg = vscode.workspace.getConfiguration('micy');
+    const raw = Number(cfg.get('prs.indexFetchPageSize', 500));
+    const desired = Number.isFinite(raw) ? Math.floor(raw) : 500;
+    const clamped = Math.max(1, Math.min(1000, desired));
+    return Math.max(1, Math.min(clamped, Math.max(1, hardLimit)));
 }
 
 const DEFAULT_STOPWORDS = new Set([
@@ -403,6 +428,451 @@ export interface AdoProjectPullRequestIteratorOptions {
     onDebug?: (e: { event: string; data?: any }) => void;
 }
 
+function tryExtractBearerToken(authHeader: string | undefined): string | undefined {
+    const h = (authHeader || '').trim();
+    if (!h) return undefined;
+    if (/^bearer\s+/i.test(h)) return h.replace(/^bearer\s+/i, '').trim() || undefined;
+    return undefined;
+}
+
+function tryExtractPatFromBasicHeader(authHeader: string | undefined): string | undefined {
+    const h = (authHeader || '').trim();
+    if (!h) return undefined;
+    if (!/^basic\s+/i.test(h)) return undefined;
+    const b64 = h.replace(/^basic\s+/i, '').trim();
+    if (!b64) return undefined;
+    try {
+        const decoded = Buffer.from(b64, 'base64').toString('utf8');
+        // ADO PAT basic auth commonly uses ":<PAT>".
+        const idx = decoded.indexOf(':');
+        if (idx === -1) return undefined;
+        const pat = decoded.slice(idx + 1).trim();
+        return pat || undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+async function getGitApiFromHeaders(organization: string, headers: Record<string, string>): Promise<GitApi.IGitApi> {
+    const org = normalizeOrgUrl(organization);
+    const authHeader = headers?.Authorization || headers?.authorization;
+    const bearer = tryExtractBearerToken(authHeader);
+    const pat = bearer ? undefined : tryExtractPatFromBasicHeader(authHeader);
+
+    if (bearer) {
+        const handler = azdev.getBearerHandler(bearer);
+        const webApi = new azdev.WebApi(org, handler);
+        return await webApi.getGitApi();
+    }
+    if (pat) {
+        const handler = azdev.getPersonalAccessTokenHandler(pat);
+        const webApi = new azdev.WebApi(org, handler);
+        return await webApi.getGitApi();
+    }
+
+    throw new Error('Unable to create ADO SDK client: Authorization header must be Bearer or Basic(PAT).');
+}
+
+async function getWebApiFromHeaders(organization: string, headers: Record<string, string>): Promise<WebApi> {
+    const org = normalizeOrgUrl(organization);
+    const authHeader = headers?.Authorization || headers?.authorization;
+    const bearer = tryExtractBearerToken(authHeader);
+    const pat = bearer ? undefined : tryExtractPatFromBasicHeader(authHeader);
+
+    if (bearer) {
+        const handler = azdev.getBearerHandler(bearer);
+        return new azdev.WebApi(org, handler);
+    }
+    if (pat) {
+        const handler = azdev.getPersonalAccessTokenHandler(pat);
+        return new azdev.WebApi(org, handler);
+    }
+
+    throw new Error('Unable to create ADO SDK client: Authorization header must be Bearer or Basic(PAT).');
+}
+
+export interface AdoProjectPullRequestTextSearchIteratorOptions extends AdoProjectPullRequestIteratorOptions {
+    /** Server-side text filter (ADO searchCriteria.searchText). */
+    searchText: string;
+}
+
+/**
+ * SDK-based PR iterator using the typed-rest-client inside azure-devops-node-api.
+ * Fetches PRs matching `searchCriteria.searchText` across ALL statuses and ALL branches.
+ */
+export async function* iterateProjectPullRequestsBySearchTextSdk(
+    organization: string,
+    project: string,
+    headers: Record<string, string>,
+    token: vscode.CancellationToken,
+    options: AdoProjectPullRequestTextSearchIteratorOptions
+): AsyncGenerator<AdoPullRequestRef, void, void> {
+    const org = normalizeOrgUrl(organization);
+    const searchText = (options.searchText || '').trim();
+    if (!searchText) return;
+
+    const hardLimit = Math.max(1, Math.min(options.perProjectLimit, 200_000));
+    const pageSize = getConfiguredPrFetchPageSize(hardLimit);
+    const cutoffMs = typeof options.cutoffMs === 'number' ? options.cutoffMs : undefined;
+    const stopAtMs = options.stopAtOrBeforeCreationDateUtc ? Date.parse(options.stopAtOrBeforeCreationDateUtc) : NaN;
+    const stopAtValid = Number.isFinite(stopAtMs);
+
+    const debug = (event: string, data?: any) => {
+        try { options.onDebug?.({ event, data }); } catch { /* ignore */ }
+    };
+
+    if (token.isCancellationRequested) return;
+
+    let webApi: WebApi;
+    try {
+        webApi = await getWebApiFromHeaders(org, headers);
+    } catch (e) {
+        debug('sdkSearch.init.error', { error: e instanceof Error ? { message: e.message } : String(e) });
+        throw e;
+    }
+
+    const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+    const fetchWithRetry = async (args: { skip?: number; continuationToken?: string }) => {
+        const maxAttempts = 4;
+        let lastErr: any;
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            if (token.isCancellationRequested) throw new Error('Cancelled');
+
+            const url = new URL(`${org}/${encodeAdoPathSegment(project)}/_apis/git/pullrequests`);
+            // Use preview API when using searchText.
+            url.searchParams.set('api-version', '7.1-preview.1');
+            url.searchParams.set('searchCriteria.status', 'all');
+            url.searchParams.set('searchCriteria.searchText', searchText);
+            url.searchParams.set('searchCriteria.top', String(pageSize));
+
+            if (args.continuationToken) {
+                url.searchParams.set('continuationToken', args.continuationToken);
+            } else {
+                url.searchParams.set('searchCriteria.skip', String(Math.max(0, args.skip ?? 0)));
+            }
+
+            try {
+                const res: any = await (webApi as any).rest.get(url.toString());
+                const continuation = res?.headers?.['x-ms-continuationtoken'] ?? res?.headers?.['X-MS-ContinuationToken'] ?? undefined;
+                const json = res?.result as { value?: any[] };
+                return { url: url.toString(), json, continuation };
+            } catch (e) {
+                lastErr = e;
+                debug('sdkSearch.page.fetch.error', {
+                    attempt,
+                    maxAttempts,
+                    skip: args.skip,
+                    continuationTokenPresent: Boolean(args.continuationToken),
+                    error: e instanceof Error ? { message: e.message } : String(e)
+                });
+                const backoff = Math.min(8000, 250 * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 200);
+                await sleep(backoff);
+            }
+        }
+        throw lastErr;
+    };
+
+    let fetched = 0;
+    let mode: 'unknown' | 'skip' | 'continuation' = 'unknown';
+    let continuationToken: string | undefined;
+    let prevSignature: string | undefined;
+    let sameSignaturePages = 0;
+
+    debug('sdkSearch.paging.start', { project, pageSize, hardLimit });
+
+    let skip = 0;
+    while (fetched < hardLimit) {
+        if (token.isCancellationRequested) return;
+
+        const usingContinuation = mode === 'continuation' || Boolean(continuationToken);
+        const args = usingContinuation ? { continuationToken } : { skip };
+
+        let resp: { url: string; json: { value?: any[] }; continuation?: string };
+        try {
+            resp = await fetchWithRetry(args);
+        } catch (e) {
+            debug('sdkSearch.page.fetch.fatal', {
+                mode,
+                skip,
+                continuationTokenPresent: Boolean(continuationToken),
+                error: e instanceof Error ? { message: e.message, stack: e.stack } : String(e)
+            });
+            throw e;
+        }
+
+        if (mode === 'unknown') {
+            if (resp.continuation) {
+                mode = 'continuation';
+                continuationToken = resp.continuation;
+            } else {
+                mode = 'skip';
+            }
+            debug('sdkSearch.paging.mode', { mode, firstContinuationPresent: Boolean(resp.continuation) });
+        } else if (mode === 'continuation') {
+            continuationToken = resp.continuation;
+        } else if (mode === 'skip' && resp.continuation) {
+            // Some ADO endpoints start returning continuation tokens only after a few pages.
+            // If we stay in skip mode, skip may be ignored and we can receive repeated pages.
+            mode = 'continuation';
+            continuationToken = resp.continuation;
+            debug('sdkSearch.paging.mode.switchToContinuation', { skip, continuationTokenPresent: true });
+        }
+
+        const items = resp.json.value ?? [];
+        if (!items.length) {
+            debug('sdkSearch.paging.stop.emptyPage', { mode, skip, continuationTokenPresent: Boolean(continuationToken) });
+            return;
+        }
+
+        const firstId = Number(items[0]?.pullRequestId);
+        const lastId = Number(items[items.length - 1]?.pullRequestId);
+        const signature = `${firstId}|${lastId}|${items.length}`;
+        if (signature === prevSignature) {
+            sameSignaturePages++;
+        } else {
+            sameSignaturePages = 0;
+            prevSignature = signature;
+        }
+
+        debug('sdkSearch.page.fetched', {
+            mode,
+            skip,
+            items: items.length,
+            firstId: Number.isFinite(firstId) ? firstId : undefined,
+            lastId: Number.isFinite(lastId) ? lastId : undefined,
+            continuationTokenPresent: Boolean(resp.continuation),
+            sameSignaturePages
+        });
+
+        // Some ADO tenants ignore skip and/or return unstable continuation behavior, which can cause
+        // repeated identical pages (infinite loop risk). In query-scoped search we prefer returning
+        // partial results from already-fetched pages over failing or falling back to full project scans.
+        if (sameSignaturePages >= 2) {
+            debug('sdkSearch.paging.unstable.stop', {
+                project,
+                mode,
+                skip,
+                continuationTokenPresent: Boolean(continuationToken),
+                signature,
+                sameSignaturePages
+            });
+            return;
+        }
+
+        for (const pr of items) {
+            if (token.isCancellationRequested) return;
+            if (fetched >= hardLimit) return;
+
+            const prId = Number(pr?.pullRequestId);
+            const repoId = String(pr?.repository?.id ?? '');
+            const repoName = String(pr?.repository?.name ?? '');
+            const title = String(pr?.title ?? '');
+            if (!Number.isFinite(prId) || !repoId || !title) continue;
+
+            const webUrl = typeof pr?._links?.web?.href === 'string' ? pr._links.web.href : undefined;
+            const creationDate = typeof pr?.creationDate === 'string' ? pr.creationDate : undefined;
+            const createdMs = creationDate ? Date.parse(creationDate) : NaN;
+
+            if (cutoffMs !== undefined && Number.isFinite(createdMs) && createdMs < cutoffMs) return;
+            if (stopAtValid && Number.isFinite(createdMs) && createdMs <= stopAtMs) return;
+
+            fetched++;
+            if (fetched % 25 === 0 || fetched === 1) {
+                try { options.onProgress?.({ fetchedInProject: fetched, perProjectLimit: hardLimit }); } catch { /* ignore */ }
+            }
+
+            yield {
+                organization: org,
+                project,
+                repoId,
+                repoName,
+                pullRequestId: prId,
+                title,
+                description: typeof pr?.description === 'string' ? pr.description : undefined,
+                status: typeof pr?.status === 'string' ? pr.status : undefined,
+                createdBy: pr?.createdBy ? {
+                    displayName: pr.createdBy.displayName,
+                    uniqueName: pr.createdBy.uniqueName,
+                    id: pr.createdBy.id
+                } : undefined,
+                creationDate,
+                url: pr?.url,
+                webUrl
+            };
+        }
+
+        // In skip mode, never assume "items < requested pageSize" means last page.
+        // Some ADO tenants cap results per request (e.g., always returning 100) even when top is higher.
+        // We stop only when the next request returns an empty page.
+        if (mode === 'skip') {
+            skip += items.length;
+        }
+
+        if (mode === 'continuation' && !continuationToken) {
+            debug('sdkSearch.paging.stop.noContinuationToken', { mode, skip });
+            return;
+        }
+    }
+}
+
+/**
+ * SDK-based PR iterator (azure-devops-node-api). Intended for A/B comparisons against REST paging.
+ */
+export async function* iterateProjectPullRequestsSdk(
+    organization: string,
+    project: string,
+    headers: Record<string, string>,
+    token: vscode.CancellationToken,
+    options: AdoProjectPullRequestIteratorOptions
+): AsyncGenerator<AdoPullRequestRef, void, void> {
+    const org = normalizeOrgUrl(organization);
+    const hardLimit = Math.max(1, Math.min(options.perProjectLimit, 200_000));
+    const pageSize = getConfiguredPrFetchPageSize(hardLimit);
+    const cutoffMs = typeof options.cutoffMs === 'number' ? options.cutoffMs : undefined;
+    const stopAtMs = options.stopAtOrBeforeCreationDateUtc ? Date.parse(options.stopAtOrBeforeCreationDateUtc) : NaN;
+    const stopAtValid = Number.isFinite(stopAtMs);
+
+    const debug = (event: string, data?: any) => {
+        try { options.onDebug?.({ event, data }); } catch { /* ignore */ }
+    };
+
+    // Lazy init so we don't create the client if the token is already cancelled.
+    if (token.isCancellationRequested) return;
+
+    let git: GitApi.IGitApi;
+    try {
+        git = await getGitApiFromHeaders(org, headers);
+    } catch (e) {
+        debug('sdk.init.error', { error: e instanceof Error ? { message: e.message } : String(e) });
+        throw e;
+    }
+
+    // NOTE: We keep the same safety checks as the REST path.
+    let fetched = 0;
+    let prevSignature: string | undefined;
+    let sameSignaturePages = 0;
+
+    // Some ADO APIs are eventually consistent; retries here can help reduce transient failures.
+    const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+    const fetchWithRetry = async (skip: number): Promise<any[]> => {
+        const maxAttempts = 4;
+        let lastErr: any;
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            if (token.isCancellationRequested) throw new Error('Cancelled');
+            try {
+                // Use search criteria similar to REST: status=all.
+                const criteria: GitInterfaces.GitPullRequestSearchCriteria = { status: GitInterfaces.PullRequestStatus.All };
+                // IGitApi.getPullRequestsByProject(project, criteria, maxCommentLength?, skip?, top?)
+                const prs = await git.getPullRequestsByProject(project, criteria, undefined, skip, pageSize);
+                return Array.isArray(prs) ? prs : [];
+            } catch (e) {
+                lastErr = e;
+                debug('sdk.page.fetch.error', {
+                    attempt,
+                    maxAttempts,
+                    skip,
+                    error: e instanceof Error ? { message: e.message } : String(e)
+                });
+                const backoff = Math.min(8000, 250 * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 200);
+                await sleep(backoff);
+            }
+        }
+        throw lastErr;
+    };
+
+    debug('sdk.paging.start', { project, pageSize, hardLimit });
+
+    let skip = 0;
+    while (fetched < hardLimit) {
+        if (token.isCancellationRequested) return;
+
+        let items: any[];
+        try {
+            items = await fetchWithRetry(skip);
+        } catch (e) {
+            debug('sdk.page.fetch.fatal', {
+                skip,
+                error: e instanceof Error ? { message: e.message, stack: e.stack } : String(e)
+            });
+            throw e;
+        }
+
+        if (!items.length) {
+            debug('sdk.paging.stop.emptyPage', { skip });
+            return;
+        }
+
+        const firstId = Number(items[0]?.pullRequestId);
+        const lastId = Number(items[items.length - 1]?.pullRequestId);
+        const signature = `${firstId}|${lastId}|${items.length}`;
+        if (signature === prevSignature) {
+            sameSignaturePages++;
+        } else {
+            sameSignaturePages = 0;
+            prevSignature = signature;
+        }
+        debug('sdk.page.fetched', {
+            skip,
+            items: items.length,
+            firstId: Number.isFinite(firstId) ? firstId : undefined,
+            lastId: Number.isFinite(lastId) ? lastId : undefined,
+            sameSignaturePages
+        });
+
+        if (sameSignaturePages >= 2) {
+            throw new Error(`ADO PR paging appears unstable/ignored for project '${project}' even via SDK (received identical pages repeatedly with skip=${skip}).`);
+        }
+
+        for (const pr of items) {
+            if (token.isCancellationRequested) return;
+            if (fetched >= hardLimit) return;
+
+            const prId = Number(pr?.pullRequestId);
+            const repoId = String(pr?.repository?.id ?? '');
+            const repoName = String(pr?.repository?.name ?? '');
+            const title = String(pr?.title ?? '');
+            if (!Number.isFinite(prId) || !repoId || !title) continue;
+
+            const webUrl = typeof pr?._links?.web?.href === 'string' ? pr._links.web.href : undefined;
+            const creationDate = typeof pr?.creationDate === 'string' ? pr.creationDate : undefined;
+            const createdMs = creationDate ? Date.parse(creationDate) : NaN;
+
+            if (cutoffMs !== undefined && Number.isFinite(createdMs) && createdMs < cutoffMs) return;
+            if (stopAtValid && Number.isFinite(createdMs) && createdMs <= stopAtMs) return;
+
+            fetched++;
+            if (fetched % 25 === 0 || fetched === 1) {
+                try { options.onProgress?.({ fetchedInProject: fetched, perProjectLimit: hardLimit }); } catch { /* ignore */ }
+            }
+
+            yield {
+                organization: org,
+                project,
+                repoId,
+                repoName,
+                pullRequestId: prId,
+                title,
+                description: typeof pr?.description === 'string' ? pr.description : undefined,
+                status: typeof pr?.status === 'string' ? pr.status : undefined,
+                createdBy: pr?.createdBy ? {
+                    displayName: pr.createdBy.displayName,
+                    uniqueName: pr.createdBy.uniqueName,
+                    id: pr.createdBy.id
+                } : undefined,
+                creationDate,
+                url: pr?.url,
+                webUrl
+            };
+        }
+
+        // Never assume "items < requested pageSize" means last page.
+        // Some ADO tenants cap results per request even when `top` is higher.
+        // We stop only when the next request returns an empty page.
+        skip += items.length;
+    }
+}
+
 /**
  * Streams PRs for a given project (newest-first), with optional stop conditions.
  * Useful for incremental indexing so we don't page older PRs we already indexed.
@@ -417,8 +887,8 @@ export async function* iterateProjectPullRequests(
     const org = normalizeOrgUrl(organization);
     // Safety ceiling to avoid runaway indexing for very large projects.
     // Keep this aligned with default extension settings (which can be higher than 10k).
-    const hardLimit = Math.max(1, Math.min(options.perProjectLimit, 50_000));
-    const pageSize = Math.max(1, Math.min(100, hardLimit));
+    const hardLimit = Math.max(1, Math.min(options.perProjectLimit, 200_000));
+    const pageSize = getConfiguredPrFetchPageSize(hardLimit);
     const cutoffMs = typeof options.cutoffMs === 'number' ? options.cutoffMs : undefined;
     const stopAtMs = options.stopAtOrBeforeCreationDateUtc ? Date.parse(options.stopAtOrBeforeCreationDateUtc) : NaN;
     const stopAtValid = Number.isFinite(stopAtMs);
@@ -448,7 +918,7 @@ export async function* iterateProjectPullRequests(
     };
 
     const buildUrl = (args: { skip?: number; continuationToken?: string }) => {
-        const url = new URL(`${org}/${encodeURIComponent(project)}/_apis/git/pullrequests`);
+        const url = new URL(`${org}/${encodeAdoPathSegment(project)}/_apis/git/pullrequests`);
         url.searchParams.set('api-version', '7.0');
         url.searchParams.set('searchCriteria.status', 'all');
         url.searchParams.set('searchCriteria.top', String(pageSize));
@@ -492,7 +962,8 @@ export async function* iterateProjectPullRequests(
     let prevSignature: string | undefined;
     let sameSignaturePages = 0;
 
-    for (let skip = 0; fetched < hardLimit; skip += pageSize) {
+    let skip = 0;
+    while (fetched < hardLimit) {
         if (token.isCancellationRequested) return;
 
         const usingContinuation = mode === 'continuation' || Boolean(continuationToken);
@@ -525,6 +996,12 @@ export async function* iterateProjectPullRequests(
             debug('paging.mode', { mode, firstContinuationPresent: Boolean(resp.continuation) });
         } else if (mode === 'continuation') {
             continuationToken = resp.continuation;
+        } else if (mode === 'skip' && resp.continuation) {
+            // Some ADO endpoints start returning continuation tokens only after a few pages.
+            // If we stay in skip mode, skip may be ignored and we can receive repeated pages.
+            mode = 'continuation';
+            continuationToken = resp.continuation;
+            debug('paging.mode.switchToContinuation', { skip, continuationTokenPresent: true });
         }
 
         const items = resp.json.value ?? [];
@@ -601,9 +1078,11 @@ export async function* iterateProjectPullRequests(
             };
         }
 
-        if (items.length < pageSize) {
-            debug('paging.stop.lastPage', { mode, skip, items: items.length, pageSize });
-            return;
+        // In skip mode, never assume "items < requested pageSize" means last page.
+        // Some ADO tenants cap results per request even when `$top` is higher.
+        // We stop only when the next request returns an empty page.
+        if (mode === 'skip') {
+            skip += items.length;
         }
 
         // Continuation paging ends when token is absent.
@@ -625,11 +1104,11 @@ async function listProjectPullRequests(
     const org = normalizeOrgUrl(organization);
     // ADO supports paging via skip/top; allow higher per-project limits for date-window indexing.
     // Keep a safety ceiling to avoid runaway indexing across very large projects.
-    const hardLimit = Math.max(1, Math.min(perProjectLimit, 50_000));
-    const pageSize = Math.max(1, Math.min(100, hardLimit));
+    const hardLimit = Math.max(1, Math.min(perProjectLimit, 200_000));
+    const pageSize = getConfiguredPrFetchPageSize(hardLimit);
 
     const fetchPage = async (skip: number, text?: string) => {
-        const url = new URL(`${org}/${encodeURIComponent(project)}/_apis/git/pullrequests`);
+        const url = new URL(`${org}/${encodeAdoPathSegment(project)}/_apis/git/pullrequests`);
         // Use a preview API when using searchText (some tenants gate this).
         const apiVersion = (text && text.trim()) ? '7.1-preview.1' : '7.0';
         url.searchParams.set('api-version', apiVersion);
@@ -647,7 +1126,8 @@ async function listProjectPullRequests(
     let skipSupported = true;
 
     const allRaw: any[] = [];
-    for (let skip = 0; allRaw.length < hardLimit; skip += pageSize) {
+    let skip = 0;
+    while (allRaw.length < hardLimit) {
         let page: { value?: any[] };
         try {
             page = await fetchPage(skip, useSearchText ? searchText : undefined);
@@ -655,7 +1135,7 @@ async function listProjectPullRequests(
             // If skip or searchText not supported, degrade gracefully.
             if (useSearchText) {
                 useSearchText = false;
-                skip = -pageSize; // restart loop at 0
+                skip = 0; // restart loop at 0
                 allRaw.length = 0;
                 continue;
             }
@@ -663,7 +1143,7 @@ async function listProjectPullRequests(
                 skipSupported = false;
                 // Try once without skip (single page only).
                 try {
-                    const url = new URL(`${org}/${encodeURIComponent(project)}/_apis/git/pullrequests`);
+                    const url = new URL(`${org}/${encodeAdoPathSegment(project)}/_apis/git/pullrequests`);
                     url.searchParams.set('api-version', '7.0');
                     url.searchParams.set('searchCriteria.status', 'all');
                     url.searchParams.set('searchCriteria.top', String(pageSize));
@@ -678,10 +1158,14 @@ async function listProjectPullRequests(
         }
 
         const items = page.value ?? [];
+        if (!items.length) break;
         allRaw.push(...items);
 
         if (!skipSupported) break;
-        if (items.length < pageSize) break;
+
+        // Never assume "items < requested pageSize" means last page.
+        // Some ADO tenants cap results per request even when `$top` is higher.
+        skip += items.length;
     }
 
     const data = { value: allRaw.slice(0, hardLimit) };
@@ -759,9 +1243,8 @@ export async function searchPullRequestsAcrossProjects(
     });
 
     let candidates = sweep.flat();
-
-    if (!candidates.length) {
-        // Fallback: broad listing (still bounded) if searchText isn't supported/returns nothing.
+    const minCandidates = Math.max(25, Math.min(200, maxResults * 20));
+    if (candidates.length < minCandidates) {
         const broad = await runPool(orgProjectPairs, 5, async (p) => {
             try {
                 return await listProjectPullRequests(p.org, p.project, headers, token, perProjectPrLimit, undefined);

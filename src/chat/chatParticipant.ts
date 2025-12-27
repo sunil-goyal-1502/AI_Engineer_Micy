@@ -18,13 +18,16 @@ import {
 } from '../services/adoPrSearchService';
 import {
     buildPrSemanticIndex,
+    buildPrSemanticIndexForQuery,
     clearPrSemanticIndex,
     hasPrSemanticIndex,
     getPrSemanticIndexFilePath,
     getPrSemanticIndexSnapshot,
     showPrIndexDebugLogs,
-    searchPrSemanticIndex
+    searchPrSemanticIndex,
+    searchPrSemanticIndexForQuery
 } from '../services/prSemanticIndexService';
+import { buildPrFileReviewContext, isLineInRanges, type ReviewableRange } from '../services/prReviewDiff';
 import { 
     createAgentSystem, 
     AgentSystem, 
@@ -40,6 +43,47 @@ import {
     SetupAgent
 } from '../agents';
 
+type UnitTestValidationDecision = {
+    index: number;
+    keep: boolean;
+    reason?: string;
+    improvedComment?: string;
+};
+
+type UnitTestValidationLogEvent = {
+    ts: string;
+    runId: string;
+    event: string;
+    data: unknown;
+};
+
+class UnitTestValidationLogger {
+    private lines: string[] = [];
+
+    constructor(
+        public readonly runId: string,
+        public readonly dirUri: vscode.Uri,
+        public readonly fileUri: vscode.Uri
+    ) {}
+
+    log(event: string, data: unknown): void {
+        const entry: UnitTestValidationLogEvent = {
+            ts: new Date().toISOString(),
+            runId: this.runId,
+            event,
+            data
+        };
+        this.lines.push(JSON.stringify(entry));
+    }
+
+    async flush(): Promise<void> {
+        await vscode.workspace.fs.createDirectory(this.dirUri);
+        const text = this.lines.length ? `${this.lines.join('\n')}\n` : '';
+        const bytes = new TextEncoder().encode(text);
+        await vscode.workspace.fs.writeFile(this.fileUri, bytes);
+    }
+}
+
 const PARTICIPANT_ID = 'micy.aiEngineer';
 
 // Store review comments for posting to PR
@@ -54,6 +98,7 @@ interface ReviewComment {
     isDuplicate?: boolean;   // Whether this comment duplicates an existing PR comment
     existingAuthor?: string; // Who already made a similar comment
     isIgnored?: boolean;     // Whether user has chosen to ignore this comment
+    anchoredFromLine?: number; // Internal: original line before anchoring to a changed line
 }
 
 // Existing comments from PR threads
@@ -99,6 +144,19 @@ interface PRReviewData {
     comments: ReviewComment[];
     files?: Array<{ path: string; changeType: string; content?: string }>;
     title?: string;
+}
+
+interface PRChangedFile {
+    path: string;
+    changeType: string;
+    /** Full target content (right side) used by the diff webview */
+    content?: string;
+    /** Numbered snippet containing only changed hunks (right-side line numbers) */
+    reviewSnippet?: string;
+    /** Exact changed-only ranges on the right side (1-based, inclusive) */
+    changedRanges?: Array<{ start: number; end: number }>;
+    /** Ranges (1-based, inclusive) present in reviewSnippet */
+    reviewableRanges?: Array<{ start: number; end: number }>;
 }
 
 interface PRAddressReviewEdit {
@@ -160,6 +218,17 @@ function normalizeAdoRepoPath(input: string): string {
     return withSlashes.startsWith('/') ? withSlashes : `/${withSlashes}`;
 }
 
+function encodeAdoPathSegment(input: string): string {
+    const raw = String(input ?? '').trim();
+    if (!raw) return '';
+    // Avoid double-encoding: decode once if possible, then encode.
+    try {
+        return encodeURIComponent(decodeURIComponent(raw));
+    } catch {
+        return encodeURIComponent(raw);
+    }
+}
+
 /**
  * Helper function to get authorization headers for ADO API calls
  * Supports both Microsoft SSO and PAT authentication
@@ -206,7 +275,13 @@ function parseADOUrl(url: string): ParsedADOUrl | null {
         }
 
         const parsedUrl = new URL(url);
-        const pathParts = parsedUrl.pathname.split('/').filter(p => p);
+        const pathParts = parsedUrl.pathname.split('/').filter(p => p).map(p => {
+            try {
+                return decodeURIComponent(p);
+            } catch {
+                return p;
+            }
+        });
         
         let organization = config.organization;
         let project = '';
@@ -299,6 +374,30 @@ export class MicyChatParticipant implements vscode.Disposable {
     private skOrchestrator: SKOrchestrator | null = null;
     private reviewGuidelinesService: ReviewGuidelinesService | null = null;
     private ecsService: EcsService | null = null;
+
+    private createUnitTestValidationLogger(prUrl: string, prId: string | undefined): UnitTestValidationLogger | undefined {
+        try {
+            const workspaceUri = vscode.workspace.workspaceFolders?.[0]?.uri;
+            if (!workspaceUri) return undefined;
+
+            const safePrId = String(prId || 'unknown').replace(/[^a-zA-Z0-9_-]/g, '_');
+            const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+            const runId = `pr-${safePrId}-${stamp}`;
+
+            const dirUri = vscode.Uri.joinPath(workspaceUri, '.micy', 'review-logs', 'unit-test-validation');
+            const fileUri = vscode.Uri.joinPath(dirUri, `${runId}.jsonl`);
+
+            const logger = new UnitTestValidationLogger(runId, dirUri, fileUri);
+            logger.log('run_start', {
+                prUrl,
+                prId: prId ?? null,
+                workspace: workspaceUri.fsPath
+            });
+            return logger;
+        } catch {
+            return undefined;
+        }
+    }
 
     constructor(
         context: vscode.ExtensionContext,
@@ -1011,7 +1110,7 @@ ${mermaidCode}
             };
 
             const response = await fetch(
-                `${organization}/${project}/_apis/git/repositories/${lastReviewData.repoId}/pullRequests/${lastReviewData.prId}/threads?api-version=7.0`,
+                `${organization}/${encodeAdoPathSegment(project)}/_apis/git/repositories/${lastReviewData.repoId}/pullRequests/${lastReviewData.prId}/threads?api-version=7.0`,
                 {
                     method: 'POST',
                     headers,
@@ -1623,10 +1722,75 @@ ${mermaidCode}
             }
         }
 
+        // Optional query-scoped mode: fetch ALL PRs matching the query from ADO (server-side searchText),
+        // index only those PRs, then run semantic search on that result set.
+        const cfg = vscode.workspace.getConfiguration('micy');
+        const useAdoQueryScopedSearch = Boolean(cfg.get<boolean>('prs.useAdoQueryScopedSearch', false));
+        if (useAdoQueryScopedSearch) {
+            const projectsValue = cfg.get<unknown>('prs.indexProjects', []);
+            const projectNames = Array.isArray(projectsValue)
+                ? projectsValue.map(v => String(v).trim()).filter(Boolean)
+                : [];
+
+            stream.markdown('**Mode:** ADO query-scoped semantic search (fetch all matches, status=all, all branches)\n\n');
+            stream.progress('Fetching matching PRs from ADO and building query-scoped semantic index…');
+
+            try {
+                const build = await buildPrSemanticIndexForQuery(
+                    this.context,
+                    organization,
+                    headers,
+                    token,
+                    query,
+                    {
+                        // Query-scoped search should not be constrained by maxAgeDays unless the user wants it.
+                        maxAgeDays: undefined,
+                        perProjectPrLimit: 200_000,
+                        projectNames,
+                        onProgress: (u) => {
+                            if (token.isCancellationRequested) return;
+                            stream.progress(u.message);
+                        }
+                    }
+                );
+
+                const semanticHits = await searchPrSemanticIndexForQuery(this.context, build.indexKey, query, token, { topK: 12 });
+                const hits = semanticHits.map(h => ({ pr: h.pr, score: Math.round(h.score * 1000) / 1000, highlights: ['semantic', 'ado-query'] }));
+
+                if (!hits.length) {
+                    stream.markdown('No matching PRs found in your accessible projects (ADO query-scoped).\n');
+                    return {};
+                }
+
+                stream.markdown(`### Top Matches (Semantic) — ADO Query Results (${build.prCount} PRs indexed)\n\n`);
+                for (const hit of hits.slice(0, 5)) {
+                    const pr = hit.pr;
+                    const link = pr.webUrl ?? `${pr.organization}/${encodeURIComponent(pr.project)}/_git/${encodeURIComponent(pr.repoName)}/pullrequest/${pr.pullRequestId}`;
+                    const author = pr.createdBy?.displayName ?? pr.createdBy?.uniqueName ?? 'unknown';
+                    stream.markdown(`- [${pr.project}/${pr.repoName} #${pr.pullRequestId} — ${pr.title}](${link}) (score ${hit.score}, by ${author}; semantic)\n`);
+                }
+                return {};
+            } catch (e) {
+                const msg = e instanceof Error ? e.message : String(e);
+                stream.markdown(`❌ Failed to fetch/query-index PRs from ADO: ${msg}\n`);
+                return {};
+            }
+        }
+
         // Index-only flow:
         // - If index exists, search it.
         // - If index doesn't exist, build it from ADO (once) then search it.
-        const hasIndex = await hasPrSemanticIndex(this.context).catch(() => false);
+        const indexPath = getPrSemanticIndexFilePath(this.context);
+        let indexStat: vscode.FileStat | null = null;
+        try {
+            indexStat = await vscode.workspace.fs.stat(vscode.Uri.file(indexPath));
+        } catch {
+            indexStat = null;
+        }
+
+        const snapshot = await getPrSemanticIndexSnapshot(this.context).catch(() => null);
+        const hasIndex = Boolean(snapshot?.count);
+
         if (hasIndex) {
             stream.markdown('**Semantic index:** ✅ available\n\n');
             stream.button({ title: 'Rebuild PR Semantic Index', command: 'micy.prs.buildSemanticIndex' });
@@ -1638,7 +1802,17 @@ ${mermaidCode}
             stream.button({ title: 'Open PR Index Debug Logs', command: 'micy.prs.showIndexDebugLogs' });
             stream.markdown('\n');
         } else {
-            stream.markdown('**Semantic index:** ❌ not built yet\n\n');
+            if (indexStat) {
+                stream.markdown('**Semantic index:** ⚠️ index file exists but could not be read (it may be corrupted)\n\n');
+                stream.markdown('Tip: try clearing the index and rebuilding.\n\n');
+                stream.button({ title: 'Clear PR Semantic Index', command: 'micy.prs.clearSemanticIndex' });
+                stream.markdown('  ');
+                stream.button({ title: 'Rebuild PR Semantic Index', command: 'micy.prs.buildSemanticIndex' });
+                stream.markdown('\n\n');
+            } else {
+                stream.markdown('**Semantic index:** ❌ not built yet\n\n');
+            }
+
             stream.progress('Building semantic PR index (first run downloads model)...');
             try {
                 const cfg = vscode.workspace.getConfiguration('micy');
@@ -1646,6 +1820,40 @@ ${mermaidCode}
                 const maxAgeDays = Math.max(1, Number(cfg.get('prs.indexMaxAgeDays', 730)) || 730);
                 const rawMaxTotal = Number(cfg.get('prs.indexMaxTotal', 1000));
                 const maxTotal = Number.isFinite(rawMaxTotal) ? rawMaxTotal : 1000;
+
+                // Respect configured project selection for auto-build.
+                // If user never configured it, prompt BEFORE indexing (to avoid indexing everything by surprise).
+                const inspected = cfg.inspect<unknown>('prs.indexProjects');
+                const hasExplicitProjectSetting = inspected?.globalValue !== undefined;
+                if (!hasExplicitProjectSetting) {
+                    const pick = await vscode.window.showQuickPick(
+                        [
+                            { label: 'Index all accessible projects', description: 'Broader search; may take longer on first build' },
+                            { label: 'Select projects…', description: 'Choose which projects to include in PR indexing' }
+                        ],
+                        {
+                            title: 'Micy: PR Index Projects',
+                            placeHolder: 'Choose which projects to index for /prs'
+                        }
+                    );
+
+                    if (!pick) {
+                        stream.markdown('⚠️ Index build cancelled (no project selection).\n');
+                        return {};
+                    }
+
+                    if (pick.label === 'Select projects…') {
+                        await vscode.commands.executeCommand('micy.prs.selectIndexProjects');
+                    } else {
+                        // Persist explicit "all projects" to avoid reprompting.
+                        await cfg.update('prs.indexProjects', [], vscode.ConfigurationTarget.Global);
+                    }
+                }
+
+                const projectsValue = cfg.get<unknown>('prs.indexProjects', []);
+                const projectNames = Array.isArray(projectsValue)
+                    ? projectsValue.map(v => String(v).trim()).filter(Boolean)
+                    : [];
 
                 await buildPrSemanticIndex(
                     this.context,
@@ -1656,6 +1864,7 @@ ${mermaidCode}
                         perProjectPrLimit,
                         maxAgeDays,
                         maxTotal,
+                        projectNames,
                         onProgress: (u) => {
                             if (token.isCancellationRequested) return;
                             if (typeof u.percent === 'number') {
@@ -1687,6 +1896,46 @@ ${mermaidCode}
             const msg = e instanceof Error ? e.message : String(e);
             stream.markdown(`❌ Failed to search semantic index: ${msg}\n`);
             return {};
+        }
+
+        // If the global index doesn't find anything, fall back to a query-scoped index:
+        // fetch ALL PRs matching the query from ADO (SDK rest client), embed them, then search.
+        if (!hits.length) {
+            stream.markdown('No matches in the global semantic index. Fetching matching PRs from ADO (query-scoped)…\n\n');
+
+            const cfg = vscode.workspace.getConfiguration('micy');
+            const projectsValue = cfg.get<unknown>('prs.indexProjects', []);
+            const projectNames = Array.isArray(projectsValue)
+                ? projectsValue.map(v => String(v).trim()).filter(Boolean)
+                : [];
+
+            try {
+                const build = await buildPrSemanticIndexForQuery(
+                    this.context,
+                    organization,
+                    headers,
+                    token,
+                    query,
+                    {
+                        // For query-scoped search, do not constrain by age unless user explicitly configured maxAgeDays.
+                        maxAgeDays: undefined,
+                        perProjectPrLimit: 200_000,
+                        projectNames,
+                        onProgress: (u) => {
+                            if (token.isCancellationRequested) return;
+                            stream.progress(u.message);
+                        }
+                    }
+                );
+
+                const queryHits = await searchPrSemanticIndexForQuery(this.context, build.indexKey, query, token, { topK: 12 });
+                hits = queryHits.map(h => ({ pr: h.pr, score: Math.round(h.score * 1000) / 1000, highlights: ['semantic', 'ado-query'] }));
+                stream.markdown(`✅ Query-scoped index built (${build.prCount} PRs).\n\n`);
+            } catch (e) {
+                const msg = e instanceof Error ? e.message : String(e);
+                stream.markdown(`❌ Failed to fetch/query-index PRs from ADO: ${msg}\n`);
+                return {};
+            }
         }
 
         if (!hits.length) {
@@ -1844,26 +2093,100 @@ ${mermaidCode}
             stream.markdown('⚠️ No workspace folder is open. I can analyze the PR, but cannot compare against local repo context.\n\n');
         }
 
-        // Read a small amount of local repo context (package.json) when available.
-        let localPackageJson: string | undefined;
-        if (workspaceFolder) {
+        // Read small, high-signal local repo context (dependency/config manifests) when available.
+        // Keep this generic so the analysis works for any repo language/framework.
+        const localContextFiles: Array<{ path: string; content: string }> = [];
+        const tryReadLocalTextFile = async (relativePath: string, maxChars: number) => {
+            if (!workspaceFolder) return;
             try {
-                const pkgUri = vscode.Uri.joinPath(workspaceFolder, 'package.json');
-                const bytes = await vscode.workspace.fs.readFile(pkgUri);
-                localPackageJson = bytes.toString();
-                if (localPackageJson.length > 8000) localPackageJson = localPackageJson.slice(0, 8000) + '\n... (truncated)';
+                const fileUri = vscode.Uri.joinPath(workspaceFolder, ...relativePath.split('/'));
+                const bytes = await vscode.workspace.fs.readFile(fileUri);
+                let content = bytes.toString();
+                if (content.length > maxChars) content = content.slice(0, maxChars) + '\n... (truncated)';
+                localContextFiles.push({ path: relativePath, content });
             } catch {
                 // ignore
+            }
+        };
+
+        if (workspaceFolder) {
+            const localContextCandidates = [
+                // JavaScript / TypeScript
+                'package.json',
+                'pnpm-workspace.yaml',
+                'pnpm-lock.yaml',
+                'yarn.lock',
+                'package-lock.json',
+                'tsconfig.json',
+                // Python
+                'pyproject.toml',
+                'requirements.txt',
+                'Pipfile',
+                // .NET
+                'Directory.Build.props',
+                'Directory.Build.targets',
+                // Java / Kotlin
+                'pom.xml',
+                'build.gradle',
+                'build.gradle.kts',
+                'settings.gradle',
+                'settings.gradle.kts',
+                // Go / Rust
+                'go.mod',
+                'Cargo.toml',
+                // Ruby / PHP
+                'Gemfile',
+                'composer.json',
+                // General
+                'README.md',
+                '.env.example'
+            ];
+
+            // Read a subset with conservative truncation limits (lockfiles can be huge).
+            for (const relPath of localContextCandidates) {
+                const maxChars = /lock\.|package-lock\.json|yarn\.lock/i.test(relPath) ? 4000 : 8000;
+                await tryReadLocalTextFile(relPath, maxChars);
             }
         }
 
         // Build file comparisons (PR blob content vs local workspace file content).
         stream.progress('Reading matching workspace files for context...');
 
-        const isCodeFile = (p: string) => /\.(ts|tsx|js|jsx|py|cs|java|kt|kts|md|json|yml|yaml)$/i.test(p);
+        const isHighSignalFile = (p: string) => {
+            // Include both code and dependency/config manifests that are needed to reason about SDK integration/auth.
+            return /\.(ts|tsx|js|jsx|py|cs|java|kt|kts|md|json|yml|yaml|toml|xml|csproj|fsproj|vbproj|props|targets|sln|gradle|kts|config)$/i.test(p);
+        };
+
+        const scorePrFileForAnalysis = (p: string) => {
+            const path = (p || '').toLowerCase();
+            let score = 0;
+            // SDK/deps
+            if (path.includes('package.json') || path.endsWith('pom.xml') || path.endsWith('go.mod') || path.endsWith('cargo.toml')) score += 50;
+            if (path.endsWith('.csproj') || path.endsWith('.props') || path.endsWith('.targets') || path.endsWith('.sln')) score += 45;
+            if (path.endsWith('build.gradle') || path.endsWith('build.gradle.kts') || path.endsWith('settings.gradle') || path.endsWith('settings.gradle.kts')) score += 45;
+            if (path.includes('requirements.txt') || path.includes('pyproject.toml') || path.includes('pipfile')) score += 45;
+
+            // Integration wiring
+            if (/(startup|program|main|app|bootstrap|servicecollection|dependency|di|extensions?)\b/.test(path)) score += 35;
+            if (/(controller|route|handler|endpoint|api|client)\b/.test(path)) score += 25;
+
+            // Auth
+            if (/(auth|oauth|oidc|msal|token|credential|managedidentity|identity|certificate|secret|keyvault|pat)\b/.test(path)) score += 40;
+
+            // Observability / logs
+            if (/(logs?|telemetry|trace|span|kusto|kql|dgrep|event|metric)\b/.test(path)) score += 15;
+
+            // Docs can help confirm intended integration
+            if (path.endsWith('readme.md') || path.endsWith('.md')) score += 8;
+
+            return score;
+        };
+
         const candidates = prData.files
-            .filter(f => isCodeFile(f.path || ''))
-            .slice(0, 10);
+            .filter(f => isHighSignalFile(f.path || ''))
+            .slice()
+            .sort((a, b) => scorePrFileForAnalysis(b.path || '') - scorePrFileForAnalysis(a.path || ''))
+            .slice(0, 18);
 
         const fileComparisons: Array<{ path: string; changeType: string; prContent?: string; localContent?: string; localFound: boolean }> = [];
         for (const f of candidates) {
@@ -1907,25 +2230,33 @@ ${mermaidCode}
 
         const promptParts: string[] = [];
         promptParts.push('You are an experienced software engineer.');
-        promptParts.push('Analyze the implementation in the provided Azure DevOps PR and suggest how to apply the same idea in the CURRENT workspace repo.');
+        promptParts.push('Analyze the implementation in the provided Azure DevOps PR and suggest how to apply the same idea in the CURRENT workspace repository.');
         promptParts.push('Rules:');
-        promptParts.push('- Use only the provided PR data and local workspace excerpts; do not invent code not shown.');
-        promptParts.push('- If a PR file path does not exist locally, propose the most reasonable location/pattern in this workspace and explain why.');
-        promptParts.push('- Be concise and actionable.');
-        promptParts.push('Output format:');
-        promptParts.push('1) What the PR implemented (5-10 bullets).');
-        promptParts.push('2) How to implement it here (step-by-step, with concrete file suggestions).');
-        promptParts.push('3) Risks/edge cases + testing recommendations.');
+        promptParts.push('- Use only the provided PR data and local workspace excerpts; do not invent details or code not shown.');
+        promptParts.push('- If the SDK/auth mechanism cannot be determined from the provided text, explicitly say "unknown" and list the specific file(s) you would need to confirm it.');
+        promptParts.push('- Prefer evidence-based statements: cite the file path(s) from the PR data that support your conclusions.');
+        promptParts.push('- Keep it language/framework agnostic: infer the current repo\'s language/framework from the provided local context and tailor the implementation guidance accordingly.');
+        promptParts.push('Output format (use these exact section headings):');
+        promptParts.push('1) SDK Inventory (what SDKs/libraries are used/added in the PR, how they are referenced/installed, and what capabilities are used).');
+        promptParts.push('2) SDK Integration (where and how the SDK is initialized/wired into the app: DI/registrations/configuration/startup hooks).');
+        promptParts.push('3) Authentication (what auth mechanism is used: managed identity/OAuth/PAT/cert/etc; where credentials come from; how tokens are obtained/refreshed; any scopes/audiences/tenants).');
+        promptParts.push('4) Functional Surface Area (what functionality the PR exposes and which SDK calls map to that: endpoints/commands/classes and the request/response shapes).');
+        promptParts.push('5) Porting Plan for Current Repo (do we translate code across languages or adapt semantics; what is the equivalent implementation approach in this repo\'s language/framework).');
+        promptParts.push('6) Implementation Sketch for Current Repo (provide concrete file paths and code blocks that would implement the same SDK integration + auth + key functionality in the current repo).');
+        promptParts.push('7) Risks & Tests (edge cases, security considerations, and test cases; include example test code in the current repo\'s language if feasible).');
         promptParts.push('');
         promptParts.push(`PR title: ${prData.title || ''}`);
         promptParts.push(`PR description: ${prData.description || ''}`);
         promptParts.push(`PR branches: ${prData.sourceBranch || ''} -> ${prData.targetBranch || ''}`);
         promptParts.push('');
 
-        if (localPackageJson) {
-            promptParts.push('Current workspace package.json (truncated):');
-            promptParts.push(localPackageJson);
-            promptParts.push('');
+        if (localContextFiles.length) {
+            promptParts.push('Current workspace context (dependency/config manifests; truncated):');
+            for (const f of localContextFiles) {
+                promptParts.push(`LOCAL_FILE: ${f.path}`);
+                promptParts.push(f.content);
+                promptParts.push('');
+            }
         }
 
         for (const fc of fileComparisons) {
@@ -2166,7 +2497,7 @@ ${mermaidCode}
             }
             
             // Build the URL - organization is the full URL, so we use it directly
-            const url = `${organization}/${project}/_apis/wit/workitems/${bugId}?api-version=7.0`;
+            const url = `${organization}/${encodeAdoPathSegment(project)}/_apis/wit/workitems/${bugId}?api-version=7.0`;
             
             const headers = await getADOAuthHeaders();
             if (!headers) {
@@ -2939,7 +3270,7 @@ ${JSON.stringify(commentsPayload, null, 2)}
             // The ADO Git Items API can return either JSON (with `content`) or raw text depending on parameters/content-type.
             // If we always call response.json(), we'll fail for raw text and mistakenly treat it as "no content".
             // Prefer $format=text and read as text first.
-            const baseUrl = `${organization}/${encodeURIComponent(project)}/_apis/git/repositories/${encodeURIComponent(repoId)}/items`;
+            const baseUrl = `${organization}/${encodeAdoPathSegment(project)}/_apis/git/repositories/${encodeURIComponent(repoId)}/items`;
             const textUrl = `${baseUrl}?path=${encodedPath}&versionDescriptor.versionType=branch&versionDescriptor.version=${encodeURIComponent(ref)}&api-version=7.1&$format=text`;
 
             const textResponse = await fetch(textUrl, { headers });
@@ -3449,10 +3780,10 @@ ${JSON.stringify(commentsPayload, null, 2)}
         let apiUrl: string;
         if (repoName) {
             // Fetch PRs from specific repository
-            apiUrl = `${organization}/${encodeURIComponent(project)}/_apis/git/repositories/${encodeURIComponent(repoName)}/pullrequests?searchCriteria.status=completed&$top=${count}&api-version=7.1`;
+            apiUrl = `${organization}/${encodeAdoPathSegment(project)}/_apis/git/repositories/${encodeAdoPathSegment(repoName)}/pullrequests?searchCriteria.status=completed&$top=${count}&api-version=7.1`;
         } else {
             // Fetch PRs from all repositories in project
-            apiUrl = `${organization}/${encodeURIComponent(project)}/_apis/git/pullrequests?searchCriteria.status=completed&$top=${count}&api-version=7.1`;
+            apiUrl = `${organization}/${encodeAdoPathSegment(project)}/_apis/git/pullrequests?searchCriteria.status=completed&$top=${count}&api-version=7.1`;
         }
 
         const response = await fetch(apiUrl, { headers });
@@ -3494,7 +3825,7 @@ ${JSON.stringify(commentsPayload, null, 2)}
 
         try {
             // Fetch PR threads
-            const apiUrl = `${organization}/${encodeURIComponent(project)}/_apis/git/repositories/${repositoryId}/pullRequests/${pullRequestId}/threads?api-version=7.1`;
+            const apiUrl = `${organization}/${encodeAdoPathSegment(project)}/_apis/git/repositories/${repositoryId}/pullRequests/${pullRequestId}/threads?api-version=7.1`;
 
             const response = await fetch(apiUrl, { headers });
 
@@ -3744,6 +4075,14 @@ ${JSON.stringify(commentsPayload, null, 2)}
                     return a.contentSize - b.contentSize;
                 });
 
+                // Ensure deterministic ordering for stable batching across runs.
+                // (Same priority + same size can otherwise produce non-deterministic order.)
+                scored.sort((a, b) => {
+                    if (a.priority !== b.priority) return a.priority - b.priority;
+                    if (a.contentSize !== b.contentSize) return a.contentSize - b.contentSize;
+                    return (a.path || '').localeCompare(b.path || '');
+                });
+
                 const batches: Array<Array<{ path: string; changeType: string; content?: string }>> = [];
                 let current: Array<{ path: string; changeType: string; content?: string; contentSize?: number; priority?: number }> = [];
                 let currentSize = 0;
@@ -3784,6 +4123,585 @@ ${JSON.stringify(commentsPayload, null, 2)}
                 }
 
                 return merged;
+            }
+
+            private mergeUnitTestSuggestions(comments: ReviewComment[]): ReviewComment[] {
+                const seen = new Set<string>();
+                const normalize = (text: string) => text.toLowerCase().replace(/\s+/g, ' ').trim();
+                const merged: ReviewComment[] = [];
+                for (const comment of comments) {
+                    const key = `${comment.filePath}:${normalize(comment.comment)}`;
+                    if (seen.has(key)) continue;
+                    seen.add(key);
+                    merged.push(comment);
+                }
+                return merged;
+            }
+
+            private normalizeReviewFileKey(filePath: string): string {
+                // Normalize slashes + ensure ADO-style leading '/', and then lowercase for matching.
+                return normalizeAdoRepoPath(filePath).toLowerCase();
+            }
+
+            private filterCommentsToChangedRanges(
+                comments: ReviewComment[],
+                changedRangesByFile: Map<string, ReviewableRange[]>
+            ): ReviewComment[] {
+                return comments.filter(c => {
+                    const key = this.normalizeReviewFileKey(c.filePath);
+                    const ranges = changedRangesByFile.get(key);
+                    if (!ranges || ranges.length === 0) return false;
+                    return isLineInRanges(c.line, ranges);
+                });
+            }
+
+            private isLikelyFileLevelSuggestion(comment: ReviewComment): boolean {
+                const text = `${comment.comment || ''}\n${comment.suggestedCode || ''}`.toLowerCase();
+                // Heuristic: these suggestions are often valid but not tied to an exact line.
+                return /\b(unit\s*tests?|add\s*tests?|missing\s*tests?|test\s*coverage|regression\s*test|edge\s*case)\b/.test(text)
+                    || /\b(dry|duplicate|duplication|copy\s*past(e|ed)|refactor|extract\s*(method|function)|shared\s*(helper|util)|consolidat(e|ion))\b/.test(text);
+            }
+
+            private anchorFileLevelSuggestionsToChangedRanges(
+                comments: ReviewComment[],
+                changedRangesByFile: Map<string, ReviewableRange[]>
+            ): ReviewComment[] {
+                return comments.map(c => {
+                    const key = this.normalizeReviewFileKey(c.filePath);
+                    const ranges = changedRangesByFile.get(key);
+                    if (!ranges || ranges.length === 0) return c;
+
+                    const line = typeof c.line === 'number' ? c.line : 0;
+                    if (line > 0 && isLineInRanges(line, ranges)) return c;
+
+                    // Only auto-anchor likely file-level suggestions (tests/DRY) to avoid relocating
+                    // concrete line-specific findings.
+                    if (!this.isLikelyFileLevelSuggestion(c)) return c;
+
+                    const anchorLine = ranges[0].start;
+                    if (!anchorLine || anchorLine <= 0) return c;
+
+                    return {
+                        ...c,
+                        anchoredFromLine: line || undefined,
+                        line: anchorLine
+                    };
+                });
+            }
+
+            private async selectPreferredCopilotModel(
+                familiesInPriorityOrder: string[],
+                token: vscode.CancellationToken
+            ): Promise<vscode.LanguageModelChat | undefined> {
+                for (const family of familiesInPriorityOrder) {
+                    if (token.isCancellationRequested) return undefined;
+                    try {
+                        const [model] = await vscode.lm.selectChatModels({ vendor: 'copilot', family });
+                        if (model) return model;
+                    } catch {
+                        // ignore and try next
+                    }
+                }
+                return undefined;
+            }
+
+            private extractContextAroundLine(text: string, line: number, radius: number): string {
+                const lines = (text ?? '').split('\n');
+                const total = lines.length;
+                const start = Math.max(1, line - radius);
+                const end = Math.min(total, line + radius);
+                const out: string[] = [];
+                for (let i = start; i <= end; i++) {
+                    out.push(`${i}: ${lines[i - 1] ?? ''}`);
+                }
+                return out.join('\n');
+            }
+
+            private async validateReviewCommentsWithHigherModel(
+                comments: ReviewComment[],
+                prData: {
+                    title?: string;
+                    description?: string;
+                    files?: PRChangedFile[];
+                },
+                token: vscode.CancellationToken
+            ): Promise<ReviewComment[]> {
+                if (!comments.length) return comments;
+
+                const cfg = vscode.workspace.getConfiguration('micy');
+                const enabled = Boolean(cfg.get('review.validationEnabled', true));
+                if (!enabled) return comments;
+
+                const rawFamilies = cfg.get<unknown>('review.validationModelFamilies', ['o1', 'gpt-4.1', 'gpt-4o']);
+                const families = Array.isArray(rawFamilies)
+                    ? rawFamilies.map(v => String(v).trim()).filter(Boolean)
+                    : ['o1', 'gpt-4.1', 'gpt-4o'];
+
+                const model = await this.selectPreferredCopilotModel(families, token);
+                if (!model) return comments;
+
+                const fileByKey = new Map<string, PRChangedFile>();
+                for (const f of prData.files ?? []) {
+                    fileByKey.set(this.normalizeReviewFileKey(f.path), f);
+                }
+
+                const changedFilePaths = (prData.files ?? []).map(f => f.path);
+                const changedTestFiles = (prData.files ?? [])
+                    .map(f => f.path)
+                    .filter(p => {
+                        const lp = (p || '').toLowerCase();
+                        return lp.includes('/test/') || lp.includes('\\test\\') || lp.includes('.tests') || lp.includes('.test.') || lp.includes('__tests__');
+                    });
+
+                const payload = comments.map((c, idx) => {
+                    const f = fileByKey.get(this.normalizeReviewFileKey(c.filePath));
+                    const excerpt = f?.content ? this.extractContextAroundLine(f.content, c.line, 5) : '';
+                    const category = this.categorizeReviewComment(c);
+                    return {
+                        index: idx,
+                        filePath: c.filePath,
+                        line: c.line,
+                        severity: c.severity,
+                        category,
+                        comment: c.comment,
+                        suggestedCode: c.suggestedCode ?? 'NONE',
+                        excerpt
+                    };
+                });
+
+                const systemPrompt = [
+                    'You are a senior PR reviewer acting as a validation gate for automated review comments.',
+                    'Your job is to KEEP only comments that are:',
+                    '- grounded in the provided code excerpt (no speculation),',
+                    '- aligned to the PR\'s purpose/intent,',
+                    '- materially useful (correctness, security, reliability, performance, maintainability),',
+                    '- NOT stylistic noise (formatting, minor naming) unless it causes real risk/bugs.',
+                    '',
+                    'Important exception for meta-suggestions:',
+                    '- For category "Unit Tests" and "DRY": the excerpt may NOT prove the absence of tests or duplication.',
+                    '  You may KEEP such comments if they are clearly tied to NEW/CHANGED functionality in this PR and are concrete (specific test cases, scenarios, or a specific refactor target).',
+                    '  You MUST DISCARD generic statements like "add more tests" or "refactor for DRY" that lack specifics.',
+                    '',
+                    'Security/privacy rigor requirements:',
+                    '- Do NOT label information as "sensitive" unless it is clearly a secret/credential (tokens, keys, passwords, connection strings), PII/customer data, or a clearly confidential security detail.',
+                    '- DO NOT treat ordinary identifiers (e.g., model IDs, model versions, feature names, file paths) as sensitive by default.',
+                    '- If you keep a security/privacy comment, the excerpt must support it OR it must be a concrete, minimal-risk recommendation (e.g., avoid logging raw exceptions that may include secrets) with clear justification.',
+                    '- Prefer to DROP overbroad or fear-based security claims.',
+                    '',
+                    'You MUST discard comments that:',
+                    '- cannot be justified by the excerpt,',
+                    '- are purely stylistic/nitpicky,',
+                    '- propose changes unrelated to the PR\'s intent,',
+                    '- or ask for speculative refactors without evidence.',
+                    '',
+                    'Output MUST be strict JSON (no markdown) as an array of objects:',
+                    '[{"index":0,"keep":true,"reason":"...","improvedComment":"optional"}]'
+                ].join('\n');
+
+                const userPrompt = [
+                    `PR title: ${prData.title ?? ''}`,
+                    `PR description: ${prData.description ?? ''}`,
+                    '',
+                    'Changed files (for intent alignment):',
+                    JSON.stringify(changedFilePaths),
+                    '',
+                    'Changed test files (if any):',
+                    JSON.stringify(changedTestFiles),
+                    '',
+                    'Review comments to validate (each includes a code excerpt):',
+                    JSON.stringify(payload)
+                ].join('\n');
+
+                // VS Code LM API varies by version; keep compatibility by using a single User message.
+                const messages = [vscode.LanguageModelChatMessage.User(`${systemPrompt}\n\n${userPrompt}`)];
+
+                let text = '';
+                const resp = await model.sendRequest(messages, {}, token);
+                for await (const frag of resp.text) {
+                    text += frag;
+                }
+
+                const start = text.indexOf('[');
+                const end = text.lastIndexOf(']');
+                if (start < 0 || end < start) return comments;
+
+                let parsed: Array<{ index: number; keep: boolean; improvedComment?: string }> | undefined;
+                try {
+                    parsed = JSON.parse(text.slice(start, end + 1));
+                } catch {
+                    return comments;
+                }
+
+                const decisions = new Map<number, { keep: boolean; improvedComment?: string }>();
+                for (const d of parsed ?? []) {
+                    if (!d || typeof d.index !== 'number') continue;
+                    decisions.set(d.index, { keep: Boolean((d as any).keep), improvedComment: typeof (d as any).improvedComment === 'string' ? (d as any).improvedComment : undefined });
+                }
+
+                const kept: ReviewComment[] = [];
+                for (let i = 0; i < comments.length; i++) {
+                    const d = decisions.get(i);
+                    if (!d) {
+                        // If the validator didn't return a decision, be conservative and drop.
+                        continue;
+                    }
+                    if (!d.keep) continue;
+                    const original = comments[i];
+                    kept.push({
+                        ...original,
+                        comment: d.improvedComment?.trim() ? d.improvedComment.trim() : original.comment
+                    });
+                }
+
+                // Deterministic backstop: drop low-credibility "sensitive info" claims unless they involve secrets/PII.
+                // This protects reviewer credibility when the validator occasionally over-flags harmless identifiers.
+                const containsSecretOrPiiSignal = (text: string) => {
+                    const t = (text || '').toLowerCase();
+                    return /\b(secret|token|api\s*key|apikey|password|passwd|credential|connection\s*string|sas|bearer|jwt|private\s*key|certificate|client\s*secret|refresh\s*token)\b/.test(t)
+                        || /\bpii\b|personally\s*identifiable|customer\s*data|email\s*address|phone\s*number|ssn\b|credit\s*card/.test(t);
+                };
+
+                const looksLikeOverbroadSensitivityClaim = (text: string) => {
+                    const t = (text || '').toLowerCase();
+                    const mentionsSensitive = /\bsensitive\b|information\s*disclosure|leak\b/.test(t);
+                    const mentionsInnocuousIds = /\bmodel(id|\s*id)\b|\bmodel\s*version\b|\bversion\b/.test(t);
+                    const isAboutLogging = /\blog\b|logging|log\s*message/.test(t);
+                    return mentionsSensitive && isAboutLogging && mentionsInnocuousIds;
+                };
+
+                return kept.filter(c => {
+                    const text = `${c.comment || ''}\n${c.suggestedCode || ''}`;
+                    if (looksLikeOverbroadSensitivityClaim(text) && !containsSecretOrPiiSignal(text)) {
+                        return false;
+                    }
+                    return true;
+                });
+            }
+
+            private async validateUnitTestSuggestionsAtEnd(
+                suggestions: ReviewComment[],
+                prData: {
+                    title?: string;
+                    description?: string;
+                    files?: PRChangedFile[];
+                },
+                token: vscode.CancellationToken,
+                logger?: UnitTestValidationLogger
+            ): Promise<ReviewComment[]> {
+                if (!suggestions.length) return suggestions;
+
+                const cfg = vscode.workspace.getConfiguration('micy');
+                const enabled = Boolean(cfg.get('review.validationEnabled', true));
+                if (!enabled) return suggestions;
+
+                const rawFamilies = cfg.get<unknown>('review.validationModelFamilies', ['o1', 'gpt-4.1', 'gpt-4o']);
+                const families = Array.isArray(rawFamilies)
+                    ? rawFamilies.map(v => String(v).trim()).filter(Boolean)
+                    : ['o1', 'gpt-4.1', 'gpt-4o'];
+
+                const model = await this.selectPreferredCopilotModel(families, token);
+                if (!model) return suggestions;
+
+                const fileByKey = new Map<string, PRChangedFile>();
+                for (const f of prData.files ?? []) {
+                    fileByKey.set(this.normalizeReviewFileKey(f.path), f);
+                }
+
+                const changedFilePaths = (prData.files ?? []).map(f => f.path);
+                const changedFileKeys = new Set(changedFilePaths.map(p => this.normalizeReviewFileKey(p)));
+
+                // Only keep suggestions that are tied to changed files in the PR.
+                const scoped = suggestions.filter(s => changedFileKeys.has(this.normalizeReviewFileKey(s.filePath)));
+                if (!scoped.length) return [];
+
+                logger?.log('unit_tests_end_validation_start', {
+                    totalSaved: suggestions.length,
+                    scopedToChangedFiles: scoped.length,
+                    changedFilesCount: changedFilePaths.length
+                });
+                await logger?.flush();
+
+                const isClearlyGenericTestAdvice = (text: string) => {
+                    const t = (text || '').toLowerCase();
+                    // Examples of low-signal advice we can safely drop if we fail to validate.
+                    return /\b(add|write)\s+more\s+tests\b/.test(t)
+                        || /\bimprove\s+test\s+coverage\b/.test(t)
+                        || (/\badd\s+tests\b/.test(t) && !/\b(for|when|given|edge\s*case|scenario|should)\b/.test(t));
+                };
+
+                const chunkByCount = <T>(items: T[], chunkSize: number): T[][] => {
+                    const out: T[][] = [];
+                    for (let i = 0; i < items.length; i += chunkSize) {
+                        out.push(items.slice(i, i + chunkSize));
+                    }
+                    return out;
+                };
+
+                // Validate in small chunks to avoid prompt/token overruns.
+                // This is critical for large PRs and for "missing tests" suggestions that carry longer context.
+                const MAX_ITEMS_PER_CALL = 4;
+                const MAX_CONTEXT_CHARS = 6000;
+
+                const validateChunk = async (chunk: ReviewComment[], minimalRetry: boolean): Promise<ReviewComment[]> => {
+                    const fallbackKeep = (items: ReviewComment[]) =>
+                        items.filter(m => !isClearlyGenericTestAdvice(`${m.comment || ''}\n${m.suggestedCode || ''}`));
+
+                    const chunkSummary = chunk.map((c, idx) => ({
+                        index: idx,
+                        filePath: c.filePath,
+                        line: c.line,
+                        severity: c.severity,
+                        anchoredFromLine: c.anchoredFromLine ?? null,
+                        comment: (c.comment || '').slice(0, 500)
+                    }));
+
+                    const payload = chunk.map((c, idx) => {
+                        const f = fileByKey.get(this.normalizeReviewFileKey(c.filePath));
+                        // Prefer changed-hunks snippet; cap size to keep prompts bounded.
+                        const rawContext = minimalRetry ? '' : (f?.reviewSnippet || f?.content || '');
+                        const context = (rawContext || '').slice(0, MAX_CONTEXT_CHARS);
+                        return {
+                            index: idx,
+                            filePath: c.filePath,
+                            line: c.line,
+                            severity: c.severity,
+                            comment: c.comment,
+                            suggestedCode: c.suggestedCode ?? 'NONE',
+                            context
+                        };
+                    });
+
+                    logger?.log('unit_tests_validate_chunk_start', {
+                        minimalRetry,
+                        chunkSize: chunk.length,
+                        chunkSummary,
+                        contextChars: payload.map(p => ({ index: p.index, contextLen: (p.context || '').length }))
+                    });
+                    await logger?.flush();
+
+                    const systemPrompt = [
+                        'You are a senior PR reviewer validating UNIT TEST suggestions only.',
+                        'Goal: keep only high-credibility, actionable unit test recommendations that are tied to the NEW/CHANGED behavior in this PR.',
+                        '',
+                        'Rules:',
+                        '- KEEP only if the suggestion is specific: includes concrete scenarios/edge cases and expected behavior.',
+                        '- KEEP only if it clearly relates to code shown in the provided context (changed hunks) and the PR intent.',
+                        '- DROP generic advice like "add more tests" without specifics.',
+                        '- DROP suggestions that require testing unrelated systems/files not present in the PR changes.',
+                        '- Do NOT invent APIs or types that are not present in the context.',
+                        '',
+                        'Output MUST be strict JSON (no markdown) as an array of objects:',
+                        '[{"index":0,"keep":true,"reason":"...","improvedComment":"optional"}]'
+                    ].join('\n');
+
+                    const userPrompt = [
+                        `PR title: ${prData.title ?? ''}`,
+                        `PR description: ${prData.description ?? ''}`,
+                        '',
+                        'Changed files:',
+                        JSON.stringify(changedFilePaths),
+                        '',
+                        'Unit test suggestions to validate:',
+                        JSON.stringify(payload)
+                    ].join('\n');
+
+                    const messages = [vscode.LanguageModelChatMessage.User(`${systemPrompt}\n\n${userPrompt}`)];
+
+                    let text = '';
+                    const resp = await model.sendRequest(messages, {}, token);
+                    for await (const frag of resp.text) {
+                        text += frag;
+                    }
+
+                    logger?.log('unit_tests_validate_chunk_raw_response', {
+                        minimalRetry,
+                        responseLength: text.length,
+                        responsePreview: text.slice(0, 4000)
+                    });
+                    await logger?.flush();
+
+                    const start = text.indexOf('[');
+                    const end = text.lastIndexOf(']');
+                    if (start < 0 || end < start) {
+                        if (!minimalRetry) {
+                            const retry = await validateChunk(chunk, true);
+                            logger?.log('unit_tests_validate_chunk_parse_failed', {
+                                minimalRetry,
+                                failure: 'no_json_array',
+                                action: retry.length ? 'retry_kept_some' : 'fallback_keep_non_generic',
+                                fallbackKeptCount: fallbackKeep(chunk).length,
+                                chunkSummary
+                            });
+                            await logger?.flush();
+                            return retry.length ? retry : fallbackKeep(chunk);
+                        }
+                        logger?.log('unit_tests_validate_chunk_parse_failed', {
+                            minimalRetry,
+                            failure: 'no_json_array',
+                            action: 'fallback_keep_non_generic',
+                            fallbackKeptCount: fallbackKeep(chunk).length,
+                            chunkSummary
+                        });
+                        await logger?.flush();
+                        return fallbackKeep(chunk);
+                    }
+
+                    let parsed: UnitTestValidationDecision[] | undefined;
+                    try {
+                        parsed = JSON.parse(text.slice(start, end + 1));
+                    } catch {
+                        if (!minimalRetry) {
+                            const retry = await validateChunk(chunk, true);
+                            logger?.log('unit_tests_validate_chunk_parse_failed', {
+                                minimalRetry,
+                                failure: 'json_parse_error',
+                                action: retry.length ? 'retry_kept_some' : 'fallback_keep_non_generic',
+                                fallbackKeptCount: fallbackKeep(chunk).length,
+                                chunkSummary
+                            });
+                            await logger?.flush();
+                            return retry.length ? retry : fallbackKeep(chunk);
+                        }
+                        logger?.log('unit_tests_validate_chunk_parse_failed', {
+                            minimalRetry,
+                            failure: 'json_parse_error',
+                            action: 'fallback_keep_non_generic',
+                            fallbackKeptCount: fallbackKeep(chunk).length,
+                            chunkSummary
+                        });
+                        await logger?.flush();
+                        return fallbackKeep(chunk);
+                    }
+
+                    const decisions = new Map<number, { keep: boolean; reason?: string; improvedComment?: string }>();
+                    for (const d of parsed ?? []) {
+                        if (!d || typeof d.index !== 'number') continue;
+                        decisions.set(d.index, {
+                            keep: Boolean((d as any).keep),
+                            reason: typeof (d as any).reason === 'string' ? (d as any).reason : undefined,
+                            improvedComment: typeof (d as any).improvedComment === 'string' ? (d as any).improvedComment : undefined
+                        });
+                    }
+
+                    // If we couldn't parse any decisions, treat it like a failed response and fall back.
+                    if (!decisions.size) {
+                        if (!minimalRetry) {
+                            const retry = await validateChunk(chunk, true);
+                            logger?.log('unit_tests_validate_chunk_no_decisions', {
+                                minimalRetry,
+                                action: retry.length ? 'retry_kept_some' : 'fallback_keep_non_generic',
+                                fallbackKeptCount: fallbackKeep(chunk).length,
+                                chunkSummary
+                            });
+                            await logger?.flush();
+                            return retry.length ? retry : fallbackKeep(chunk);
+                        }
+                        logger?.log('unit_tests_validate_chunk_no_decisions', {
+                            minimalRetry,
+                            action: 'fallback_keep_non_generic',
+                            fallbackKeptCount: fallbackKeep(chunk).length,
+                            chunkSummary
+                        });
+                        await logger?.flush();
+                        return fallbackKeep(chunk);
+                    }
+
+                    logger?.log('unit_tests_validate_chunk_decisions', {
+                        minimalRetry,
+                        decisions: Array.from(decisions.entries())
+                            .sort((a, b) => a[0] - b[0])
+                            .map(([index, d]) => ({ index, keep: d.keep, reason: d.reason ?? null, improvedComment: d.improvedComment?.slice(0, 500) ?? null }))
+                    });
+                    await logger?.flush();
+
+                    const kept: ReviewComment[] = [];
+                    for (let i = 0; i < chunk.length; i++) {
+                        const d = decisions.get(i);
+                        if (!d) continue;
+                        if (!d.keep) continue;
+                        const original = chunk[i];
+                        kept.push({
+                            ...original,
+                            comment: d.improvedComment?.trim() ? d.improvedComment.trim() : original.comment
+                        });
+                    }
+
+                    // If the model returned partial decisions (often due to truncation), retry only the missing ones
+                    // with minimal context. If still missing, keep only non-generic items.
+                    if (!minimalRetry && decisions.size < chunk.length) {
+                        const missing: ReviewComment[] = [];
+                        for (let i = 0; i < chunk.length; i++) {
+                            if (!decisions.has(i)) missing.push(chunk[i]);
+                        }
+                        const retryKept = await validateChunk(missing, true);
+                        const fallbackKept = fallbackKeep(missing);
+
+                        logger?.log('unit_tests_validate_chunk_partial_decisions', {
+                            primaryDecisions: decisions.size,
+                            expected: chunk.length,
+                            missingCount: missing.length,
+                            retryKeptCount: retryKept.length,
+                            fallbackKeptCount: fallbackKept.length,
+                            missingSummary: missing.map(m => ({
+                                filePath: m.filePath,
+                                line: m.line,
+                                severity: m.severity,
+                                anchoredFromLine: m.anchoredFromLine ?? null,
+                                comment: (m.comment || '').slice(0, 500)
+                            }))
+                        });
+                        await logger?.flush();
+                        // Combine: original kept + retry kept + (fallback non-generic if retry couldn't decide)
+                        const combined = [...kept, ...retryKept];
+                        const combinedKeys = new Set(combined.map(c => `${this.normalizeReviewFileKey(c.filePath)}:${c.line}:${(c.comment || '').toLowerCase().trim()}`));
+                        for (const f of fallbackKept) {
+                            const k = `${this.normalizeReviewFileKey(f.filePath)}:${f.line}:${(f.comment || '').toLowerCase().trim()}`;
+                            if (!combinedKeys.has(k)) {
+                                combined.push(f);
+                                combinedKeys.add(k);
+                            }
+                        }
+                        return combined;
+                    }
+
+                    return kept;
+                };
+
+                const chunks = chunkByCount(scoped, MAX_ITEMS_PER_CALL);
+                const out: ReviewComment[] = [];
+                for (const chunk of chunks) {
+                    if (token.isCancellationRequested) break;
+                    const kept = await validateChunk(chunk, false);
+                    out.push(...kept);
+                }
+
+                const merged = this.mergeUnitTestSuggestions(out);
+                logger?.log('unit_tests_end_validation_result', {
+                    keptBeforeMerge: out.length,
+                    keptAfterMerge: merged.length
+                });
+                await logger?.flush();
+
+                return merged;
+            }
+
+            private categorizeReviewComment(comment: ReviewComment): 'Security' | 'Unit Tests' | 'DRY' | 'Bugs & Quality' | 'Other' {
+                const filePath = (comment.filePath || '').toLowerCase();
+                const text = `${comment.comment || ''}\n${comment.suggestedCode || ''}`.toLowerCase();
+
+                const hasSfi = Boolean((comment.sfiPillar && comment.sfiPillar !== 'NONE') || (comment.sfiPrinciple && comment.sfiPrinciple !== 'NONE'));
+                if (hasSfi) return 'Security';
+
+                const isTestFile = filePath.includes('/test/') || filePath.includes('\\test\\') || filePath.includes('.tests') || filePath.includes('.test.') || filePath.includes('__tests__');
+                const mentionsTests = /\bunit\s*tests?\b|\btests?\b|\bxunit\b|\bnunit\b|\bjunit\b|\bpytest\b|\bjest\b|\bmocha\b/.test(text);
+                const looksLikeTestCode = /\[fact\]|\[theory\]|\bassert\.|\bdescribe\(|\bit\(|\btest\(/.test(text);
+                if (isTestFile || (mentionsTests && looksLikeTestCode)) return 'Unit Tests';
+
+                const mentionsDup = /\bduplicate\b|\bdry\b|\bduplicacy\b|\bcopy\s*past(e|ed)\b|\brefactor\b/.test(text);
+                if (mentionsDup) return 'DRY';
+
+                if ((comment.comment || '').trim()) return 'Bugs & Quality';
+                return 'Other';
             }
 
     private async handleReviewCommand(
@@ -3899,8 +4817,31 @@ ${JSON.stringify(commentsPayload, null, 2)}
         }
         stream.markdown('\n---\n\n');
 
-        const reviewBatches = this.createReviewBatches(prData.files);
-        stream.markdown(`📦 Batched ${prData.files.length} file(s) into ${reviewBatches.length} batch(es) (max ${MAX_BATCH_FILES} files or ~${MAX_BATCH_CHARS} chars per batch; new files prioritized).\n\n`);
+        // Build review inputs that contain ONLY changed hunks + small context.
+        // This prevents the model from commenting on untouched lines.
+        const changedRangesByFile = new Map<string, ReviewableRange[]>();
+        const reviewInputFiles = (prData.files || [])
+            .map(f => {
+                const key = this.normalizeReviewFileKey(f.path);
+                const changedRanges = (f.changedRanges || []) as ReviewableRange[];
+                if (changedRanges.length) {
+                    changedRangesByFile.set(key, changedRanges);
+                }
+                return {
+                    path: f.path,
+                    changeType: f.changeType,
+                    content: f.reviewSnippet || ''
+                };
+            })
+            .filter(f => !!(f.content || '').trim());
+
+        const skippedForReview = (prData.files?.length || 0) - reviewInputFiles.length;
+        if (skippedForReview > 0) {
+            stream.markdown(`ℹ️ Skipping ${skippedForReview} file(s) for AI review because line-level diff context was unavailable (e.g., delete-only changes or missing commit-diff data).\n\n`);
+        }
+
+        const reviewBatches = this.createReviewBatches(reviewInputFiles);
+        stream.markdown(`📦 Batched ${reviewInputFiles.length} reviewable file(s) into ${reviewBatches.length} batch(es) (max ${MAX_BATCH_FILES} files or ~${MAX_BATCH_CHARS} chars per batch; new files prioritized).\n\n`);
 
         // Fetch existing comments from the PR to avoid duplicates
         stream.progress('Fetching existing PR comments...');
@@ -3965,7 +4906,7 @@ ${JSON.stringify(commentsPayload, null, 2)}
         stream.markdown('> - 🧪 **Testing Agent**: Complete runnable unit tests\n\n');
         stream.progress('Step 4/5: SK agents are reviewing code (this may take a moment)...');
 
-        // Initialize review data storage with files for diff view
+        // Initialize review data storage with full file contents for diff view
         lastReviewData = {
             prId: prData.prId || '',
             repoId: prData.repoId || '',
@@ -3981,6 +4922,12 @@ ${JSON.stringify(commentsPayload, null, 2)}
         };
 
         let reviewComments: ReviewComment[] = [];
+        let pendingUnitTestSuggestions: ReviewComment[] = [];
+        const unitTestLogger = this.createUnitTestValidationLogger(prUrl, prData.prId);
+        if (unitTestLogger) {
+            // Best-effort flush early so the file exists even if we cancel.
+            await unitTestLogger.flush();
+        }
         
         try {
             // Get language model for SK
@@ -4024,10 +4971,11 @@ ${JSON.stringify(commentsPayload, null, 2)}
                             })),
                             guidelines: guidelinesForPrompt
                         },
-                        stream
+                        stream,
+                        { outputMode: 'none' }
                     );
 
-                    reviewComments.push(...skResult.reviews.map(r => ({
+                    let batchComments: ReviewComment[] = skResult.reviews.map(r => ({
                         filePath: r.filePath,
                         line: r.line,
                         comment: r.comment,
@@ -4035,11 +4983,94 @@ ${JSON.stringify(commentsPayload, null, 2)}
                         suggestedCode: r.suggestedCode,
                         sfiPillar: r.sfiPillar,
                         sfiPrinciple: r.sfiPrinciple
-                    })));
+                    }));
+
+                    // Collect Unit Test suggestions per batch (do NOT validate per-batch).
+                    // We'll validate them once at the end to ensure we don't incorrectly drop them due to excerpt limitations.
+                    const unitTestBatch = batchComments.filter(c => this.categorizeReviewComment(c) === 'Unit Tests');
+                    if (unitTestBatch.length) {
+                        const anchored = this.anchorFileLevelSuggestionsToChangedRanges(unitTestBatch, changedRangesByFile);
+                        pendingUnitTestSuggestions.push(...anchored);
+                        pendingUnitTestSuggestions = this.mergeUnitTestSuggestions(pendingUnitTestSuggestions);
+
+                        unitTestLogger?.log('unit_tests_saved_batch', {
+                            batchIndex: i + 1,
+                            batchCount: reviewBatches.length,
+                            rawCount: unitTestBatch.length,
+                            anchoredCount: anchored.length,
+                            totalAfterMerge: pendingUnitTestSuggestions.length,
+                            filesInBatch: batchFiles.map(f => f.path),
+                            saved: anchored.map(s => ({
+                                filePath: s.filePath,
+                                line: s.line,
+                                severity: s.severity,
+                                anchoredFromLine: s.anchoredFromLine ?? null,
+                                comment: (s.comment || '').slice(0, 500),
+                                suggestedCode: s.suggestedCode ? (s.suggestedCode || '').slice(0, 500) : undefined
+                            }))
+                        });
+                        await unitTestLogger?.flush();
+                    }
+
+                    // Continue normal pipeline for non-Unit-Test comments.
+                    batchComments = batchComments.filter(c => this.categorizeReviewComment(c) !== 'Unit Tests');
+
+                    // Keep batch outputs consistent with UX: enforce changed-lines-only and validate before showing.
+                    batchComments = this.mergeReviewComments(batchComments);
+                    batchComments = this.anchorFileLevelSuggestionsToChangedRanges(batchComments, changedRangesByFile);
+                    batchComments = this.filterCommentsToChangedRanges(batchComments, changedRangesByFile);
+                    batchComments = await this.validateReviewCommentsWithHigherModel(batchComments, prData, token);
+
+                    // Surface only validated comments for this batch (avoid showing unvalidated agent output).
+                    if (batchComments.length === 0) {
+                        const savedTests = unitTestBatch.length ? ` Saved ${unitTestBatch.length} unit test suggestion(s) for end-of-review validation.` : '';
+                        stream.markdown(`✅ **${batchLabel}**: No validated review comments for these files.${savedTests}\n\n`);
+                    } else {
+                        const savedTests = unitTestBatch.length ? ` Saved ${unitTestBatch.length} unit test suggestion(s) for end-of-review validation.` : '';
+                        stream.markdown(`✅ **${batchLabel}**: ${batchComments.length} validated review comment(s).${savedTests}\n\n`);
+                    }
+
+                    reviewComments.push(...batchComments);
                 }
 
+                // Final de-dupe across batches (each batch already validated + changed-lines-only).
                 reviewComments = this.mergeReviewComments(reviewComments);
-                stream.markdown(`\n✅ **SK Multi-Agent Review Complete**: Found ${reviewComments.length} issues across ${reviewBatches.length} batch(es)\n\n`);
+                reviewComments = this.anchorFileLevelSuggestionsToChangedRanges(reviewComments, changedRangesByFile);
+                reviewComments = this.filterCommentsToChangedRanges(reviewComments, changedRangesByFile);
+
+                // Validate Unit Test suggestions once at the end and then include them in final output.
+                if (pendingUnitTestSuggestions.length) {
+                    const validatedUnitTests = await this.validateUnitTestSuggestionsAtEnd(pendingUnitTestSuggestions, prData, token, unitTestLogger);
+                    if (validatedUnitTests.length) {
+                        reviewComments.push(...validatedUnitTests);
+                        reviewComments = this.mergeReviewComments(reviewComments);
+                    }
+                }
+
+                if (unitTestLogger) {
+                    unitTestLogger.log('run_end', {
+                        savedUnitTestSuggestions: pendingUnitTestSuggestions.length,
+                        finalUnitTestSuggestionsAdded: reviewComments.filter(c => this.categorizeReviewComment(c) === 'Unit Tests').length,
+                        totalReviewComments: reviewComments.length
+                    });
+                    await unitTestLogger.flush();
+                    stream.markdown(`\n🧾 **Unit Test validation debug log written**: [.micy/review-logs/unit-test-validation/${unitTestLogger.runId}.jsonl](.micy/review-logs/unit-test-validation/${unitTestLogger.runId}.jsonl)\n\n`);
+                }
+
+                // Deterministic ordering improves cross-run stability (presentation + downstream dedupe).
+                reviewComments.sort((a, b) => {
+                    const af = this.normalizeReviewFileKey(a.filePath);
+                    const bf = this.normalizeReviewFileKey(b.filePath);
+                    if (af !== bf) return af.localeCompare(bf);
+                    const al = a.line ?? 0;
+                    const bl = b.line ?? 0;
+                    if (al !== bl) return al - bl;
+                    const as = a.severity ?? '';
+                    const bs = b.severity ?? '';
+                    if (as !== bs) return as.localeCompare(bs);
+                    return (a.comment || '').localeCompare(b.comment || '');
+                });
+                stream.markdown(`\n✅ **SK Multi-Agent Review Complete**: Found ${reviewComments.length} validated issue(s) across ${reviewBatches.length} batch(es)\n\n`);
             } else {
                 // Fallback to original method if no model available
                 stream.markdown(`\n⚠️ No language model available, using fallback review...\n\n`);
@@ -4055,10 +5086,24 @@ ${JSON.stringify(commentsPayload, null, 2)}
                         { ...prData, files: batchFiles },
                         existingComments
                     );
-                    reviewComments.push(...batchComments);
+
+                    let validatedBatch = this.mergeReviewComments(batchComments);
+                    validatedBatch = this.anchorFileLevelSuggestionsToChangedRanges(validatedBatch, changedRangesByFile);
+                    validatedBatch = this.filterCommentsToChangedRanges(validatedBatch, changedRangesByFile);
+                    validatedBatch = await this.validateReviewCommentsWithHigherModel(validatedBatch, prData, token);
+
+                    if (validatedBatch.length === 0) {
+                        stream.markdown(`✅ **${batchLabel} (fallback)**: No validated review comments for these files.\n\n`);
+                    } else {
+                        stream.markdown(`✅ **${batchLabel} (fallback)**: ${validatedBatch.length} validated review comment(s).\n\n`);
+                    }
+
+                    reviewComments.push(...validatedBatch);
                 }
 
                 reviewComments = this.mergeReviewComments(reviewComments);
+                reviewComments = this.anchorFileLevelSuggestionsToChangedRanges(reviewComments, changedRangesByFile);
+                reviewComments = this.filterCommentsToChangedRanges(reviewComments, changedRangesByFile);
             }
         } catch (error) {
             stream.markdown(`\n⚠️ SK review encountered an issue: ${error instanceof Error ? error.message : 'Unknown error'}\n`);
@@ -4078,9 +5123,23 @@ ${JSON.stringify(commentsPayload, null, 2)}
                         { ...prData, files: batchFiles },
                         existingComments
                     );
-                    reviewComments.push(...batchComments);
+
+                    let validatedBatch = this.mergeReviewComments(batchComments);
+                    validatedBatch = this.anchorFileLevelSuggestionsToChangedRanges(validatedBatch, changedRangesByFile);
+                    validatedBatch = this.filterCommentsToChangedRanges(validatedBatch, changedRangesByFile);
+                    validatedBatch = await this.validateReviewCommentsWithHigherModel(validatedBatch, prData, token);
+
+                    if (validatedBatch.length === 0) {
+                        stream.markdown(`✅ **${batchLabel} (fallback)**: No validated review comments for these files.\n\n`);
+                    } else {
+                        stream.markdown(`✅ **${batchLabel} (fallback)**: ${validatedBatch.length} validated review comment(s).\n\n`);
+                    }
+
+                    reviewComments.push(...validatedBatch);
                 }
                 reviewComments = this.mergeReviewComments(reviewComments);
+                reviewComments = this.anchorFileLevelSuggestionsToChangedRanges(reviewComments, changedRangesByFile);
+                reviewComments = this.filterCommentsToChangedRanges(reviewComments, changedRangesByFile);
             } catch (fallbackError) {
                 stream.markdown(`\n⚠️ Fallback review also failed: ${fallbackError instanceof Error ? fallbackError.message : 'Unknown error'}\n`);
             }
@@ -4153,27 +5212,55 @@ ${JSON.stringify(commentsPayload, null, 2)}
         if (uniqueComments.length > 0) {
             stream.markdown(`### 📋 Review Comments (${uniqueComments.length})\n\n`);
             stream.markdown(`*Click "Ignore" to exclude a comment from being posted to PR*\n\n`);
-            
-            for (const comment of uniqueComments) {
-                const index = lastReviewData!.comments.indexOf(comment);
-                const severityIcon = comment.severity === 'critical' ? '🔴' : comment.severity === 'warning' ? '🟡' : '🔵';
-                const fileName = comment.filePath.split('/').pop() || comment.filePath;
-                
-                stream.markdown(`---\n`);
-                stream.markdown(`${severityIcon} **${fileName}** (Line ${comment.line})`);
-                
-                // Add inline ignore button with arguments
-                stream.button({
-                    command: 'micy.toggleIgnoreComment',
-                    arguments: [index],
-                    title: comment.isIgnored ? '✅ Un-ignore' : '🚫 Ignore'
-                });
-                
-                stream.markdown(`\n\n`);
-                stream.markdown(`> ${comment.comment.split('\n').join('\n> ')}\n\n`);
-                
-                if (comment.suggestedCode) {
-                    stream.markdown(`**Suggested Fix:**\n\`\`\`\n${comment.suggestedCode}\n\`\`\`\n\n`);
+
+            const groups: Record<string, ReviewComment[]> = {
+                'Security': [],
+                'Bugs & Quality': [],
+                'DRY': [],
+                'Unit Tests': [],
+                'Other': []
+            };
+
+            for (const c of uniqueComments) {
+                const cat = this.categorizeReviewComment(c);
+                groups[cat].push(c);
+            }
+
+            // Show a compact category summary first
+            stream.markdown(`| Category | Count |\n`);
+            stream.markdown(`|----------|-------|\n`);
+            for (const cat of ['Security', 'Bugs & Quality', 'DRY', 'Unit Tests', 'Other'] as const) {
+                stream.markdown(`| ${cat} | **${groups[cat].length}** |\n`);
+            }
+            stream.markdown(`\n`);
+
+            for (const cat of ['Security', 'Bugs & Quality', 'DRY', 'Unit Tests', 'Other'] as const) {
+                const list = groups[cat];
+                if (!list.length) continue;
+
+                stream.markdown(`---\n\n`);
+                stream.markdown(`#### ${cat} (${list.length})\n\n`);
+
+                for (const comment of list) {
+                    const index = lastReviewData!.comments.indexOf(comment);
+                    const severityIcon = comment.severity === 'critical' ? '🔴' : comment.severity === 'warning' ? '🟡' : '🔵';
+                    const fileName = comment.filePath.split('/').pop() || comment.filePath;
+
+                    stream.markdown(`---\n`);
+                    stream.markdown(`${severityIcon} **${fileName}** (Line ${comment.line})`);
+
+                    stream.button({
+                        command: 'micy.toggleIgnoreComment',
+                        arguments: [index],
+                        title: comment.isIgnored ? '✅ Un-ignore' : '🚫 Ignore'
+                    });
+
+                    stream.markdown(`\n\n`);
+                    stream.markdown(`> ${comment.comment.split('\n').join('\n> ')}\n\n`);
+
+                    if (comment.suggestedCode) {
+                        stream.markdown(`**Suggested Fix:**\n\`\`\`\n${comment.suggestedCode}\n\`\`\`\n\n`);
+                    }
                 }
             }
         }
@@ -4374,7 +5461,7 @@ ${JSON.stringify(commentsPayload, null, 2)}
                     };
 
                     const response = await fetch(
-                        `${organization}/${project}/_apis/git/repositories/${repoId}/pullRequests/${prId}/threads?api-version=7.0`,
+                        `${organization}/${encodeAdoPathSegment(project)}/_apis/git/repositories/${repoId}/pullRequests/${prId}/threads?api-version=7.0`,
                         {
                             method: 'POST',
                             headers,
@@ -5441,7 +6528,7 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
         targetBranch?: string;
         sourceRefNameFull?: string;
         targetRefNameFull?: string;
-        files?: Array<{ path: string; changeType: string; content?: string }>;
+        files?: PRChangedFile[];
         totalFiles?: number;
         truncated?: boolean;
     }> {
@@ -5474,7 +6561,7 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
 
             // Fetch PR details using org/project from URL
             const prResponse = await fetch(
-                `${organization}/${project}/_apis/git/pullrequests/${prId}?api-version=7.0`,
+                `${organization}/${encodeAdoPathSegment(project)}/_apis/git/pullrequests/${prId}?api-version=7.0`,
                 { headers }
             );
 
@@ -5497,11 +6584,11 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
             // Fetch PR iterations to get file changes
             const repoId = prDetails.repository.id;
             const iterationsResponse = await fetch(
-                `${organization}/${project}/_apis/git/repositories/${repoId}/pullrequests/${prId}/iterations?api-version=7.0`,
+                `${organization}/${encodeAdoPathSegment(project)}/_apis/git/repositories/${repoId}/pullrequests/${prId}/iterations?api-version=7.0`,
                 { headers }
             );
 
-            const files: Array<{ path: string; changeType: string; content?: string }> = [];
+            const files: PRChangedFile[] = [];
 
             if (iterationsResponse.ok) {
                 const iterations = await iterationsResponse.json() as { value: Array<{ id: number }> };
@@ -5510,7 +6597,7 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
                     
                     // Get changes from latest iteration
                     const changesResponse = await fetch(
-                        `${organization}/${project}/_apis/git/repositories/${repoId}/pullrequests/${prId}/iterations/${latestIteration}/changes?api-version=7.0`,
+                        `${organization}/${encodeAdoPathSegment(project)}/_apis/git/repositories/${repoId}/pullrequests/${prId}/iterations/${latestIteration}/changes?api-version=7.0`,
                         { headers }
                     );
 
@@ -5520,6 +6607,56 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
                                 item: { path: string; objectId?: string }; 
                                 changeType: number;
                             }> 
+                        };
+
+                        const getMaxCharsForPrFile = (filePath: string): number => {
+                            const p = (filePath || '').toLowerCase();
+
+                            // Dependency / package manifests (SDK inventory)
+                            if (
+                                p.endsWith('package.json') ||
+                                p.endsWith('package-lock.json') ||
+                                p.endsWith('pnpm-lock.yaml') ||
+                                p.endsWith('yarn.lock') ||
+                                p.endsWith('pnpm-workspace.yaml') ||
+                                p.endsWith('requirements.txt') ||
+                                p.endsWith('pyproject.toml') ||
+                                p.endsWith('pipfile') ||
+                                p.endsWith('pom.xml') ||
+                                p.endsWith('go.mod') ||
+                                p.endsWith('cargo.toml') ||
+                                p.endsWith('.csproj') ||
+                                p.endsWith('.fsproj') ||
+                                p.endsWith('.vbproj') ||
+                                p.endsWith('.props') ||
+                                p.endsWith('.targets')
+                            ) {
+                                return 20000;
+                            }
+
+                            // Startup/DI wiring and integration points
+                            if (/(\/|^)(startup|program|main|app|bootstrap)\./.test(p) || /(\/|^)(startup|program|main|app|bootstrap)\//.test(p)) {
+                                return 20000;
+                            }
+                            if (/(\/|^)(extensions?|dependency|di|servicecollection|composition|hosting)\b/.test(p)) {
+                                return 15000;
+                            }
+
+                            // Auth/config (token flows, credentials)
+                            if (/(auth|oauth|oidc|msal|token|credential|managedidentity|identity|certificate|secret|keyvault|pat)\b/.test(p)) {
+                                return 15000;
+                            }
+                            if (p.endsWith('.yml') || p.endsWith('.yaml') || p.endsWith('.json') || p.endsWith('.toml') || p.endsWith('.env') || p.endsWith('.config')) {
+                                return 12000;
+                            }
+
+                            // Docs often contain integration/auth notes
+                            if (p.endsWith('readme.md') || p.endsWith('.md')) {
+                                return 12000;
+                            }
+
+                            // Default (keep small to control prompt size)
+                            return 5000;
                         };
                         
                         // Fetch content for each changed file (batch limit to control context size)
@@ -5551,24 +6688,54 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
                         const totalFiles = changes.changeEntries?.length || 0;
                         const limitedChanges = changes.changeEntries || [];
 
+                        const baseCommitId = prDetails.lastMergeTargetCommit?.commitId;
+                        const targetCommitId = prDetails.lastMergeSourceCommit?.commitId;
+
+                        const fetchItemAtCommit = async (path: string, commitId: string): Promise<string | undefined> => {
+                            const url = new URL(`${organization}/${encodeAdoPathSegment(project)}/_apis/git/repositories/${encodeURIComponent(repoId)}/items`);
+                            url.searchParams.set('api-version', '7.0');
+                            url.searchParams.set('path', path);
+                            url.searchParams.set('includeContent', 'true');
+                            url.searchParams.set('versionDescriptor.version', commitId);
+                            url.searchParams.set('versionDescriptor.versionType', 'commit');
+
+                            try {
+                                const res = await fetch(url.toString(), { headers });
+                                if (!res.ok) return undefined;
+                                const contentType = res.headers.get('content-type') ?? '';
+                                if (/application\/json/i.test(contentType)) {
+                                    const json = await res.json().catch(() => undefined) as any;
+                                    const content = json?.content;
+                                    return typeof content === 'string' ? content : undefined;
+                                }
+                                return await res.text();
+                            } catch {
+                                return undefined;
+                            }
+                        };
+
                         for (const change of limitedChanges) {
                             const filePath = change.item?.path || '';
                             const changeType = getChangeTypeLabel(change.changeType || 2);
                             
                             let content = '';
+                            let reviewSnippet: string | undefined;
+                            let reviewableRanges: ReviewableRange[] | undefined;
+                            let changedRanges: ReviewableRange[] | undefined;
                             
                             // Fetch file content for non-deleted files
                             if (changeType !== 'delete' && change.item?.objectId) {
                                 try {
                                     const contentResponse = await fetch(
-                                        `${organization}/${project}/_apis/git/repositories/${repoId}/blobs/${change.item.objectId}?api-version=7.0&$format=text`,
+                                        `${organization}/${encodeAdoPathSegment(project)}/_apis/git/repositories/${repoId}/blobs/${change.item.objectId}?api-version=7.0&$format=text`,
                                         { headers }
                                     );
                                     if (contentResponse.ok) {
                                         content = await contentResponse.text();
-                                        // Limit content size
-                                        if (content.length > 5000) {
-                                            content = content.substring(0, 5000) + '\n... (truncated)';
+                                        // Limit content size (higher caps for high-signal files)
+                                        const maxChars = getMaxCharsForPrFile(filePath);
+                                        if (content.length > maxChars) {
+                                            content = content.substring(0, maxChars) + '\n... (truncated)';
                                         }
                                     }
                                 } catch {
@@ -5576,7 +6743,44 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
                                 }
                             }
 
-                            files.push({ path: filePath, changeType, content });
+                            // Build a changed-only snippet to constrain LLM review strictly to modified lines.
+                            // We prefer commit-based content when available so line numbers are stable.
+                            // If commits are unavailable, we'll fall back to using the fetched target blob content and skip diffing.
+                            if (changeType !== 'delete') {
+                                try {
+                                    const canDiff = typeof baseCommitId === 'string' && !!baseCommitId && typeof targetCommitId === 'string' && !!targetCommitId && !!filePath;
+                                    if (canDiff) {
+                                        const [baseText, targetText] = await Promise.all([
+                                            fetchItemAtCommit(filePath, baseCommitId),
+                                            fetchItemAtCommit(filePath, targetCommitId)
+                                        ]);
+
+                                        const ctx = buildPrFileReviewContext({
+                                            baseText,
+                                            targetText,
+                                            contextLines: 5,
+                                            maxSnippetChars: 18_000,
+                                            maxRanges: 20
+                                        });
+                                        reviewSnippet = ctx.snippet || undefined;
+                                        changedRanges = ctx.changedRanges;
+                                        reviewableRanges = ctx.reviewableRanges;
+
+                                        // Prefer full target content from commit for the diff webview if we can get it.
+                                        if (typeof targetText === 'string' && targetText.trim()) {
+                                            content = targetText;
+                                            const maxChars = getMaxCharsForPrFile(filePath);
+                                            if (content.length > maxChars) {
+                                                content = content.substring(0, maxChars) + '\n... (truncated)';
+                                            }
+                                        }
+                                    }
+                                } catch {
+                                    // Non-fatal: proceed without reviewSnippet
+                                }
+                            }
+
+                            files.push({ path: filePath, changeType, content, reviewSnippet, changedRanges, reviewableRanges });
                         }
 
                         // No truncation; include all files returned by the API
@@ -5632,7 +6836,7 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
 
             // Fetch all threads (comments) on the PR
             const threadsResponse = await fetch(
-                `${org}/${proj}/_apis/git/repositories/${repoId}/pullrequests/${prId}/threads?api-version=7.0`,
+                `${org}/${encodeAdoPathSegment(proj)}/_apis/git/repositories/${repoId}/pullrequests/${prId}/threads?api-version=7.0`,
                 { headers }
             );
 
