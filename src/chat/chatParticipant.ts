@@ -4969,7 +4969,16 @@ ${JSON.stringify(commentsPayload, null, 2)}
                                 filePath: c.filePath,
                                 line: c.line
                             })),
-                            guidelines: guidelinesForPrompt
+                            guidelines: guidelinesForPrompt,
+                            // Enhanced context for context-aware reviews
+                            sourceBranch: prData.sourceBranch,
+                            targetBranch: prData.targetBranch,
+                            author: prData.author,
+                            // Pass all files in PR for cross-file awareness
+                            allFilesInPr: prData.files?.map(f => ({
+                                path: f.path,
+                                changeType: f.changeType
+                            }))
                         },
                         stream,
                         { outputMode: 'none' }

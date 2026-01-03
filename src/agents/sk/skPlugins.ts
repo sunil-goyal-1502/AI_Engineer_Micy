@@ -396,41 +396,73 @@ export function createReviewerPlugin(sk: MicySemanticKernel): KernelPlugin {
     
     // Bugs & Code Quality Review Agent
     const reviewBugsAndQuality = kernelFunction(
-        async (args: { 
+        async (args: {
             files: Array<{ path: string; content: string; changeType: string }>;
             prTitle: string;
             existingComments?: string;
             guidelines?: string;
+            // Enhanced context parameters
+            prDescription?: string;
+            sourceBranch?: string;
+            targetBranch?: string;
+            prSummary?: string;
+            allFilesInPr?: string;
+            author?: string;
+            prContextSection?: string;
+            crossFileContext?: string;
         }, kernel?: Kernel) => {
             const memContext = sk.buildContext();
-            
+
             const filesContext = args.files.map(f => {
                 const numberedContent = formatPossiblyNumberedContent(f.content);
                 return `### File: ${f.path} (${f.changeType})\n\`\`\`\n${numberedContent}\n\`\`\`\n`;
             }).join('\n');
-            
+
             // Build guidelines context
-            const guidelinesContext = args.guidelines 
-                ? `\n## 📚 REPOSITORY REVIEW GUIDELINES\nFollow these team-specific guidelines when reviewing:\n\n${args.guidelines}\n` 
+            const guidelinesContext = args.guidelines
+                ? `\n## 📚 REPOSITORY REVIEW GUIDELINES\nFollow these team-specific guidelines when reviewing:\n\n${args.guidelines}\n`
                 : '';
-            
+
+            // Use pre-built PR context if provided, otherwise build minimal context
+            const prContext = args.prContextSection || (args.prDescription ? `
+## 📋 PR CONTEXT & INTENT
+
+**Description:**
+${args.prDescription}
+
+**Branch:** ${args.sourceBranch || '?'} → ${args.targetBranch || '?'}
+
+**Author:** ${args.author || 'Unknown'}
+
+${args.prSummary ? `**PR Summary:**\n${args.prSummary}\n` : ''}
+` : '');
+
+            // Use pre-built cross-file context if provided
+            const crossFileCtx = args.crossFileContext || '';
+
             const systemPrompt = `You are an expert code reviewer focusing on BUGS, CORRECTNESS, and ENGINEERING QUALITY.
 
 ${memContext}
+${prContext}
+${crossFileCtx}
 ${guidelinesContext}
 
 CRITICAL SCOPE RULES:
 1) You are ONLY given CHANGED hunks from this PR (with original right-side line numbers).
 2) You MUST ONLY produce issues on lines that appear in the provided snippets. Do NOT comment on untouched code.
 3) Avoid stylistic noise (formatting, minor naming, personal preference). Only mention style if it directly causes defects, ambiguity, or policy violations.
-4) Focus on issues aligned to the PR's purpose: correctness, reliability, performance regressions, maintainability risks, and broken contracts.
+4) **Review changes IN CONTEXT of the PR's stated goal and intent** - understand WHY the change was made.
+5) **Consider cross-file impacts** - if other files in the PR might complete an implementation, note it rather than flagging as incomplete.
 
 Your SPECIFIC responsibilities:
 1. **🐛 Bugs & Issues**: Logic errors, runtime issues, null/undefined handling, type mismatches
-2. **🧠 Correctness & Contracts**: Behavior changes, edge cases, API/contract breaking changes
-3. **⚡ Performance**: Clear regressions caused by the change
-4. **✅ Reliability**: Error handling, telemetry/logging where needed, defensive coding
-${args.guidelines ? '\n5. **📚 Team Guidelines**: Ensure code follows the repository-specific guidelines above' : ''}
+2. **🎯 Intent Alignment**: Do changes actually accomplish the PR's stated goal?
+3. **🧩 Completeness**: Based on PR description, is anything critical missing?
+4. **🧠 Correctness & Contracts**: Behavior changes, edge cases, API/contract breaking changes
+5. **⚡ Performance**: Clear regressions caused by the change
+6. **✅ Reliability**: Error handling, telemetry/logging where needed, defensive coding
+7. **🔗 Integration**: Do changes properly integrate with other modified files in the PR?
+${args.guidelines ? '\n8. **📚 Team Guidelines**: Ensure code follows the repository-specific guidelines above' : ''}
 
 ${args.existingComments ? `\n## ⚠️ EXISTING COMMENTS (Don\'t duplicate):\n${args.existingComments}\n` : ''}
 
@@ -438,25 +470,32 @@ ${REVIEW_DATA_FORMAT}
 
 CRITICAL: Include exact file paths and line numbers. Every issue MUST have a [ISSUE]...[/ISSUE] block.`;
 
-                const userPrompt = `Review this PR for BUGS and ENGINEERING QUALITY issues (changed lines only):
+            const userPrompt = `Review this PR for BUGS and ENGINEERING QUALITY issues (changed lines only):
 
 **PR Title:** ${args.prTitle}
 
 ## Files to Review (with line numbers):
 ${filesContext}
 
+**Your Task:**
+1. Understand the PR's INTENT from the context above
+2. Check if changes ACHIEVE that intent correctly
+3. Look for bugs, edge cases, and integration issues
+4. Identify MISSING pieces (error handling, tests, docs) based on PR description
+5. Consider how THIS batch integrates with OTHER changed files
+
 Find meaningful issues introduced by these changes. If something is fine, do not invent problems.
 
 IMPORTANT - For EVERY issue you find:
 1. Explain the problem clearly
-2. Show the exact file and line number  
+2. Show the exact file and line number
 3. Provide **SUGGESTED_CODE** when you can propose a concrete, safe fix. Otherwise use NONE.
 
 Remember: Include REVIEW_DATA section with [ISSUE] blocks for EACH finding.`;
 
             const result = await sk.chat(systemPrompt, userPrompt);
             sk.logDecision('bugs-quality-reviewer', `Reviewed ${args.files.length} files for bugs and quality`);
-            
+
             return result;
         },
         {
@@ -468,7 +507,15 @@ Remember: Include REVIEW_DATA section with [ISSUE] blocks for EACH finding.`;
                     files: { type: 'array', description: 'Files to review' },
                     prTitle: { type: 'string', description: 'PR title' },
                     existingComments: { type: 'string', description: 'Existing comments to avoid' },
-                    guidelines: { type: 'string', description: 'Repository review guidelines' }
+                    guidelines: { type: 'string', description: 'Repository review guidelines' },
+                    prDescription: { type: 'string', description: 'PR description' },
+                    sourceBranch: { type: 'string', description: 'Source branch name' },
+                    targetBranch: { type: 'string', description: 'Target branch name' },
+                    prSummary: { type: 'string', description: 'AI-generated PR summary' },
+                    allFilesInPr: { type: 'string', description: 'JSON stringified list of all files in PR' },
+                    author: { type: 'string', description: 'PR author' },
+                    prContextSection: { type: 'string', description: 'Pre-built PR context section' },
+                    crossFileContext: { type: 'string', description: 'Pre-built cross-file context' }
                 },
                 required: ['files', 'prTitle']
             } as const
@@ -477,33 +524,62 @@ Remember: Include REVIEW_DATA section with [ISSUE] blocks for EACH finding.`;
 
     // Security Review Agent with SFI mapping
     const reviewSecurity = kernelFunction(
-        async (args: { 
+        async (args: {
             files: Array<{ path: string; content: string; changeType: string }>;
             prTitle: string;
             existingComments?: string;
             guidelines?: string;
+            // Enhanced context parameters
+            prDescription?: string;
+            sourceBranch?: string;
+            targetBranch?: string;
+            prSummary?: string;
+            allFilesInPr?: string;
+            author?: string;
+            prContextSection?: string;
+            crossFileContext?: string;
         }, kernel?: Kernel) => {
             const memContext = sk.buildContext();
-            
+
             const filesContext = args.files.map(f => {
                 const numberedContent = formatPossiblyNumberedContent(f.content);
                 return `### File: ${f.path} (${f.changeType})\n\`\`\`\n${numberedContent}\n\`\`\`\n`;
             }).join('\n');
-            
+
             // Build guidelines context for security
-            const guidelinesContext = args.guidelines 
-                ? `\n## 📚 REPOSITORY SECURITY GUIDELINES\nFollow these team-specific security guidelines:\n\n${args.guidelines}\n` 
+            const guidelinesContext = args.guidelines
+                ? `\n## 📚 REPOSITORY SECURITY GUIDELINES\nFollow these team-specific security guidelines:\n\n${args.guidelines}\n`
                 : '';
-            
+
+            // Use pre-built PR context if provided
+            const prContext = args.prContextSection || (args.prDescription ? `
+## 📋 PR CONTEXT & INTENT
+
+**Description:**
+${args.prDescription}
+
+**Branch:** ${args.sourceBranch || '?'} → ${args.targetBranch || '?'}
+${(args.targetBranch || '').toLowerCase().includes('main') || (args.targetBranch || '').toLowerCase().includes('release') ? '\n⚠️ **HIGH-STAKES BRANCH**: Extra security scrutiny required for production-bound code.\n' : ''}
+
+${args.prSummary ? `**PR Summary:**\n${args.prSummary}\n` : ''}
+` : '');
+
+            // Use pre-built cross-file context if provided
+            const crossFileCtx = args.crossFileContext || '';
+
             const systemPrompt = `You are a SECURITY EXPERT reviewing ONLY the CHANGED hunks of a PR for vulnerabilities with Microsoft SFI mapping.
 
 ${memContext}
+${prContext}
+${crossFileCtx}
 ${guidelinesContext}
 
 CRITICAL SCOPE RULES:
 1) You are ONLY given CHANGED hunks from this PR (with original right-side line numbers).
 2) You MUST ONLY produce issues on lines that appear in the provided snippets.
 3) Avoid policy-irrelevant style comments. Focus on real security impact.
+4) **Consider the PR's intent** - security review should be proportional to the change type.
+5) **For auth/security-related PRs** - apply extra scrutiny as these are high-risk changes.
 
 Your SPECIFIC responsibilities - Security Review with SFI Mapping:
 1. **🔒 SQL Injection** - Unsanitized inputs in database queries
@@ -513,6 +589,7 @@ Your SPECIFIC responsibilities - Security Review with SFI Mapping:
 5. **🔒 Authorization Flaws** - Missing access controls, privilege escalation
 6. **🔒 Insecure Dependencies** - Known vulnerable packages
 7. **🔒 Data Exposure** - Sensitive data in logs, responses, or errors
+8. **🔗 Cross-File Security** - Check if security controls span multiple files in this PR
 
 ${SFI_REFERENCE}
 
@@ -521,7 +598,7 @@ ${args.existingComments ? `\n## ⚠️ EXISTING COMMENTS (Don't duplicate):\n${a
 For EVERY security issue, you MUST:
 1. Identify the exact file and line number
 2. Map to the appropriate SFI Pillar
-3. Map to the appropriate SFI Principle  
+3. Map to the appropriate SFI Principle
 4. Provide the secure code fix
 
 ${REVIEW_DATA_FORMAT}
@@ -533,7 +610,11 @@ For security issues, ALWAYS fill in SFI_PILLAR and SFI_PRINCIPLE (never use NONE
 ## Files to Review (with line numbers):
 ${filesContext}
 
-Find ALL security vulnerabilities and map each to Microsoft SFI pillars/principles.
+**Your Task:**
+1. Understand the PR's INTENT and identify security-sensitive changes
+2. Apply EXTRA scrutiny if this is an auth/security-related PR
+3. Consider if security controls span MULTIPLE files in this PR
+4. Find ALL security vulnerabilities and map each to Microsoft SFI pillars/principles
 
 IMPORTANT - For EVERY security issue you find:
 1. Explain the vulnerability and its potential impact
@@ -541,7 +622,7 @@ IMPORTANT - For EVERY security issue you find:
 3. **ALWAYS provide the SECURE FIXED CODE in SUGGESTED_CODE** - not just advice!
    - Show the complete secure code implementation
    - Include parameterized queries, proper encoding, config-based secrets, etc.
-    - The code should be copy-paste ready when possible
+   - The code should be copy-paste ready when possible
 
 Do NOT just say "use parameterized queries" - show the actual parameterized query code!
 Do NOT just say "move to config" - show the actual IConfiguration injection code!
@@ -550,13 +631,13 @@ Remember: Include REVIEW_DATA section with [ISSUE] blocks for EACH security find
 Security issues should have severity "critical" or "warning".`;
 
             const result = await sk.chat(systemPrompt, userPrompt);
-            
+
             if (result.toLowerCase().includes('critical') || result.toLowerCase().includes('vulnerability')) {
                 sk.logError('security-reviewer', `Security vulnerabilities found in PR`);
             }
-            
+
             sk.logDecision('security-reviewer', `Security review complete for ${args.files.length} files`);
-            
+
             return result;
         },
         {
@@ -568,7 +649,15 @@ Security issues should have severity "critical" or "warning".`;
                     files: { type: 'array', description: 'Files to review' },
                     prTitle: { type: 'string', description: 'PR title' },
                     existingComments: { type: 'string', description: 'Existing comments to avoid' },
-                    guidelines: { type: 'string', description: 'Repository security guidelines' }
+                    guidelines: { type: 'string', description: 'Repository security guidelines' },
+                    prDescription: { type: 'string', description: 'PR description' },
+                    sourceBranch: { type: 'string', description: 'Source branch name' },
+                    targetBranch: { type: 'string', description: 'Target branch name' },
+                    prSummary: { type: 'string', description: 'AI-generated PR summary' },
+                    allFilesInPr: { type: 'string', description: 'JSON stringified list of all files in PR' },
+                    author: { type: 'string', description: 'PR author' },
+                    prContextSection: { type: 'string', description: 'Pre-built PR context section' },
+                    crossFileContext: { type: 'string', description: 'Pre-built cross-file context' }
                 },
                 required: ['files', 'prTitle']
             } as const
@@ -577,18 +666,25 @@ Security issues should have severity "critical" or "warning".`;
 
     // Unit Test Suggestion Agent
     const suggestUnitTests = kernelFunction(
-        async (args: { 
+        async (args: {
             files: Array<{ path: string; content: string; changeType: string }>;
             prTitle: string;
             guidelines?: string;
+            // Enhanced context parameters
+            prDescription?: string;
+            sourceBranch?: string;
+            targetBranch?: string;
+            allFilesInPr?: string;
+            prContextSection?: string;
+            crossFileContext?: string;
         }, kernel?: Kernel) => {
             const memContext = sk.buildContext();
-            
+
             const filesContext = args.files.map(f => {
                 const numberedContent = formatPossiblyNumberedContent(f.content);
                 return `### File: ${f.path} (${f.changeType})\n\`\`\`\n${numberedContent}\n\`\`\`\n`;
             }).join('\n');
-            
+
             // Detect language from file extensions
             const getTestFramework = (path: string): string => {
                 if (path.endsWith('.ts') || path.endsWith('.tsx')) return 'Jest (TypeScript)';
@@ -598,16 +694,78 @@ Security issues should have severity "critical" or "warning".`;
                 if (path.endsWith('.java')) return 'JUnit (Java)';
                 return 'Jest';
             };
-            
+
             const frameworks = [...new Set(args.files.map(f => getTestFramework(f.path)))].join(', ');
-            
+
+            // Determine test type based on PR context
+            const getTestGuidanceForPR = (title: string, description?: string, branch?: string): string => {
+                const t = title.toLowerCase();
+                const d = (description || '').toLowerCase();
+                const b = (branch || '').toLowerCase();
+
+                const guidance: string[] = [];
+
+                if (t.includes('fix') || t.includes('bug') || b.includes('fix') || b.includes('hotfix')) {
+                    guidance.push('🐛 **BUG FIX PR**: Generate REGRESSION TEST that reproduces the bug scenario');
+                    guidance.push('   - Test should fail before the fix, pass after');
+                    guidance.push('   - Include edge cases that could cause similar bugs');
+                }
+                if (t.includes('feature') || t.includes('add') || b.includes('feature')) {
+                    guidance.push('✨ **FEATURE PR**: Generate COMPREHENSIVE tests for new functionality');
+                    guidance.push('   - Happy path for all new features');
+                    guidance.push('   - Error handling and validation');
+                    guidance.push('   - Integration with existing code');
+                }
+                if (t.includes('api') || d.includes('endpoint') || d.includes('controller')) {
+                    guidance.push('🔌 **API CHANGE**: Generate API CONTRACT tests');
+                    guidance.push('   - Request/response validation');
+                    guidance.push('   - Error response formats');
+                    guidance.push('   - Authentication/authorization scenarios');
+                }
+                if (t.includes('auth') || d.includes('authentication') || d.includes('login')) {
+                    guidance.push('🔒 **AUTH CHANGE**: Generate SECURITY-FOCUSED tests');
+                    guidance.push('   - Valid/invalid credentials');
+                    guidance.push('   - Token expiration and refresh');
+                    guidance.push('   - Permission denial scenarios');
+                }
+                if (t.includes('refactor')) {
+                    guidance.push('🔄 **REFACTOR PR**: Ensure existing behavior is preserved');
+                    guidance.push('   - Tests should match pre-refactor behavior exactly');
+                    guidance.push('   - Add snapshot tests if applicable');
+                }
+
+                return guidance.length > 0 ? guidance.join('\n') : 'Standard unit tests covering happy path, edge cases, and errors';
+            };
+
+            const testGuidance = getTestGuidanceForPR(args.prTitle, args.prDescription, args.sourceBranch);
+
+            // Use pre-built PR context if provided
+            const prContext = args.prContextSection || (args.prDescription ? `
+## 📋 PR CONTEXT
+
+**Description:**
+${args.prDescription}
+
+**Branch:** ${args.sourceBranch || '?'} → ${args.targetBranch || '?'}
+` : '');
+
+            // Use pre-built cross-file context if provided
+            const crossFileCtx = args.crossFileContext || '';
+
             const systemPrompt = `You are a TESTING EXPERT. Your job is to write COMPLETE, RUNNABLE unit tests.
 
 ${memContext}
+${prContext}
+${crossFileCtx}
 
 CRITICAL SCOPE RULES:
 1) You are ONLY given CHANGED hunks from this PR (with original right-side line numbers).
 2) Propose tests that validate the behavior introduced/modified by these changes. Do not invent unrelated tests.
+3) **Generate tests appropriate for the PR TYPE** - see guidance below.
+
+## 🎯 CONTEXT-AWARE TEST GUIDANCE FOR THIS PR
+
+${testGuidance}
 
 MISSING TESTS EMPHASIS:
 - If the PR changes production code, actively look for gaps and suggest missing unit tests for the new/changed behavior.
@@ -617,11 +775,13 @@ Your SPECIFIC responsibilities - Generate Unit Tests:
 1. Identify functions/methods that lack test coverage
 2. Write COMPLETE test files (not just suggestions)
 3. Use the appropriate testing framework: ${frameworks}
-4. Include multiple test cases:
+4. Include test cases APPROPRIATE FOR THE PR TYPE:
    - ✅ Happy path scenarios
    - ⚠️ Edge cases (null, empty, boundary values)
    - ❌ Error scenarios
    - 🔄 Async handling if applicable
+   - 🐛 Regression tests for bug fixes
+   - 🔒 Security tests for auth changes
 5. Include proper mocking for dependencies
 6. Follow testing best practices (Arrange-Act-Assert)
 
@@ -634,7 +794,7 @@ FILE: <path to the file that needs tests>
 LINE: 1
 SEVERITY: suggestion
 COMMENT: Missing unit tests for [function/class]. Here are comprehensive tests.
-SUGGESTED_CODE: 
+SUGGESTED_CODE:
 // Test file: <filename>.test.ts (or .spec.ts, _test.py, etc.)
 <complete runnable test code>`;
 
@@ -643,17 +803,20 @@ SUGGESTED_CODE:
 ## Files to Analyze (with line numbers):
 ${filesContext}
 
-For each file that needs tests:
-1. Identify testable functions/methods/classes
-2. Write COMPLETE, RUNNABLE test code
-3. Include happy path, edge cases, and error scenarios
+**Your Task:**
+1. Understand the PR's INTENT from the context above
+2. Generate tests APPROPRIATE for the PR type (bug fix → regression test, feature → comprehensive tests, etc.)
+3. For each file that needs tests:
+   - Identify testable functions/methods/classes
+   - Write COMPLETE, RUNNABLE test code
+   - Include scenarios relevant to the PR's purpose
 
 DO NOT just say "add tests" - write the actual test code!
 Include REVIEW_DATA section with [ISSUE] blocks containing full test code in SUGGESTED_CODE.`;
 
             const result = await sk.chat(systemPrompt, userPrompt);
             sk.logDecision('test-suggester', `Generated test suggestions for ${args.files.length} files`);
-            
+
             return result;
         },
         {
@@ -664,7 +827,13 @@ Include REVIEW_DATA section with [ISSUE] blocks containing full test code in SUG
                 properties: {
                     files: { type: 'array', description: 'Files to generate tests for' },
                     prTitle: { type: 'string', description: 'PR title' },
-                    guidelines: { type: 'string', description: 'Repository testing guidelines' }
+                    guidelines: { type: 'string', description: 'Repository testing guidelines' },
+                    prDescription: { type: 'string', description: 'PR description' },
+                    sourceBranch: { type: 'string', description: 'Source branch name' },
+                    targetBranch: { type: 'string', description: 'Target branch name' },
+                    allFilesInPr: { type: 'string', description: 'JSON stringified list of all files in PR' },
+                    prContextSection: { type: 'string', description: 'Pre-built PR context section' },
+                    crossFileContext: { type: 'string', description: 'Pre-built cross-file context' }
                 },
                 required: ['files', 'prTitle']
             } as const
@@ -673,31 +842,80 @@ Include REVIEW_DATA section with [ISSUE] blocks containing full test code in SUG
 
     // Duplicate Code Detection Agent
     const detectDuplicates = kernelFunction(
-        async (args: { 
+        async (args: {
             files: Array<{ path: string; content: string; changeType: string }>;
             prTitle: string;
             guidelines?: string;
+            // Enhanced context parameters
+            prDescription?: string;
+            sourceBranch?: string;
+            targetBranch?: string;
+            allFilesInPr?: string;
+            prContextSection?: string;
+            crossFileContext?: string;
         }, kernel?: Kernel) => {
             const memContext = sk.buildContext();
-            
+
             const filesContext = args.files.map(f => {
                 const numberedContent = formatPossiblyNumberedContent(f.content);
                 return `### File: ${f.path} (${f.changeType})\n\`\`\`\n${numberedContent}\n\`\`\`\n`;
             }).join('\n');
-            
+
+            // Use pre-built PR context if provided
+            const prContext = args.prContextSection || (args.prDescription ? `
+## 📋 PR CONTEXT
+
+**Description:**
+${args.prDescription}
+
+**Branch:** ${args.sourceBranch || '?'} → ${args.targetBranch || '?'}
+` : '');
+
+            // Use pre-built cross-file context if provided
+            const crossFileCtx = args.crossFileContext || '';
+
+            // Adjust DRY analysis based on PR type
+            const getDryGuidance = (title: string, description?: string, branch?: string): string => {
+                const t = title.toLowerCase();
+                const d = (description || '').toLowerCase();
+                const b = (branch || '').toLowerCase();
+
+                if (t.includes('hotfix') || b.includes('hotfix')) {
+                    return '⚠️ **HOTFIX PR**: Be conservative with refactoring suggestions. Only flag duplicates that directly impact the fix.';
+                }
+                if (t.includes('refactor')) {
+                    return '✅ **REFACTOR PR**: Ideal opportunity for DRY improvements. Be thorough in identifying duplicates.';
+                }
+                if (t.includes('feature') || b.includes('feature')) {
+                    return '📋 **FEATURE PR**: Look for duplicates between new code and existing patterns in the PR.';
+                }
+                return 'Standard DRY analysis - flag significant duplications that impact maintainability.';
+            };
+
+            const dryGuidance = getDryGuidance(args.prTitle, args.prDescription, args.sourceBranch);
+
             const systemPrompt = `You are a CODE DUPLICATION EXPERT. Your job is to find duplicate code and provide refactored solutions.
 
 ${memContext}
+${prContext}
+${crossFileCtx}
+
+## 🎯 DRY ANALYSIS GUIDANCE FOR THIS PR
+
+${dryGuidance}
 
 CRITICAL SCOPE RULES:
 1) You are ONLY given CHANGED hunks from this PR (with original right-side line numbers).
 2) Only flag duplicates that are visible in the provided snippets (do not speculate about unseen code).
 3) Avoid refactor churn: only recommend refactors if it clearly improves maintainability for this PR.
+4) **Consider PR context** - for hotfixes, be conservative; for refactors, be thorough.
+5) **Check cross-file patterns** - if multiple files in this PR have similar code, flag it.
 
 Your SPECIFIC responsibilities - Duplicate Code Detection:
 1. **Within-File Duplicates**: Repeated code blocks in the same file
-2. **Cross-File Duplicates**: Similar code across different files
+2. **Cross-File Duplicates**: Similar code across different files in this PR
 3. **Near Duplicates**: Almost identical code with minor variations (different variable names, slight logic changes)
+4. **Pattern Violations**: New code that duplicates existing patterns from other files in the PR
 
 For EACH duplicate found:
 1. Identify ALL locations (file paths and line numbers)
@@ -732,9 +950,14 @@ SUGGESTED_CODE:
 ## Files to Analyze (with line numbers):
 ${filesContext}
 
+**Your Task:**
+1. Understand the PR's context and apply appropriate DRY rigor
+2. For hotfixes/urgent changes - be conservative, only flag critical duplicates
+3. For feature/refactor PRs - be thorough in identifying patterns
+
 Find ALL code duplications:
 1. Within-file duplicates
-2. Cross-file duplicates  
+2. Cross-file duplicates (especially between files in this PR)
 3. Near-duplicates (similar with minor variations)
 
 IMPORTANT - For EACH duplicate you find:
@@ -753,7 +976,7 @@ Include REVIEW_DATA section with [ISSUE] blocks containing full refactored code 
 
             const result = await sk.chat(systemPrompt, userPrompt);
             sk.logDecision('duplicate-detector', `Analyzed ${args.files.length} files for duplicates`);
-            
+
             return result;
         },
         {
@@ -764,7 +987,13 @@ Include REVIEW_DATA section with [ISSUE] blocks containing full refactored code 
                 properties: {
                     files: { type: 'array', description: 'Files to analyze' },
                     prTitle: { type: 'string', description: 'PR title' },
-                    guidelines: { type: 'string', description: 'Repository guidelines' }
+                    guidelines: { type: 'string', description: 'Repository guidelines' },
+                    prDescription: { type: 'string', description: 'PR description' },
+                    sourceBranch: { type: 'string', description: 'Source branch name' },
+                    targetBranch: { type: 'string', description: 'Target branch name' },
+                    allFilesInPr: { type: 'string', description: 'JSON stringified list of all files in PR' },
+                    prContextSection: { type: 'string', description: 'Pre-built PR context section' },
+                    crossFileContext: { type: 'string', description: 'Pre-built cross-file context' }
                 },
                 required: ['files', 'prTitle']
             } as const

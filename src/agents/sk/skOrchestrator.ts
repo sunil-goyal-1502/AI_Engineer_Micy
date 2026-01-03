@@ -376,6 +376,153 @@ export class SKOrchestrator {
     }
 
     /**
+     * Get branch type guidance based on source and target branches
+     */
+    private getBranchTypeGuidance(source?: string, target?: string): string {
+        if (!source || !target) return '';
+
+        const t = target.toLowerCase();
+        const s = source.toLowerCase();
+
+        if (t.includes('release') || t.includes('main') || t === 'master') {
+            return '⚠️ **HIGH-STAKES**: Production/release branch - extra scrutiny required for breaking changes, performance, and security.';
+        }
+        if (s.includes('hotfix')) {
+            return '🔥 **HOTFIX**: Focus on minimal, safe changes. Check for unintended side effects.';
+        }
+        if (s.includes('feature')) {
+            return '✨ **FEATURE**: Review for completeness, tests, and documentation.';
+        }
+        if (s.includes('bugfix') || s.includes('fix')) {
+            return '🐛 **BUG FIX**: Verify root cause is addressed and regression test is included.';
+        }
+        return '';
+    }
+
+    /**
+     * Get review focus areas based on PR context
+     */
+    private getReviewFocusAreas(title: string, description?: string, sourceBranch?: string): string {
+        const areas: string[] = [];
+        const t = title.toLowerCase();
+        const d = (description || '').toLowerCase();
+        const b = (sourceBranch || '').toLowerCase();
+
+        if (t.includes('perf') || t.includes('optim')) {
+            areas.push('- **Performance**: Verify optimizations work and don\'t break functionality');
+        }
+        if (t.includes('refactor')) {
+            areas.push('- **Behavior Preservation**: Ensure no functional changes during refactor');
+        }
+        if (t.includes('fix') || t.includes('bug') || b.includes('fix')) {
+            areas.push('- **Root Cause**: Does fix address actual root cause?');
+            areas.push('- **Regression Test**: Is there a test preventing recurrence?');
+        }
+        if (t.includes('feature') || t.includes('add') || b.includes('feature')) {
+            areas.push('- **Feature Completeness**: All aspects implemented?');
+            areas.push('- **Error Handling**: Edge cases and invalid inputs handled?');
+            areas.push('- **Testing**: Comprehensive tests included?');
+        }
+        if (d.includes('breaking') || d.includes('migration')) {
+            areas.push('- **Breaking Changes**: Documented and migration path provided?');
+        }
+        if (b.includes('hotfix')) {
+            areas.push('- **Minimal Impact**: Changes are focused and don\'t introduce new risks?');
+        }
+        if (b.includes('release') || b.includes('main')) {
+            areas.push('- **Production Readiness**: Extra scrutiny for stability and security');
+        }
+
+        return areas.length > 0 ? areas.join('\n') : '- Standard code quality and correctness review';
+    }
+
+    /**
+     * Build PR context section for agent prompts
+     */
+    private buildPRContextSection(prDetails: {
+        title: string;
+        description?: string;
+        sourceBranch?: string;
+        targetBranch?: string;
+        author?: string;
+        prSummary?: string;
+        allFilesInPr?: Array<{ path: string; changeType: string }>;
+    }): string {
+        const branchGuidance = this.getBranchTypeGuidance(prDetails.sourceBranch, prDetails.targetBranch);
+        const focusAreas = this.getReviewFocusAreas(prDetails.title, prDetails.description, prDetails.sourceBranch);
+        const allFiles = prDetails.allFilesInPr || [];
+
+        const fileStats = {
+            added: allFiles.filter(f => f.changeType === 'add').length,
+            modified: allFiles.filter(f => f.changeType === 'edit').length,
+            deleted: allFiles.filter(f => f.changeType === 'delete').length,
+        };
+
+        return `
+## 📋 PR CONTEXT & INTENT
+
+**Description:**
+${prDetails.description || 'No description provided'}
+
+**Branch:** ${prDetails.sourceBranch || '?'} → ${prDetails.targetBranch || '?'}
+${branchGuidance ? `\n${branchGuidance}\n` : ''}
+
+**Author:** ${prDetails.author || 'Unknown'}
+
+${prDetails.prSummary ? `**PR Summary (AI Analysis):**\n${prDetails.prSummary}\n` : ''}
+
+**Files Changed:** ${allFiles.length} total (${fileStats.added} added, ${fileStats.modified} modified, ${fileStats.deleted} deleted)
+
+**Key Focus Areas Based on PR Context:**
+${focusAreas}
+
+USE THIS CONTEXT TO:
+1. Understand WHY the change was made
+2. Check if changes ALIGN with stated intent
+3. Identify MISSING pieces (tests, docs, error handling)
+4. Consider CROSS-FILE impacts
+`;
+    }
+
+    /**
+     * Build cross-file awareness context for agent prompts
+     */
+    private buildCrossFileContext(
+        currentBatchFiles: Array<{ path: string; changeType: string }>,
+        allFilesInPr?: Array<{ path: string; changeType: string }>
+    ): string {
+        if (!allFilesInPr || allFilesInPr.length <= currentBatchFiles.length) {
+            return '';
+        }
+
+        const otherFiles = allFilesInPr.filter(
+            f => !currentBatchFiles.find(b => b.path === f.path)
+        );
+
+        if (otherFiles.length === 0) {
+            return '';
+        }
+
+        return `
+## 🔗 CROSS-FILE AWARENESS
+
+**Reviewing:** ${currentBatchFiles.length}/${allFilesInPr.length} files in this batch
+
+**Files in THIS batch:**
+${currentBatchFiles.map(f => `- ${f.path} (${f.changeType})`).join('\n')}
+
+**Other changed files in PR:**
+${otherFiles.slice(0, 15).map(f => `- ${f.path} (${f.changeType})`).join('\n')}
+${otherFiles.length > 15 ? `... and ${otherFiles.length - 15} more files` : ''}
+
+⚠️ IMPORTANT:
+- If you see INCOMPLETE implementation, check if OTHER files complete it
+- If IMPORTS are added/removed, consider if related changes are in another batch
+- Flag MISSING INTEGRATION only if the change seems incomplete AND other files don't address it
+`;
+    }
+
+    /**
      * Execute a PR code review workflow using multiple specialized agents
      */
     async executeCodeReview(
@@ -387,6 +534,16 @@ export class SKOrchestrator {
             existingComments?: Array<{ author: string; content: string; filePath?: string; line?: number }>;
             /** Repository-specific review guidelines */
             guidelines?: string;
+            /** Source branch name (e.g., feature/my-feature) */
+            sourceBranch?: string;
+            /** Target branch name (e.g., main, release/v1.0) */
+            targetBranch?: string;
+            /** PR author display name */
+            author?: string;
+            /** AI-generated PR summary from earlier analysis step */
+            prSummary?: string;
+            /** Complete list of all files in the PR (for cross-file awareness) */
+            allFilesInPr?: Array<{ path: string; changeType: string }>;
         },
         stream?: vscode.ChatResponseStream,
         options?: { outputMode?: 'full' | 'none' }
@@ -435,7 +592,7 @@ export class SKOrchestrator {
             // Build existing comments context
             let existingCommentsContext = '';
             if (prDetails.existingComments && prDetails.existingComments.length > 0) {
-                existingCommentsContext = prDetails.existingComments.map(c => 
+                existingCommentsContext = prDetails.existingComments.map(c =>
                     `- ${c.author}${c.filePath ? ` on ${c.filePath}` : ''}${c.line ? ` (line ${c.line})` : ''}: "${c.content.substring(0, 100)}..."`
                 ).join('\n');
             }
@@ -443,12 +600,34 @@ export class SKOrchestrator {
             // Prepare files for agents (limit to reasonable size)
             const filesToReview = prDetails.files.slice(0, 8);
 
+            // Build enhanced PR context for agents
+            const prContextSection = this.buildPRContextSection({
+                title: prDetails.title,
+                description: prDetails.description,
+                sourceBranch: prDetails.sourceBranch,
+                targetBranch: prDetails.targetBranch,
+                author: prDetails.author,
+                prSummary: prDetails.prSummary,
+                allFilesInPr: prDetails.allFilesInPr
+            });
+
+            // Build cross-file awareness context
+            const crossFileContext = this.buildCrossFileContext(
+                filesToReview.map(f => ({ path: f.path, changeType: f.changeType })),
+                prDetails.allFilesInPr
+            );
+
+            // Serialize all files list for agents
+            const allFilesJson = prDetails.allFilesInPr
+                ? JSON.stringify(prDetails.allFilesInPr.map(f => ({ path: f.path, changeType: f.changeType })))
+                : '';
+
             // Step 1: Bugs & Code Quality Agent
             progress('🐛 Step 1/4: Analyzing bugs and code quality...');
             markdown(`---\n\n`);
             markdown(`## 🐛 Step 1/4: Bugs & Code Quality Review\n\n`);
             markdown(`> **Agent:** Bugs & Quality Reviewer\n\n`);
-            
+
             const bugsResult = await this.sk.invokeFunction<string>(
                 'reviewBugsAndQuality',
                 'ReviewerPlugin',
@@ -460,7 +639,16 @@ export class SKOrchestrator {
                     })),
                     prTitle: prDetails.title,
                     existingComments: existingCommentsContext,
-                    guidelines: prDetails.guidelines || ''
+                    guidelines: prDetails.guidelines || '',
+                    // Enhanced context
+                    prDescription: prDetails.description || '',
+                    sourceBranch: prDetails.sourceBranch || '',
+                    targetBranch: prDetails.targetBranch || '',
+                    prSummary: prDetails.prSummary || '',
+                    allFilesInPr: allFilesJson,
+                    author: prDetails.author || '',
+                    prContextSection,
+                    crossFileContext
                 }
             );
             
@@ -487,7 +675,16 @@ export class SKOrchestrator {
                     })),
                     prTitle: prDetails.title,
                     existingComments: existingCommentsContext,
-                    guidelines: prDetails.guidelines || ''
+                    guidelines: prDetails.guidelines || '',
+                    // Enhanced context
+                    prDescription: prDetails.description || '',
+                    sourceBranch: prDetails.sourceBranch || '',
+                    targetBranch: prDetails.targetBranch || '',
+                    prSummary: prDetails.prSummary || '',
+                    allFilesInPr: allFilesJson,
+                    author: prDetails.author || '',
+                    prContextSection,
+                    crossFileContext
                 }
             );
             
@@ -513,7 +710,14 @@ export class SKOrchestrator {
                         changeType: f.changeType
                     })),
                     prTitle: prDetails.title,
-                    guidelines: prDetails.guidelines || ''
+                    guidelines: prDetails.guidelines || '',
+                    // Enhanced context
+                    prDescription: prDetails.description || '',
+                    sourceBranch: prDetails.sourceBranch || '',
+                    targetBranch: prDetails.targetBranch || '',
+                    allFilesInPr: allFilesJson,
+                    prContextSection,
+                    crossFileContext
                 }
             );
             
@@ -562,7 +766,14 @@ export class SKOrchestrator {
                             changeType: f.changeType
                         })),
                         prTitle: prDetails.title,
-                        guidelines: prDetails.guidelines || ''
+                        guidelines: prDetails.guidelines || '',
+                        // Enhanced context
+                        prDescription: prDetails.description || '',
+                        sourceBranch: prDetails.sourceBranch || '',
+                        targetBranch: prDetails.targetBranch || '',
+                        allFilesInPr: allFilesJson,
+                        prContextSection,
+                        crossFileContext
                     }
                 );
                 
