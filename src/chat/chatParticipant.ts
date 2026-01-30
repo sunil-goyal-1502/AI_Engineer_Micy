@@ -4,9 +4,12 @@ import { TodoTreeProvider } from '../views/todoTreeProvider';
 import { SetupWizard } from '../setup/setupWizard';
 import { listProjects, type AdoProjectRef } from '../services/adoPrSearchService';
 import { S360Service, EnrichedS360Item, createS360Service } from '../services/s360Service';
+import { ForgeXIcmService, createForgeXIcmService, ForgeXIcmSummary, IcmVerificationResult } from '../services/forgeXIcmService';
+import { createIcmMcpService } from '../services/icmMcpService';
 import { createPackageVersionService, PackageVersionService } from '../services/packageVersionService';
 import { createS360Orchestrator, S360Orchestrator, S360ActionItem } from '../agents/s360Orchestrator';
 import { getReviewGuidelinesService, ReviewGuidelinesService, ReviewGuidelines } from '../services/reviewGuidelinesService';
+import { getRepositoryContextService, RepositoryContextService } from '../services/repositoryContextService';
 import { planDGrepQueryFromNaturalLanguage } from '../services/dgrepNlPlanner';
 import { runDGrepQueryRowSet, getDGrepConfig, hasDGrepAccessToken, getDGrepAuthSettings } from '../services/dgrepService';
 import { createEcsService, EcsService } from '../services/ecsService';
@@ -373,6 +376,7 @@ export class MicyChatParticipant implements vscode.Disposable {
     private agentSystem: AgentSystem | null = null;
     private skOrchestrator: SKOrchestrator | null = null;
     private reviewGuidelinesService: ReviewGuidelinesService | null = null;
+    private repositoryContextService: RepositoryContextService | null = null;
     private ecsService: EcsService | null = null;
 
     private createUnitTestValidationLogger(prUrl: string, prId: string | undefined): UnitTestValidationLogger | undefined {
@@ -685,6 +689,17 @@ export class MicyChatParticipant implements vscode.Disposable {
             this.reviewGuidelinesService = getReviewGuidelinesService(workspaceFolder);
         }
         return this.reviewGuidelinesService;
+    }
+
+    /**
+     * Get or create the Repository Context service for local repository context
+     */
+    private getRepositoryContextService(): RepositoryContextService {
+        if (!this.repositoryContextService) {
+            const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+            this.repositoryContextService = getRepositoryContextService(workspaceFolder);
+        }
+        return this.repositoryContextService;
     }
 
     private getEcsService(): EcsService {
@@ -1663,6 +1678,10 @@ ${mermaidCode}
                     return await this.handlePrsIndexCheckCommand(request, stream, token);
                 case 'build_code_review_guidelines':
                     return await this.handleBuildGuidelinesCommand(request, stream, token);
+                case 'forgex_icm':
+                    return await this.handleForgeXIcmCommand(request, stream, token);
+                case 'test_icm_mcp':
+                    return await this.handleTestIcmMcpCommand(request, stream, token);
                 default:
                     return await this.handleGeneralQuery(request, stream, token);
             }
@@ -2694,6 +2713,22 @@ ${mermaidCode}
             const guidelinesService = this.getReviewGuidelinesService();
             const guidelinesForPrompt = guidelinesService.getGuidelinesForPrompt();
 
+            // Gather local repository context (local reviews are always from current workspace)
+            let localRepoContext = '';
+            try {
+                const repoContextService = this.getRepositoryContextService();
+                const changedFilePaths = changedFiles.map(f => f.path);
+                const repoContext = await repoContextService.gatherContext(changedFilePaths);
+                localRepoContext = repoContextService.formatContextForPrompt(repoContext);
+
+                if (repoContext.relatedFiles.length > 0 || repoContext.interfaces.length > 0) {
+                    stream.markdown(`📂 **Using local repository context** for grounded review\n`);
+                    stream.markdown(`> Found **${repoContext.relatedFiles.length}** related files and **${repoContext.interfaces.length}** interfaces\n\n`);
+                }
+            } catch (error) {
+                console.warn('Could not gather repository context for local review:', error);
+            }
+
             const skResult = await skOrchestrator.executeCodeReview(
                 {
                     prId: 'local',
@@ -2705,7 +2740,9 @@ ${mermaidCode}
                         changeType: f.status
                     })),
                     existingComments: [], // No existing comments for local review
-                    guidelines: guidelinesForPrompt
+                    guidelines: guidelinesForPrompt,
+                    // Local repository context for grounded reviews
+                    repositoryContext: localRepoContext
                 },
                 stream
             );
@@ -3691,6 +3728,309 @@ ${JSON.stringify(commentsPayload, null, 2)}
         } catch (error) {
             stream.markdown(`\n❌ **Error**: ${error instanceof Error ? error.message : 'Unknown error occurred'}\n`);
             return { errorDetails: { message: String(error) } };
+        }
+    }
+
+    /**
+     * Handle /forgex_icm command - Find ForgeX-tagged bugs and tag their ICM incidents with 'ai_used'
+     *
+     * Usage: /forgex_icm [project]
+     *   - project: (optional) Specific ADO project to search in
+     */
+    private async handleForgeXIcmCommand(
+        request: vscode.ChatRequest,
+        stream: vscode.ChatResponseStream,
+        token: vscode.CancellationToken
+    ): Promise<vscode.ChatResult> {
+        stream.markdown('# 🏷️ ForgeX-ICM Tagging\n\n');
+        stream.markdown('*Finding ADO bugs with ForgeX tag and tagging their ICM incidents with "ai_used"*\n\n');
+
+        // Check if ADO is configured
+        if (!SetupWizard.isConfigured()) {
+            stream.markdown('⚠️ **Azure DevOps not configured**\n\n');
+            stream.markdown('Please run `/setup` first to configure your ADO connection.\n');
+            stream.button({ title: 'Run Setup', command: 'micy.setup' });
+            return {};
+        }
+
+        // Parse optional project argument
+        const project = request.prompt.trim() || undefined;
+
+        if (project) {
+            stream.markdown(`**Searching in project:** \`${project}\`\n\n`);
+        } else {
+            stream.markdown(`**Searching in:** All accessible projects\n\n`);
+        }
+
+        try {
+            // Create the ForgeX-ICM service
+            const forgeXIcmService = createForgeXIcmService(this.context);
+
+            // Process ForgeX bugs and tag ICM incidents
+            stream.progress('Querying ADO for bugs with ForgeX tag...');
+
+            const summary = await forgeXIcmService.processForgeXBugs(
+                project,
+                (message) => {
+                    if (token.isCancellationRequested) return;
+                    stream.progress(message);
+                }
+            );
+
+            // Check for cancellation
+            if (token.isCancellationRequested) {
+                stream.markdown('\n⚠️ Operation cancelled.\n');
+                return {};
+            }
+
+            // Display summary
+            stream.markdown('## Summary\n\n');
+            stream.markdown(`| Metric | Value |\n`);
+            stream.markdown(`|--------|-------|\n`);
+            stream.markdown(`| Total ForgeX bugs found | ${summary.totalBugsFound} |\n`);
+            stream.markdown(`| Bugs with ICM links | ${summary.bugsWithIcmLinks} |\n`);
+            stream.markdown(`| Total unique ICM incidents | ${summary.totalIcmIncidents} |\n`);
+            stream.markdown(`| Successfully tagged with 'ai_used' | ${summary.successfullyTagged} |\n`);
+            stream.markdown(`| Already had 'ai_used' tag | ${summary.alreadyTagged} |\n`);
+            stream.markdown(`| Failed to tag | ${summary.failed} |\n\n`);
+
+            // Show success/warning message based on results
+            if (summary.totalBugsFound === 0) {
+                stream.markdown('⚠️ **No bugs found with ForgeX tag.**\n\n');
+
+                // Run diagnostic test
+                stream.markdown('### Diagnostic Information\n\n');
+                try {
+                    const testResult = await forgeXIcmService.testQuery(project);
+                    stream.markdown(`- **Organization:** \`${testResult.organization}\`\n`);
+                    stream.markdown(`- **Query URL:** \`${testResult.queryUrl}\`\n`);
+                    stream.markdown(`- **HTTP Status:** ${testResult.status}\n`);
+                    if (testResult.error) {
+                        stream.markdown(`- **Error:** ${testResult.error}\n`);
+                    }
+                } catch (diagError) {
+                    stream.markdown(`- **Diagnostic error:** ${diagError instanceof Error ? diagError.message : String(diagError)}\n`);
+                }
+
+                stream.markdown('\n**Possible causes:**\n');
+                stream.markdown('1. No bugs exist with the "ForgeX" tag in your accessible projects\n');
+                stream.markdown('2. The tag name might be different (check exact spelling/casing in ADO)\n');
+                stream.markdown('3. You may not have access to the projects containing these bugs\n\n');
+                stream.markdown('**To verify:** Go to ADO and search for work items with tag "ForgeX"\n');
+            } else if (summary.bugsWithIcmLinks === 0) {
+                stream.markdown('⚠️ **ForgeX bugs found, but none have ICM links.**\n\n');
+                stream.markdown('The bugs with ForgeX tag do not contain ICM incident links in their fields.\n');
+            } else if (summary.successfullyTagged > 0 || summary.alreadyTagged > 0) {
+                const totalProcessed = summary.successfullyTagged + summary.alreadyTagged;
+                stream.markdown(`✅ **Success!** ${totalProcessed} ICM incidents processed.\n\n`);
+
+                if (summary.successfullyTagged > 0) {
+                    stream.markdown(`- ${summary.successfullyTagged} incident(s) newly tagged with 'ai_used'\n`);
+                }
+                if (summary.alreadyTagged > 0) {
+                    stream.markdown(`- ${summary.alreadyTagged} incident(s) already had 'ai_used' tag\n`);
+                }
+                if (summary.failed > 0) {
+                    stream.markdown(`- ${summary.failed} incident(s) failed to tag (see details below)\n`);
+                }
+                stream.markdown('\n');
+            } else if (summary.failed > 0 && summary.bugsWithIcmLinks > 0) {
+                // ICM tagging failed but we found bugs with ICM links
+                stream.markdown('⚠️ **ICM tagging failed** - The IcM API may not be accessible or requires different permissions.\n\n');
+                stream.markdown('However, the ForgeX bugs with ICM links are listed below so you can tag them manually.\n\n');
+            }
+
+            // Show detailed results if there are any bugs with ICM links
+            if (summary.results.length > 0) {
+                stream.markdown('## Detailed Results\n\n');
+
+                for (const result of summary.results) {
+                    const bug = result.bug;
+                    const icmCount = bug.icmLinks.length;
+                    const successCount = result.icmTagResults.filter(r => r.success).length;
+                    const statusIcon = result.error ? '❌' : (successCount === icmCount ? '✅' : '⚠️');
+
+                    stream.markdown(`### ${statusIcon} Bug #${bug.id}: ${bug.title.substring(0, 60)}${bug.title.length > 60 ? '...' : ''}\n\n`);
+                    stream.markdown(`- **State:** ${bug.state}\n`);
+                    stream.markdown(`- **Assigned To:** ${bug.assignedTo}\n`);
+                    stream.markdown(`- **ICM Incidents:** ${icmCount}\n`);
+                    stream.markdown(`- **[View Bug](${bug.url})**\n\n`);
+
+                    if (result.error) {
+                        stream.markdown(`> ⚠️ Error: ${result.error}\n\n`);
+                    }
+
+                    if (result.icmTagResults.length > 0) {
+                        stream.markdown('| ICM ID | Status |\n');
+                        stream.markdown('|--------|--------|\n');
+
+                        for (const tagResult of result.icmTagResults) {
+                            let status: string;
+                            if (tagResult.success) {
+                                status = tagResult.alreadyTagged ? '⏭️ Already Tagged' : '✅ Tagged';
+                            } else {
+                                status = `❌ Failed: ${tagResult.error || 'Unknown error'}`;
+                            }
+                            stream.markdown(`| [${tagResult.incidentId}](https://portal.microsofticm.com/imp/v3/incidents/details/${tagResult.incidentId}/home) | ${status} |\n`);
+                        }
+                        stream.markdown('\n');
+                    }
+                }
+            }
+
+            // Show ICM incidents found
+            if (summary.verifiedIncidents && summary.verifiedIncidents.length > 0) {
+                stream.markdown('## ICM Incidents Found\n\n');
+
+                stream.markdown(`Found **${summary.verifiedIncidents.length}** unique ICM incident(s) linked to ForgeX bugs.\n\n`);
+
+                stream.markdown('| ICM ID | Link |\n');
+                stream.markdown('|--------|------|\n');
+
+                for (const verified of summary.verifiedIncidents) {
+                    const icmUrl = `https://portal.microsofticm.com/imp/v3/incidents/details/${verified.incidentId}/home`;
+                    stream.markdown(`| ${verified.incidentId} | [Open in IcM Portal](${icmUrl}) |\n`);
+                }
+                stream.markdown('\n');
+
+                // Instructions for tagging
+                stream.markdown('### To add "ai_used" tag:\n\n');
+                stream.markdown('**Option 1 - Manual tagging:**\n');
+                stream.markdown('1. Click on the ICM links above to open them in the IcM portal\n');
+                stream.markdown('2. Add the "ai_used" tag manually in the IcM portal\n\n');
+
+                stream.markdown('**Option 2 - Use IcM MCP Server with Copilot:**\n');
+                stream.markdown('1. Open GitHub Copilot Chat in VS Code\n');
+                stream.markdown('2. Switch to "Agent" mode (bottom left dropdown)\n');
+                stream.markdown('3. The IcM MCP Server provides read access to incident details\n');
+                stream.markdown('   (Endpoint: `https://icm-mcp-prod.azure-api.net/v1/`)\n\n');
+            }
+
+            // Show bugs without ICM links
+            const bugsWithoutIcm = summary.totalBugsFound - summary.bugsWithIcmLinks;
+            if (bugsWithoutIcm > 0) {
+                stream.markdown(`---\n\n`);
+                stream.markdown(`ℹ️ **Note:** ${bugsWithoutIcm} ForgeX bug(s) did not have any ICM links in their fields.\n`);
+            }
+
+            // Cleanup
+            forgeXIcmService.dispose();
+
+            return {
+                metadata: {
+                    command: 'forgex_icm',
+                    status: 'success',
+                    totalBugsFound: summary.totalBugsFound,
+                    bugsWithIcmLinks: summary.bugsWithIcmLinks,
+                    successfullyTagged: summary.successfullyTagged,
+                    alreadyTagged: summary.alreadyTagged,
+                    failed: summary.failed
+                }
+            };
+
+        } catch (error) {
+            const errorMsg = error instanceof Error ? error.message : String(error);
+            stream.markdown(`\n❌ **Error**: ${errorMsg}\n`);
+            return { errorDetails: { message: errorMsg } };
+        }
+    }
+
+    /**
+     * Handle /test_icm_mcp command - Test the IcM MCP server connection
+     */
+    private async handleTestIcmMcpCommand(
+        request: vscode.ChatRequest,
+        stream: vscode.ChatResponseStream,
+        token: vscode.CancellationToken
+    ): Promise<vscode.ChatResult> {
+        stream.markdown('# IcM MCP Server Connection Test\n\n');
+
+        const config = vscode.workspace.getConfiguration('micy');
+        const mcpEndpoint = config.get<string>('icm.mcpEndpoint', 'https://icm-mcp-prod.azure-api.net/v1/');
+
+        // IcM MCP Server API (resource)
+        const icmMcpApiId = '9172f6fe-c6b8-4dbb-983c-59ced0bfad59';
+        // Client App with delegated permissions
+        const clientAppId = 'feb24c3a-4cce-4593-bd83-7e09c2587630';
+
+        stream.markdown('## Configuration\n\n');
+        stream.markdown(`| Component | Value |\n`);
+        stream.markdown(`|-----------|-------|\n`);
+        stream.markdown(`| IcM MCP API (Resource) | \`api://${icmMcpApiId}\` |\n`);
+        stream.markdown(`| Client App (Auth) | \`${clientAppId}\` |\n`);
+        stream.markdown(`| MCP Endpoint | \`${mcpEndpoint}\` |\n\n`);
+
+        stream.progress('Authenticating with Azure AD and testing MCP server...');
+
+        try {
+            const icmMcpService = createIcmMcpService(this.context);
+            const result = await icmMcpService.testConnection();
+
+            stream.markdown('## Authentication Results\n\n');
+            stream.markdown(`| Property | Value |\n`);
+            stream.markdown(`|----------|-------|\n`);
+            stream.markdown(`| Authentication | ${result.authenticated ? '✅ Success' : '❌ Failed'} |\n`);
+
+            if (result.user) {
+                stream.markdown(`| Authenticated User | ${result.user} |\n`);
+            }
+
+            if (result.scope) {
+                stream.markdown(`| Token Scope | \`${result.scope}\` |\n`);
+            }
+
+            if (result.status !== undefined) {
+                stream.markdown(`| MCP HTTP Status | ${result.status} |\n`);
+            }
+
+            if (result.error) {
+                stream.markdown(`| Error | ${result.error} |\n`);
+            }
+
+            stream.markdown('\n');
+
+            if (result.response) {
+                stream.markdown('### MCP Server Response\n\n');
+                stream.markdown('```json\n');
+                stream.markdown(result.response.substring(0, 500));
+                stream.markdown('\n```\n\n');
+            }
+
+            if (result.authenticated && result.status === 200) {
+                stream.markdown('✅ **IcM MCP Server is accessible!**\n\n');
+                stream.markdown('The delegated user access is working. You can now use `/forgex_icm` to fetch incident details.\n');
+            } else if (result.authenticated) {
+                stream.markdown('✅ **Authentication succeeded!**\n\n');
+                if (result.status) {
+                    stream.markdown(`The MCP endpoint returned HTTP ${result.status}. This may be expected - the server might require specific request formats.\n\n`);
+                }
+                stream.markdown('Try running `/forgex_icm` to test the MCP tools directly.\n');
+            } else {
+                stream.markdown('❌ **Authentication failed.**\n\n');
+                stream.markdown(`Could not acquire a token for IcM MCP API \`api://${icmMcpApiId}\`.\n\n`);
+                stream.markdown('Possible causes:\n');
+                stream.markdown(`- Client app \`${clientAppId}\` may not have delegated permissions to the IcM MCP API\n`);
+                stream.markdown('- You may not have access to this application\n');
+                stream.markdown('- Admin consent may be required\n');
+            }
+
+            icmMcpService.dispose();
+
+            return {
+                metadata: {
+                    command: 'test_icm_mcp',
+                    apiResourceId: icmMcpApiId,
+                    clientAppId: clientAppId,
+                    authenticated: result.authenticated,
+                    scope: result.scope,
+                    status: result.status
+                }
+            };
+
+        } catch (error) {
+            const errorMsg = error instanceof Error ? error.message : String(error);
+            stream.markdown(`\n❌ **Error**: ${errorMsg}\n`);
+            return { errorDetails: { message: errorMsg } };
         }
     }
 
@@ -4945,6 +5285,44 @@ ${JSON.stringify(commentsPayload, null, 2)}
                 const guidelinesService = this.getReviewGuidelinesService();
                 const guidelinesForPrompt = guidelinesService.getGuidelinesForPrompt();
 
+                // Check if PR is from current workspace and gather repository context
+                let repositoryContextForPrompt = '';
+                const repoContextService = this.getRepositoryContextService();
+                try {
+                    // Extract repo name from PR - try to get it from the repository info
+                    const prRepoName = prData.repoId ? await this.getRepoNameFromId(prData.repoId, prData.organization, prData.project) : undefined;
+
+                    // Check if this PR is from the current workspace
+                    const isLocalRepo = prRepoName
+                        ? await repoContextService.isPRFromCurrentWorkspace(prRepoName, prData.organization, prData.project)
+                        : false;
+
+                    if (isLocalRepo) {
+                        stream.markdown(`📂 **PR is from current workspace** - gathering local repository context for grounded review...\n\n`);
+                        stream.progress('Gathering local repository context...');
+
+                        // Get all changed file paths from the PR
+                        const changedFilePaths = (prData.files || []).map(f => f.path);
+
+                        // Gather context from local repository
+                        const repoContext = await repoContextService.gatherContext(changedFilePaths);
+
+                        // Format context for prompt
+                        repositoryContextForPrompt = repoContextService.formatContextForPrompt(repoContext);
+
+                        if (repoContext.relatedFiles.length > 0 || repoContext.interfaces.length > 0) {
+                            stream.markdown(`> 📋 Found **${repoContext.relatedFiles.length}** related files and **${repoContext.interfaces.length}** interface definitions\n`);
+                            if (repoContext.patterns.length > 0) {
+                                stream.markdown(`> 🎯 Detected **${repoContext.patterns.length}** code patterns in the repository\n`);
+                            }
+                            stream.markdown(`\n`);
+                        }
+                    }
+                } catch (error) {
+                    console.warn('Could not gather repository context:', error);
+                    // Continue without repository context
+                }
+
                 for (let i = 0; i < reviewBatches.length; i++) {
                     const batchFiles = reviewBatches[i];
                     const batchLabel = `Batch ${i + 1}/${reviewBatches.length}`;
@@ -4978,7 +5356,9 @@ ${JSON.stringify(commentsPayload, null, 2)}
                             allFilesInPr: prData.files?.map(f => ({
                                 path: f.path,
                                 changeType: f.changeType
-                            }))
+                            })),
+                            // Local repository context for grounded reviews
+                            repositoryContext: repositoryContextForPrompt
                         },
                         stream,
                         { outputMode: 'none' }
@@ -6820,6 +7200,41 @@ Start with your readable review, then end with the REVIEW_DATA section:`;
                 success: false, 
                 error: error instanceof Error ? error.message : 'Failed to fetch PR data' 
             };
+        }
+    }
+
+    /**
+     * Get repository name from repository ID using ADO API
+     */
+    private async getRepoNameFromId(repoId: string, organization?: string, project?: string): Promise<string | undefined> {
+        try {
+            const config = SetupWizard.getConfig();
+            const org = organization || config.organization;
+            const proj = project || config.project || '';
+
+            if (!org || !proj) {
+                return undefined;
+            }
+
+            const headers = await getADOAuthHeaders();
+            if (!headers) {
+                return undefined;
+            }
+
+            const response = await fetch(
+                `${org}/${encodeAdoPathSegment(proj)}/_apis/git/repositories/${repoId}?api-version=7.0`,
+                { headers }
+            );
+
+            if (!response.ok) {
+                return undefined;
+            }
+
+            const data = await response.json() as { name?: string };
+            return data.name;
+        } catch (error) {
+            console.warn('Could not get repo name from ID:', error);
+            return undefined;
         }
     }
 
@@ -8976,7 +9391,8 @@ Respond with ONLY the JSON object:`;
         stream.markdown('- **`/s360`** - Fetch and analyze S360 action items\n');
         stream.markdown('- **`/s360 fix`** - Auto-fix code-related S360 items in current repo\n');
         stream.markdown('- **`/logs <query>`** - Query logs using DGrep (natural language)\n');
-        stream.markdown('- **`/build_code_review_guidelines`** - Learn review guidelines from PR history\n\n');
+        stream.markdown('- **`/build_code_review_guidelines`** - Learn review guidelines from PR history\n');
+        stream.markdown('- **`/forgex_icm [project]`** - Find ForgeX-tagged bugs and tag their ICM incidents with "ai_used"\n\n');
 
         // Show configuration status
         if (!SetupWizard.isConfigured()) {

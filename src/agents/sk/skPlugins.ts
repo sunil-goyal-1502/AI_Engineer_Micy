@@ -410,6 +410,8 @@ export function createReviewerPlugin(sk: MicySemanticKernel): KernelPlugin {
             author?: string;
             prContextSection?: string;
             crossFileContext?: string;
+            // Local repository context
+            repositoryContext?: string;
         }, kernel?: Kernel) => {
             const memContext = sk.buildContext();
 
@@ -421,6 +423,11 @@ export function createReviewerPlugin(sk: MicySemanticKernel): KernelPlugin {
             // Build guidelines context
             const guidelinesContext = args.guidelines
                 ? `\n## 📚 REPOSITORY REVIEW GUIDELINES\nFollow these team-specific guidelines when reviewing:\n\n${args.guidelines}\n`
+                : '';
+
+            // Build repository context (for local workspace PRs)
+            const repoContext = args.repositoryContext
+                ? `\n${args.repositoryContext}\n`
                 : '';
 
             // Use pre-built PR context if provided, otherwise build minimal context
@@ -446,6 +453,7 @@ ${memContext}
 ${prContext}
 ${crossFileCtx}
 ${guidelinesContext}
+${repoContext}
 
 CRITICAL SCOPE RULES:
 1) You are ONLY given CHANGED hunks from this PR (with original right-side line numbers).
@@ -515,7 +523,8 @@ Remember: Include REVIEW_DATA section with [ISSUE] blocks for EACH finding.`;
                     allFilesInPr: { type: 'string', description: 'JSON stringified list of all files in PR' },
                     author: { type: 'string', description: 'PR author' },
                     prContextSection: { type: 'string', description: 'Pre-built PR context section' },
-                    crossFileContext: { type: 'string', description: 'Pre-built cross-file context' }
+                    crossFileContext: { type: 'string', description: 'Pre-built cross-file context' },
+                    repositoryContext: { type: 'string', description: 'Local repository context for grounded reviews' }
                 },
                 required: ['files', 'prTitle']
             } as const
@@ -538,6 +547,8 @@ Remember: Include REVIEW_DATA section with [ISSUE] blocks for EACH finding.`;
             author?: string;
             prContextSection?: string;
             crossFileContext?: string;
+            // Local repository context
+            repositoryContext?: string;
         }, kernel?: Kernel) => {
             const memContext = sk.buildContext();
 
@@ -549,6 +560,11 @@ Remember: Include REVIEW_DATA section with [ISSUE] blocks for EACH finding.`;
             // Build guidelines context for security
             const guidelinesContext = args.guidelines
                 ? `\n## 📚 REPOSITORY SECURITY GUIDELINES\nFollow these team-specific security guidelines:\n\n${args.guidelines}\n`
+                : '';
+
+            // Build repository context (for local workspace PRs)
+            const repoContext = args.repositoryContext
+                ? `\n${args.repositoryContext}\n`
                 : '';
 
             // Use pre-built PR context if provided
@@ -573,6 +589,7 @@ ${memContext}
 ${prContext}
 ${crossFileCtx}
 ${guidelinesContext}
+${repoContext}
 
 CRITICAL SCOPE RULES:
 1) You are ONLY given CHANGED hunks from this PR (with original right-side line numbers).
@@ -580,6 +597,7 @@ CRITICAL SCOPE RULES:
 3) Avoid policy-irrelevant style comments. Focus on real security impact.
 4) **Consider the PR's intent** - security review should be proportional to the change type.
 5) **For auth/security-related PRs** - apply extra scrutiny as these are high-risk changes.
+6) **Use local repository context** if provided to understand authentication/authorization patterns already in use.
 
 Your SPECIFIC responsibilities - Security Review with SFI Mapping:
 1. **🔒 SQL Injection** - Unsanitized inputs in database queries
@@ -657,7 +675,8 @@ Security issues should have severity "critical" or "warning".`;
                     allFilesInPr: { type: 'string', description: 'JSON stringified list of all files in PR' },
                     author: { type: 'string', description: 'PR author' },
                     prContextSection: { type: 'string', description: 'Pre-built PR context section' },
-                    crossFileContext: { type: 'string', description: 'Pre-built cross-file context' }
+                    crossFileContext: { type: 'string', description: 'Pre-built cross-file context' },
+                    repositoryContext: { type: 'string', description: 'Local repository context for grounded reviews' }
                 },
                 required: ['files', 'prTitle']
             } as const
@@ -677,6 +696,8 @@ Security issues should have severity "critical" or "warning".`;
             allFilesInPr?: string;
             prContextSection?: string;
             crossFileContext?: string;
+            // Local repository context
+            repositoryContext?: string;
         }, kernel?: Kernel) => {
             const memContext = sk.buildContext();
 
@@ -752,11 +773,17 @@ ${args.prDescription}
             // Use pre-built cross-file context if provided
             const crossFileCtx = args.crossFileContext || '';
 
+            // Build repository context (for local workspace PRs)
+            const repoContext = args.repositoryContext
+                ? `\n${args.repositoryContext}\n`
+                : '';
+
             const systemPrompt = `You are a TESTING EXPERT. Your job is to write COMPLETE, RUNNABLE unit tests.
 
 ${memContext}
 ${prContext}
 ${crossFileCtx}
+${repoContext}
 
 CRITICAL SCOPE RULES:
 1) You are ONLY given CHANGED hunks from this PR (with original right-side line numbers).
@@ -833,7 +860,8 @@ Include REVIEW_DATA section with [ISSUE] blocks containing full test code in SUG
                     targetBranch: { type: 'string', description: 'Target branch name' },
                     allFilesInPr: { type: 'string', description: 'JSON stringified list of all files in PR' },
                     prContextSection: { type: 'string', description: 'Pre-built PR context section' },
-                    crossFileContext: { type: 'string', description: 'Pre-built cross-file context' }
+                    crossFileContext: { type: 'string', description: 'Pre-built cross-file context' },
+                    repositoryContext: { type: 'string', description: 'Local repository context for grounded reviews' }
                 },
                 required: ['files', 'prTitle']
             } as const
@@ -853,6 +881,8 @@ Include REVIEW_DATA section with [ISSUE] blocks containing full test code in SUG
             allFilesInPr?: string;
             prContextSection?: string;
             crossFileContext?: string;
+            // Local repository context
+            repositoryContext?: string;
         }, kernel?: Kernel) => {
             const memContext = sk.buildContext();
 
@@ -873,6 +903,11 @@ ${args.prDescription}
 
             // Use pre-built cross-file context if provided
             const crossFileCtx = args.crossFileContext || '';
+
+            // Build repository context (for local workspace PRs)
+            const repoContext = args.repositoryContext
+                ? `\n${args.repositoryContext}\n`
+                : '';
 
             // Adjust DRY analysis based on PR type
             const getDryGuidance = (title: string, description?: string, branch?: string): string => {
@@ -899,6 +934,7 @@ ${args.prDescription}
 ${memContext}
 ${prContext}
 ${crossFileCtx}
+${repoContext}
 
 ## 🎯 DRY ANALYSIS GUIDANCE FOR THIS PR
 
@@ -993,7 +1029,8 @@ Include REVIEW_DATA section with [ISSUE] blocks containing full refactored code 
                     targetBranch: { type: 'string', description: 'Target branch name' },
                     allFilesInPr: { type: 'string', description: 'JSON stringified list of all files in PR' },
                     prContextSection: { type: 'string', description: 'Pre-built PR context section' },
-                    crossFileContext: { type: 'string', description: 'Pre-built cross-file context' }
+                    crossFileContext: { type: 'string', description: 'Pre-built cross-file context' },
+                    repositoryContext: { type: 'string', description: 'Local repository context for grounded reviews' }
                 },
                 required: ['files', 'prTitle']
             } as const

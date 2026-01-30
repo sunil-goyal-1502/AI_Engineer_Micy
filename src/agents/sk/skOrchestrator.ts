@@ -544,6 +544,8 @@ ${otherFiles.length > 15 ? `... and ${otherFiles.length - 15} more files` : ''}
             prSummary?: string;
             /** Complete list of all files in the PR (for cross-file awareness) */
             allFilesInPr?: Array<{ path: string; changeType: string }>;
+            /** Local repository context for grounded reviews (when PR is from current workspace) */
+            repositoryContext?: string;
         },
         stream?: vscode.ChatResponseStream,
         options?: { outputMode?: 'full' | 'none' }
@@ -573,6 +575,11 @@ ${otherFiles.length > 15 ? `... and ${otherFiles.length - 15} more files` : ''}
         // Show guidelines being used
         if (prDetails.guidelines) {
             markdown(`> 📚 **Using repository review guidelines**\n\n`);
+        }
+
+        // Show repository context being used
+        if (prDetails.repositoryContext) {
+            markdown(`> 📂 **Using local repository context** for grounded review\n\n`);
         }
 
         const allReviews: Array<{
@@ -648,7 +655,9 @@ ${otherFiles.length > 15 ? `... and ${otherFiles.length - 15} more files` : ''}
                     allFilesInPr: allFilesJson,
                     author: prDetails.author || '',
                     prContextSection,
-                    crossFileContext
+                    crossFileContext,
+                    // Local repository context for grounded reviews
+                    repositoryContext: prDetails.repositoryContext || ''
                 }
             );
             
@@ -684,7 +693,9 @@ ${otherFiles.length > 15 ? `... and ${otherFiles.length - 15} more files` : ''}
                     allFilesInPr: allFilesJson,
                     author: prDetails.author || '',
                     prContextSection,
-                    crossFileContext
+                    crossFileContext,
+                    // Local repository context for grounded reviews
+                    repositoryContext: prDetails.repositoryContext || ''
                 }
             );
             
@@ -717,7 +728,9 @@ ${otherFiles.length > 15 ? `... and ${otherFiles.length - 15} more files` : ''}
                     targetBranch: prDetails.targetBranch || '',
                     allFilesInPr: allFilesJson,
                     prContextSection,
-                    crossFileContext
+                    crossFileContext,
+                    // Local repository context for grounded reviews
+                    repositoryContext: prDetails.repositoryContext || ''
                 }
             );
             
@@ -773,7 +786,9 @@ ${otherFiles.length > 15 ? `... and ${otherFiles.length - 15} more files` : ''}
                         targetBranch: prDetails.targetBranch || '',
                         allFilesInPr: allFilesJson,
                         prContextSection,
-                        crossFileContext
+                        crossFileContext,
+                        // Local repository context for grounded reviews
+                        repositoryContext: prDetails.repositoryContext || ''
                     }
                 );
                 

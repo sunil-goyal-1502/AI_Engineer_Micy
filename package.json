@@ -367,6 +367,14 @@
           {
             "name": "build_code_review_guidelines",
             "description": "Build code review guidelines from your PR history. Usage: /build_code_review_guidelines [--prs=N]"
+          },
+          {
+            "name": "forgex_icm",
+            "description": "Find ForgeX-tagged bugs and tag their ICM incidents with 'ai_used'. Usage: /forgex_icm [project]"
+          },
+          {
+            "name": "test_icm_mcp",
+            "description": "Test the IcM MCP server connection and authentication"
           }
         ]
       }
@@ -631,6 +639,22 @@
             "type": "string"
           },
           "description": "Copilot model family priority order used for validation. First available model is used."
+        },
+
+        "micy.icm.mcpEndpoint": {
+          "type": "string",
+          "default": "https://icm-mcp-prod.azure-api.net/v1/",
+          "description": "IcM MCP Server endpoint URL for incident management"
+        },
+        "micy.icm.mcpServerName": {
+          "type": "string",
+          "default": "icm-mcp",
+          "description": "Name for the IcM MCP server configuration"
+        },
+        "micy.icm.autoConfigureMcp": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically configure the IcM MCP server when the extension activates"
         }
       }
     }

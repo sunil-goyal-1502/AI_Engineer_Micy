@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import * as cp from 'child_process';
+import * as fs from 'fs';
 import { MicyChatParticipant } from './chat/chatParticipant';
 import { AgentPanelProvider } from './views/agentPanelProvider';
 import { TodoTreeProvider } from './views/todoTreeProvider';
@@ -84,11 +85,93 @@ async function ensurePythonDependencies(context: vscode.ExtensionContext): Promi
     }
 }
 
+/**
+ * Configure the IcM MCP server for VS Code
+ * This adds the IcM MCP server to the user's MCP configuration
+ */
+async function configureIcmMcpServer(context: vscode.ExtensionContext): Promise<void> {
+    const config = vscode.workspace.getConfiguration('micy');
+    const autoConfigureMcp = config.get<boolean>('icm.autoConfigureMcp', true);
+
+    if (!autoConfigureMcp) {
+        console.log('[Micy] IcM MCP auto-configuration disabled');
+        return;
+    }
+
+    const mcpEndpoint = config.get<string>('icm.mcpEndpoint', 'https://icm-mcp-prod.azure-api.net/v1/');
+    const mcpServerName = config.get<string>('icm.mcpServerName', 'icm-mcp');
+
+    try {
+        // Check for MCP configuration in user's home directory
+        const homeDir = process.env.HOME || process.env.USERPROFILE || '';
+        const vscodeMcpPath = path.join(homeDir, '.vscode', 'mcp.json');
+
+        let mcpConfig: any = { servers: {} };
+
+        // Try to read existing MCP config
+        try {
+            if (fs.existsSync(vscodeMcpPath)) {
+                const existingConfig = fs.readFileSync(vscodeMcpPath, 'utf-8');
+                mcpConfig = JSON.parse(existingConfig);
+                if (!mcpConfig.servers) {
+                    mcpConfig.servers = {};
+                }
+            }
+        } catch (readError) {
+            console.log('[Micy] Could not read existing MCP config, will create new one');
+        }
+
+        // Check if IcM MCP server is already configured
+        if (mcpConfig.servers[mcpServerName]) {
+            console.log(`[Micy] IcM MCP server '${mcpServerName}' already configured`);
+            return;
+        }
+
+        // Add IcM MCP server configuration
+        mcpConfig.servers[mcpServerName] = {
+            type: 'http',
+            url: mcpEndpoint,
+            description: 'Microsoft IcM (Incident Management) MCP Server for incident lookups'
+        };
+
+        // Ensure .vscode directory exists
+        const vscodeDir = path.join(homeDir, '.vscode');
+        if (!fs.existsSync(vscodeDir)) {
+            fs.mkdirSync(vscodeDir, { recursive: true });
+        }
+
+        // Write MCP config
+        fs.writeFileSync(vscodeMcpPath, JSON.stringify(mcpConfig, null, 2), 'utf-8');
+        console.log(`[Micy] IcM MCP server configured at ${vscodeMcpPath}`);
+
+        // Show notification to user
+        const showNotification = context.globalState.get('micy.showMcpConfigNotification', true);
+        if (showNotification) {
+            const result = await vscode.window.showInformationMessage(
+                `Micy: IcM MCP Server configured automatically.\nEndpoint: ${mcpEndpoint}`,
+                'OK',
+                "Don't Show Again"
+            );
+            if (result === "Don't Show Again") {
+                context.globalState.update('micy.showMcpConfigNotification', false);
+            }
+        }
+    } catch (error) {
+        console.error('[Micy] Failed to configure IcM MCP server:', error);
+        // Don't show error to user - this is a nice-to-have feature
+    }
+}
+
 export async function activate(context: vscode.ExtensionContext) {
     console.log('AI Engineer Micy is now active!');
 
     // Make SecretStorage available to services (e.g., DGrep token storage)
     setSecretStorage(context.secrets);
+
+    // Configure IcM MCP server (non-blocking)
+    configureIcmMcpServer(context).catch(err => {
+        console.error('[Micy] IcM MCP configuration error:', err);
+    });
 
     // Ensure Python dependencies are installed
     const depsInstalled = await ensurePythonDependencies(context);
